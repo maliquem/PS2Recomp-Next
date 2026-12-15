@@ -1,0 +1,195 @@
+// include/vif_vu1/vu1_context.hpp
+#pragma once
+
+#include <immintrin.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace ps2::vu1 {
+
+// Vértice de alta precisão emitido pelo parser XGKICK (fundindo shadow_f32 com bit ADC inteiro)
+struct alignas(16) XgkickVertex {
+    float    x = 0.0f;
+    float    y = 0.0f;
+    float    z = 0.0f;
+    float    q = 1.0f;
+    float    s = 0.0f;
+    float    t = 0.0f;
+    uint32_t rgba = 0x80808080u;
+    uint32_t fog  = 0xFFu;
+    bool     use_uv       = false;
+    bool     drawing_kick = true;
+};
+
+struct XgkickRegWrite {
+    uint8_t  reg_addr = 0;
+    uint64_t value    = 0;
+};
+
+// Pacote extraído de um XGKICK (suporta GIFtag PACKED, REGLIST e IMAGE)
+struct XgkickParsedPacket {
+    uint8_t  flg      = 0; // 0=PACKED, 1=REGLIST, 2/3=IMAGE
+    bool     eop      = true;
+    bool     pre      = false;
+    uint16_t prim_reg = 0;
+    uint32_t qwords_consumed = 0;
+
+    std::vector<XgkickVertex>   vertices;
+    std::vector<XgkickRegWrite> reg_writes;
+    std::vector<uint8_t>        image_bytes;
+};
+
+// Estado completo da VU1 + Shadow Float Memory pré-FTOI4 (Hard Invariant #5)
+struct alignas(64) VU1Context {
+    // 16 KiB VU1 Data Mem (1024 quadwords) — sempre preservada bit-a-bit em inteiros 12.4
+    alignas(32) __m128 vu_mem[1024]{};
+    // 16 KiB Shadow Float Memory pré-FTOI4 (precisão sub-pixel preservada)
+    alignas(32) __m128 shadow_f32[1024]{};
+    // Bitmask 1024 bits (16 x uint64_t): 1 = shadow_f32[addr] válido
+    std::array<uint64_t, 16> shadow_mask{};
+
+    // Registradores vetoriais VF00..VF31 e sua sombra pré-FTOI4
+    alignas(32) __m128 vf[32]{};
+    alignas(32) __m128 vf_shadow[32]{};
+    uint32_t           vf_has_shadow_mask = 0u;
+    alignas(16) __m128 acc = _mm_setzero_ps();
+
+    // Registradores inteiros VI00..VI15 + especiais
+    std::array<uint16_t, 16> vi{};
+    uint16_t top         = 0;
+    uint16_t itop        = 0;
+    uint16_t xgkick_addr = 0;
+    float    reg_q       = 1.0f;
+    float    reg_p       = 0.0f;
+    float    reg_i       = 0.0f;
+    uint32_t clip_flags  = 0;
+    uint16_t mac_flags   = 0;
+    uint16_t status_flags = 0;
+    uint32_t rng_state   = 0x3F800000u;
+
+    // 16 KiB Micro Mem (2048 instruções VLIW de 64 bits)
+    alignas(64) std::array<uint64_t, 2048> micro_mem{};
+
+    // Callback opcional disparado em cada instrução XGKICK
+    void* xgkick_user = nullptr;
+    void (*on_xgkick)(void* user, const VU1Context& ctx, uint16_t kick_addr) = nullptr;
+
+    void reset() noexcept {
+        std::memset(vu_mem, 0, sizeof(vu_mem));
+        std::memset(shadow_f32, 0, sizeof(shadow_f32));
+        shadow_mask.fill(0ULL);
+        for (auto& r : vf) r = _mm_setzero_ps();
+        for (auto& r : vf_shadow) r = _mm_setzero_ps();
+        vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        vf_has_shadow_mask = 0u;
+        acc = _mm_setzero_ps();
+        vi.fill(0);
+        top = itop = xgkick_addr = 0;
+        reg_q = 1.0f;
+        reg_p = reg_i = 0.0f;
+        clip_flags = 0;
+        mac_flags = status_flags = 0;
+    }
+
+    inline void store_plain(uint16_t addr, __m128 val) noexcept {
+        const uint16_t a = addr & 0x3FFu;
+        vu_mem[a] = val;
+        shadow_mask[a >> 6] &= ~(1ULL << (a & 63u));
+    }
+
+    inline void store_shadow_ftoi4(uint16_t addr, __m128 raw_int_qword, __m128 pre_ftoi4_xyz) noexcept {
+        const uint16_t a = addr & 0x3FFu;
+        vu_mem[a]     = raw_int_qword;
+        shadow_f32[a] = pre_ftoi4_xyz;
+        shadow_mask[a >> 6] |= (1ULL << (a & 63u));
+    }
+
+    [[nodiscard]] inline bool has_shadow(uint16_t addr) const noexcept {
+        const uint16_t a = addr & 0x3FFu;
+        return ((shadow_mask[a >> 6] >> (a & 63u)) & 1ULL) != 0ULL;
+    }
+
+    [[nodiscard]] inline __m128 load_qword(uint16_t addr) const noexcept {
+        return vu_mem[addr & 0x3FFu];
+    }
+
+    inline void trigger_xgkick(uint16_t addr) noexcept {
+        xgkick_addr = addr & 0x3FFu;
+        if (on_xgkick != nullptr) {
+            on_xgkick(xgkick_user, *this, xgkick_addr);
+        }
+    }
+};
+
+// Helpers usados pelo código C++20 gerado pelo vu1_aot_compiler
+[[gnu::always_inline]] inline void vu_store_plain(VU1Context& ctx, uint16_t addr, __m128 val) noexcept {
+    ctx.store_plain(addr, val);
+}
+
+[[gnu::always_inline]] inline void vu_store_shadow_ftoi4(
+    VU1Context& ctx, uint16_t addr, __m128 raw_int_qword, __m128 pre_ftoi4_xyz) noexcept
+{
+    ctx.store_shadow_ftoi4(addr, raw_int_qword, pre_ftoi4_xyz);
+}
+
+template <uint8_t Mask>
+[[gnu::always_inline]] inline void vu_store_plain_masked(VU1Context& ctx, uint16_t addr, __m128 val) noexcept {
+    const uint16_t a = addr & 0x3FFu;
+    if constexpr (Mask == 0xFu) {
+        ctx.vu_mem[a] = val;
+    } else if constexpr (Mask != 0u) {
+        ctx.vu_mem[a] = _mm_blend_ps(ctx.vu_mem[a], val, Mask);
+    }
+    if constexpr ((Mask & 0x7u) != 0u) {
+        ctx.shadow_mask[a >> 6] &= ~(1ULL << (a & 63u));
+    }
+}
+
+template <uint8_t Mask>
+[[gnu::always_inline]] inline void vu_store_shadow_ftoi4_masked(
+    VU1Context& ctx, uint16_t addr, __m128 raw_int_qword, __m128 pre_ftoi4_xyz) noexcept
+{
+    const uint16_t a = addr & 0x3FFu;
+    if constexpr (Mask == 0xFu) {
+        ctx.vu_mem[a] = raw_int_qword;
+    } else if constexpr (Mask != 0u) {
+        ctx.vu_mem[a] = _mm_blend_ps(ctx.vu_mem[a], raw_int_qword, Mask);
+    }
+    if constexpr ((Mask & 0x7u) == 0x7u) {
+        ctx.shadow_f32[a] = pre_ftoi4_xyz;
+        ctx.shadow_mask[a >> 6] |= (1ULL << (a & 63u));
+    } else if constexpr ((Mask & 0x7u) != 0u) {
+        ctx.shadow_mask[a >> 6] &= ~(1ULL << (a & 63u));
+    }
+}
+
+[[gnu::always_inline]] inline uint16_t vu_load_ilw(const VU1Context& ctx, uint16_t addr, uint8_t dest_mask) noexcept {
+    const uint16_t a = addr & 0x3FFu;
+    alignas(16) uint32_t words[4];
+    _mm_store_ps(reinterpret_cast<float*>(words), ctx.vu_mem[a]);
+    int comp = 3;
+    if ((dest_mask & 1u) != 0u) comp = 0;
+    else if ((dest_mask & 2u) != 0u) comp = 1;
+    else if ((dest_mask & 4u) != 0u) comp = 2;
+    return static_cast<uint16_t>(words[comp] & 0xFFFFu);
+}
+
+template <uint8_t Mask>
+[[gnu::always_inline]] inline void vu_store_isw(VU1Context& ctx, uint16_t addr, uint16_t val16) noexcept {
+    const uint16_t a = addr & 0x3FFu;
+    const __m128 v = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(val16)));
+    vu_store_plain_masked<Mask>(ctx, a, v);
+}
+
+// Parser completo XGKICK (PATH 1): suporta GIFtag PACKED (0), REGLIST (1) e IMAGE (2/3),
+// fundindo shadow_f32[addr].xyz com bit ADC inteiro de vu_mem[addr].w
+[[nodiscard]] XgkickParsedPacket parse_xgkick_stream(
+    const VU1Context& ctx,
+    uint16_t kick_addr,
+    uint32_t max_tags = 64u);
+
+} // namespace ps2::vu1

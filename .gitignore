@@ -1,0 +1,11 @@
+build/
+build-*/
+__pycache__/
+*.pyc
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.spv

@@ -1,0 +1,343 @@
+// include/gs_vk/gs_state.hpp
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+namespace ps2::gs_vk {
+
+// Vértice de alta precisão de 32 bytes alimentado pela sombra pré-FTOI4 da VU1 ou GIF PATH 2/3
+struct alignas(16) GsVertexHighRes {
+    float    pos_xy[2]; // Coordenadas de janela GS em pixels float32
+    float    pos_z;     // Profundidade float32
+    float    q;         // STQ.Q
+    float    st[2];     // Coordenadas S, T ou UV
+    uint32_t rgba;      // R8G8B8A8 (no GS, Alpha 0x80 == 1.0)
+    uint32_t fog_flags; // [7:0]=Fog, [8]=IIP (0=Flat, 1=Gouraud), [9]=UseUV
+};
+static_assert(sizeof(GsVertexHighRes) == 32);
+
+// Estado por sub-batch indexado via gl_BaseInstance em Buffer Device Address (80 bytes)
+struct alignas(16) GsPrimitiveState {
+    float    xyoffset[2];
+    float    rt_inv_size[2];
+    float    tex_inv_size[2];
+    uint32_t clamp_region[4];
+
+    uint32_t tex_bindless_id;
+    uint32_t sampler_id;
+    uint32_t gs_flags;
+    uint32_t alpha_reg;
+
+    uint32_t test_reg;
+    uint32_t fb_mask;
+    uint32_t fog_color_rgb;
+    uint32_t recomp_tag;
+
+    [[nodiscard]] bool operator==(const GsPrimitiveState& o) const noexcept {
+        return std::memcmp(this, &o, sizeof(GsPrimitiveState)) == 0;
+    }
+};
+static_assert(sizeof(GsPrimitiveState) == 80);
+
+// Registradores decodificados de um contexto GS (Context 1 ou 2)
+struct GsContextRegs {
+    // PRIM / TEX0
+    uint8_t  tfx              = 0;     // 0=MODULATE, 1=DECAL, 2=HIGHLIGHT, 3=HIGHLIGHT2
+    bool     tcc              = true;  // 0=RGB, 1=RGBA
+    bool     tme              = false; // Texture Mapping Enable
+    bool     fge              = false; // Fog Enable
+    bool     iip              = true;  // 0=Flat, 1=Gouraud
+
+    // ALPHA_1 + PABE + COLCLAMP + FBA_1
+    bool     abe_enabled      = false;
+    bool     pabe_enabled     = false;
+    bool     colclamp_enabled = true;
+    bool     fba_enabled      = false;
+    uint8_t  alpha_a          = 0;     // 0=Cs, 1=Cd, 2=0
+    uint8_t  alpha_b          = 1;     // 0=Cs, 1=Cd, 2=0
+    uint8_t  alpha_c          = 0;     // 0=As, 1=Ad, 2=FIX
+    uint8_t  alpha_d          = 1;     // 0=Cs, 1=Cd, 2=0
+    uint8_t  alpha_fix        = 0x80;
+
+    // TEST_1
+    bool     ate_enabled      = false;
+    uint8_t  atst             = 1;     // 0=NEVER, 1=ALWAYS, 2=LESS, 3=LEQUAL, 4=EQUAL, 5=GEQUAL, 6=GREATER, 7=NOTEQUAL
+    uint8_t  aref             = 0;
+    uint8_t  afail            = 0;     // 0=KEEP, 1=FB_ONLY, 2=ZB_ONLY, 3=RGB_ONLY
+    bool     date_enabled     = false;
+    uint8_t  datm             = 0;
+    bool     zte_enabled      = true;
+    uint8_t  ztst             = 2;     // 0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER
+
+    // FRAME_1 / ZBUF_1 / FOGCOL / CLAMP_1 / SCISSOR_1
+    uint32_t fb_mask          = 0x00000000u; // 1 = bit protegido, 0 = bit gravável
+    bool     zmsk             = false;
+    uint32_t fog_color_rgb    = 0x00000000u;
+    uint32_t clamp_region[4]{0u, 0u, 0u, 0u}; // [0]: WMS/WMT/MINU/MAXU, [1]: MINV/MAXV, [2]: SCISSOR X0/X1, [3]: SCISSOR Y0/Y1
+
+    // Empacota registradores GS nos campos de bits esperados por gs_uber.vert / gs_fast.frag / gs_interlock_rov.frag
+    [[nodiscard]] constexpr GsPrimitiveState to_primitive_state(
+        float xyoff_x, float xyoff_y,
+        uint32_t fb_w, uint32_t fb_h,
+        uint32_t tex_w = 1u, uint32_t tex_h = 1u,
+        uint32_t bindless_tex_id = 0u,
+        uint32_t sampler_idx = 0u,
+        uint32_t semantic_tag = 0u) const noexcept
+    {
+        GsPrimitiveState st{};
+        st.xyoffset[0]     = xyoff_x;
+        st.xyoffset[1]     = xyoff_y;
+        st.rt_inv_size[0]  = (fb_w > 0u) ? (1.0f / static_cast<float>(fb_w)) : 1.0f;
+        st.rt_inv_size[1]  = (fb_h > 0u) ? (1.0f / static_cast<float>(fb_h)) : 1.0f;
+        st.tex_inv_size[0] = (tex_w > 0u) ? (1.0f / static_cast<float>(tex_w)) : 1.0f;
+        st.tex_inv_size[1] = (tex_h > 0u) ? (1.0f / static_cast<float>(tex_h)) : 1.0f;
+        st.clamp_region[0] = clamp_region[0];
+        st.clamp_region[1] = clamp_region[1];
+        st.clamp_region[2] = clamp_region[2];
+        st.clamp_region[3] = clamp_region[3];
+        st.tex_bindless_id = bindless_tex_id;
+        st.sampler_id      = sampler_idx;
+        st.gs_flags =
+            (static_cast<uint32_t>(tfx & 3u)) |
+            (tcc              ? (1u << 2) : 0u) |
+            (tme              ? (1u << 3) : 0u) |
+            (fge              ? (1u << 4) : 0u) |
+            (abe_enabled      ? (1u << 5) : 0u) |
+            (pabe_enabled     ? (1u << 6) : 0u) |
+            (fba_enabled      ? (1u << 7) : 0u) |
+            (colclamp_enabled ? (1u << 8) : 0u) |
+            (zmsk             ? (1u << 9) : 0u);
+        st.alpha_reg =
+            (static_cast<uint32_t>(alpha_a & 3u)) |
+            (static_cast<uint32_t>(alpha_b & 3u) << 2) |
+            (static_cast<uint32_t>(alpha_c & 3u) << 4) |
+            (static_cast<uint32_t>(alpha_d & 3u) << 6) |
+            (static_cast<uint32_t>(alpha_fix) << 8);
+        st.test_reg =
+            (ate_enabled ? 1u : 0u) |
+            (static_cast<uint32_t>(atst & 7u) << 1) |
+            (static_cast<uint32_t>(aref) << 4) |
+            (static_cast<uint32_t>(afail & 3u) << 12) |
+            (date_enabled ? (1u << 14) : 0u) |
+            (static_cast<uint32_t>(datm & 1u) << 15) |
+            (zte_enabled ? (1u << 16) : 0u) |
+            (static_cast<uint32_t>(ztst & 3u) << 17);
+        st.fb_mask       = fb_mask;
+        st.fog_color_rgb = fog_color_rgb;
+        st.recomp_tag    = semantic_tag;
+        return st;
+    }
+};
+
+// Registradores completos de textura, framebuffer e transferência (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
+struct GsRegisterFile {
+    uint8_t  prim_type = 3; // 0=Point, 1=Line, 2=LineStrip, 3=Tri, 4=TriStrip, 5=TriFan, 6=Sprite
+    uint8_t  active_ctx = 0; // 0 = Context 1, 1 = Context 2
+    GsContextRegs ctx[2]{};
+
+    // XYOFFSET_1/2 em pixels (raw 12.4 / 16.0f)
+    float    xyoffset[2][2]{};
+    uint32_t fb_base_block[2]{0, 0};
+    uint32_t fb_width_64px[2]{10, 10};
+    uint32_t fb_psm[2]{0, 0};
+    uint32_t zb_base_block[2]{0, 0};
+    uint32_t zb_psm[2]{0x30, 0x30};
+
+    // TEX0_1/2
+    uint32_t tex_tbp0[2]{0, 0};
+    uint32_t tex_tbw[2]{1, 1};
+    uint32_t tex_psm[2]{0, 0};
+    uint32_t tex_w[2]{64, 64};
+    uint32_t tex_h[2]{64, 64};
+    uint32_t tex_cbp[2]{0, 0};
+    uint32_t tex_cpsm[2]{0, 0};
+    uint32_t tex_csm[2]{0, 0};
+    uint32_t tex_csa[2]{0, 0};
+
+    // TEXA
+    uint8_t  texa_ta0 = 0x80;
+    uint8_t  texa_ta1 = 0x80;
+    bool     texa_aem = false;
+
+    // Transferência VRAM (BITBLTBUF / TRXPOS / TRXREG / TRXDIR)
+    uint32_t sbp = 0, sbw = 1, spsm = 0;
+    uint32_t dbp = 0, dbw = 1, dpsm = 0;
+    uint32_t ssax = 0, ssay = 0, dsax = 0, dsay = 0;
+    uint32_t rrw = 0, rrh = 0;
+    uint32_t trxdir = 3;
+
+    // Aplica uma escrita de 64 bits no registrador interno `reg_addr` do GS (A+D / REGLIST)
+    inline void write_reg(uint8_t reg_addr, uint64_t val) noexcept {
+        switch (reg_addr) {
+            case 0x00u: { // PRIM
+                prim_type  = static_cast<uint8_t>(val & 0x7u);
+                active_ctx = static_cast<uint8_t>((val >> 9) & 1u);
+                auto& c = ctx[active_ctx];
+                c.iip         = ((val >> 3) & 1u) != 0u;
+                c.tme         = ((val >> 4) & 1u) != 0u;
+                c.fge         = ((val >> 5) & 1u) != 0u;
+                c.abe_enabled = ((val >> 6) & 1u) != 0u;
+                break;
+            }
+            case 0x06u: // TEX0_1
+            case 0x07u: { // TEX0_2
+                const int i = (reg_addr == 0x07u) ? 1 : 0;
+                tex_tbp0[i] = static_cast<uint32_t>(val & 0x3FFFu);
+                tex_tbw[i]  = static_cast<uint32_t>((val >> 14) & 0x3Fu);
+                tex_psm[i]  = static_cast<uint32_t>((val >> 20) & 0x3Fu);
+                tex_w[i]    = 1u << static_cast<uint32_t>((val >> 26) & 0xFu);
+                tex_h[i]    = 1u << static_cast<uint32_t>((val >> 30) & 0xFu);
+                ctx[i].tcc  = ((val >> 34) & 1u) != 0u;
+                ctx[i].tfx  = static_cast<uint8_t>((val >> 35) & 0x3u);
+                tex_cbp[i]  = static_cast<uint32_t>((val >> 37) & 0x3FFFu);
+                tex_cpsm[i] = static_cast<uint32_t>((val >> 51) & 0xFu);
+                tex_csm[i]  = static_cast<uint32_t>((val >> 55) & 1u);
+                tex_csa[i]  = static_cast<uint32_t>((val >> 56) & 0x1Fu);
+                break;
+            }
+            case 0x08u: // CLAMP_1
+            case 0x09u: { // CLAMP_2
+                const int i = (reg_addr == 0x09u) ? 1 : 0;
+                const uint32_t wms  = static_cast<uint32_t>(val & 3u);
+                const uint32_t wmt  = static_cast<uint32_t>((val >> 2) & 3u);
+                const uint32_t minu = static_cast<uint32_t>((val >> 4) & 0x3FFu);
+                const uint32_t maxu = static_cast<uint32_t>((val >> 14) & 0x3FFu);
+                const uint32_t minv = static_cast<uint32_t>((val >> 24) & 0x3FFu);
+                const uint32_t maxv = static_cast<uint32_t>((val >> 34) & 0x3FFu);
+                ctx[i].clamp_region[0] = wms | (wmt << 2) | (minu << 4) | (maxu << 14);
+                ctx[i].clamp_region[1] = minv | (maxv << 10);
+                break;
+            }
+            case 0x18u: // XYOFFSET_1
+            case 0x19u: { // XYOFFSET_2
+                const int i = (reg_addr == 0x19u) ? 1 : 0;
+                xyoffset[i][0] = static_cast<float>(val & 0xFFFFu) * (1.0f / 16.0f);
+                xyoffset[i][1] = static_cast<float>((val >> 32) & 0xFFFFu) * (1.0f / 16.0f);
+                break;
+            }
+            case 0x3Bu: // TEXA
+                texa_ta0 = static_cast<uint8_t>(val & 0xFFu);
+                texa_aem = ((val >> 15) & 1u) != 0u;
+                texa_ta1 = static_cast<uint8_t>((val >> 32) & 0xFFu);
+                break;
+            case 0x3Du: // FOGCOL
+                ctx[0].fog_color_rgb = static_cast<uint32_t>(val & 0x00FFFFFFu);
+                ctx[1].fog_color_rgb = static_cast<uint32_t>(val & 0x00FFFFFFu);
+                break;
+            case 0x40u: // SCISSOR_1
+            case 0x41u: { // SCISSOR_2
+                const int i = (reg_addr == 0x41u) ? 1 : 0;
+                const uint32_t x0 = static_cast<uint32_t>(val & 0x7FFu);
+                const uint32_t x1 = static_cast<uint32_t>((val >> 16) & 0x7FFu);
+                const uint32_t y0 = static_cast<uint32_t>((val >> 32) & 0x7FFu);
+                const uint32_t y1 = static_cast<uint32_t>((val >> 48) & 0x7FFu);
+                ctx[i].clamp_region[2] = x0 | (x1 << 16);
+                ctx[i].clamp_region[3] = y0 | (y1 << 16);
+                break;
+            }
+            case 0x42u: // ALPHA_1
+            case 0x43u: { // ALPHA_2
+                const int i = (reg_addr == 0x43u) ? 1 : 0;
+                ctx[i].alpha_a   = static_cast<uint8_t>(val & 3u);
+                ctx[i].alpha_b   = static_cast<uint8_t>((val >> 2) & 3u);
+                ctx[i].alpha_c   = static_cast<uint8_t>((val >> 4) & 3u);
+                ctx[i].alpha_d   = static_cast<uint8_t>((val >> 6) & 3u);
+                ctx[i].alpha_fix = static_cast<uint8_t>((val >> 32) & 0xFFu);
+                break;
+            }
+            case 0x46u: // COLCLAMP
+                ctx[0].colclamp_enabled = (val & 1u) != 0u;
+                ctx[1].colclamp_enabled = (val & 1u) != 0u;
+                break;
+            case 0x47u: // TEST_1
+            case 0x48u: { // TEST_2
+                const int i = (reg_addr == 0x48u) ? 1 : 0;
+                ctx[i].ate_enabled  = (val & 1u) != 0u;
+                ctx[i].atst         = static_cast<uint8_t>((val >> 1) & 7u);
+                ctx[i].aref         = static_cast<uint8_t>((val >> 4) & 0xFFu);
+                ctx[i].afail        = static_cast<uint8_t>((val >> 12) & 3u);
+                ctx[i].date_enabled = ((val >> 14) & 1u) != 0u;
+                ctx[i].datm         = static_cast<uint8_t>((val >> 15) & 1u);
+                ctx[i].zte_enabled  = ((val >> 16) & 1u) != 0u;
+                ctx[i].ztst         = static_cast<uint8_t>((val >> 17) & 3u);
+                break;
+            }
+            case 0x49u: // PABE
+                ctx[0].pabe_enabled = (val & 1u) != 0u;
+                ctx[1].pabe_enabled = (val & 1u) != 0u;
+                break;
+            case 0x4Au: // FBA_1
+                ctx[0].fba_enabled = (val & 1u) != 0u;
+                break;
+            case 0x4Bu: // FBA_2
+                ctx[1].fba_enabled = (val & 1u) != 0u;
+                break;
+            case 0x4Cu: // FRAME_1
+            case 0x4Du: { // FRAME_2
+                const int i = (reg_addr == 0x4Du) ? 1 : 0;
+                fb_base_block[i] = static_cast<uint32_t>((val & 0x1FFu) << 5);
+                fb_width_64px[i] = static_cast<uint32_t>((val >> 16) & 0x3Fu);
+                fb_psm[i]        = static_cast<uint32_t>((val >> 24) & 0x3Fu);
+                ctx[i].fb_mask   = static_cast<uint32_t>((val >> 32) & 0xFFFFFFFFu);
+                break;
+            }
+            case 0x4Eu: // ZBUF_1
+            case 0x4Fu: { // ZBUF_2
+                const int i = (reg_addr == 0x4Fu) ? 1 : 0;
+                zb_base_block[i] = static_cast<uint32_t>((val & 0x1FFu) << 5);
+                zb_psm[i]        = static_cast<uint32_t>(0x30u | ((val >> 24) & 0xFu));
+                ctx[i].zmsk      = ((val >> 32) & 1u) != 0u;
+                break;
+            }
+            case 0x50u: // BITBLTBUF
+                sbp  = static_cast<uint32_t>(val & 0x3FFFu);
+                sbw  = static_cast<uint32_t>((val >> 16) & 0x3Fu);
+                spsm = static_cast<uint32_t>((val >> 24) & 0x3Fu);
+                dbp  = static_cast<uint32_t>((val >> 32) & 0x3FFFu);
+                dbw  = static_cast<uint32_t>((val >> 48) & 0x3Fu);
+                dpsm = static_cast<uint32_t>((val >> 56) & 0x3Fu);
+                break;
+            case 0x51u: // TRXPOS
+                ssax = static_cast<uint32_t>(val & 0x7FFu);
+                ssay = static_cast<uint32_t>((val >> 16) & 0x7FFu);
+                dsax = static_cast<uint32_t>((val >> 32) & 0x7FFu);
+                dsay = static_cast<uint32_t>((val >> 48) & 0x7FFu);
+                break;
+            case 0x52u: // TRXREG
+                rrw = static_cast<uint32_t>(val & 0xFFFu);
+                rrh = static_cast<uint32_t>((val >> 32) & 0xFFFu);
+                break;
+            case 0x53u: // TRXDIR
+                trxdir = static_cast<uint32_t>(val & 0x3u);
+                break;
+            default:
+                break;
+        }
+    }
+};
+
+// Predicado exato da Especificação §5.4 para roteamento Fast-Path Raster vs Interlock-Path (ROV)
+[[nodiscard]] constexpr bool requires_interlock_pipeline(const GsContextRegs& r) noexcept {
+    if (r.date_enabled) return true;
+    if (r.pabe_enabled) return true;
+    if (r.fba_enabled)  return true;
+    if (r.ate_enabled && r.afail != 0u) return true;
+    if (r.fb_mask != 0u) {
+        const auto is_full_byte = [](uint32_t byte_m) constexpr { return byte_m == 0x00u || byte_m == 0xFFu; };
+        if (!is_full_byte(r.fb_mask & 0xFFu) ||
+            !is_full_byte((r.fb_mask >> 8) & 0xFFu) ||
+            !is_full_byte((r.fb_mask >> 16) & 0xFFu) ||
+            !is_full_byte((r.fb_mask >> 24) & 0xFFu)) {
+            return true;
+        }
+    }
+    if (r.abe_enabled) {
+        if (!r.colclamp_enabled) return true;
+        if (r.alpha_c == 1u) return true;
+        if (r.alpha_c == 2u && r.alpha_fix > 0x80u) return true;
+    }
+    return false;
+}
+
+} // namespace ps2::gs_vk

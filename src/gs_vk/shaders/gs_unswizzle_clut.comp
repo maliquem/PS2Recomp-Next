@@ -1,0 +1,256 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+// Compute Shader de Unswizzle + Decodificação CLUT (CSM1/CSM2) com tabelas exatas do GS:
+// PSMCT32/24/16/16S, PSMT8, PSMT4 (128x128), PSMT8H, PSMT4HL, PSMT4HH e carry de bloco entre páginas.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, scalar) readonly buffer GsVramU32 {
+    uint vram_u32[];
+};
+
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D out_tex;
+
+layout(push_constant, scalar) uniform UnswizzlePC {
+    uint tbp0;       // Texture base pointer em blocos de 256 bytes (0..16383)
+    uint tbw;        // Texture buffer width em múltiplos de 64 pixels
+    uint psm;        // Formato da textura (0x00=PSMCT32, 0x01=PSMCT24, 0x02=PSMCT16, 0x0A=PSMCT16S, 0x13=PSMT8, 0x14=PSMT4, 0x1B=PSMT8H, 0x24=PSMT4HL, 0x2C=PSMT4HH)
+    uint cbp;        // CLUT base pointer em blocos de 256 bytes
+    uint cpsm;       // Formato da CLUT (0x00=PSMCT32, 0x02=PSMCT16, 0x0A=PSMCT16S)
+    uint csm;        // CLUT storage mode (0=CSM1 swizzled, 1=CSM2 linear)
+    uint csa;        // CLUT entry offset (em múltiplos de 16 entradas)
+    uint tex_aem_ta; // Bits [7:0]=TA0, [15:8]=TA1, [16]=AEM
+    uint width;
+    uint height;
+} pc;
+
+const uint kPageSwizzle32[32] = uint[32](
+     0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+     2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+     8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+    10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u
+);
+
+const uint kPageSwizzle16[32] = uint[32](
+     0u,  2u,  8u, 10u,
+     1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u,
+     5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u,
+    17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u,
+    21u, 23u, 29u, 31u
+);
+
+const uint kPageSwizzle16S[32] = uint[32](
+     0u,  2u, 16u, 18u,
+     1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u,
+     9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u,
+     5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u,
+    13u, 15u, 29u, 31u
+);
+
+const uint kColumnSwizzle32[16] = uint[16](
+    0u, 1u, 4u, 5u, 8u, 9u, 12u, 13u,
+    2u, 3u, 6u, 7u, 10u, 11u, 14u, 15u
+);
+
+const uint kColumnSwizzle16[128] = uint[128](
+      0u,   2u,   8u,  10u,  16u,  18u,  24u,  26u,   1u,   3u,   9u,  11u,  17u,  19u,  25u,  27u,
+      4u,   6u,  12u,  14u,  20u,  22u,  28u,  30u,   5u,   7u,  13u,  15u,  21u,  23u,  29u,  31u,
+     32u,  34u,  40u,  42u,  48u,  50u,  56u,  58u,  33u,  35u,  41u,  43u,  49u,  51u,  57u,  59u,
+     36u,  38u,  44u,  46u,  52u,  54u,  60u,  62u,  37u,  39u,  45u,  47u,  53u,  55u,  61u,  63u,
+     64u,  66u,  72u,  74u,  80u,  82u,  88u,  90u,  65u,  67u,  73u,  75u,  81u,  83u,  89u,  91u,
+     68u,  70u,  76u,  78u,  84u,  86u,  92u,  94u,  69u,  71u,  77u,  79u,  85u,  87u,  93u,  95u,
+     96u,  98u, 104u, 106u, 112u, 114u, 120u, 122u,  97u,  99u, 105u, 107u, 113u, 115u, 121u, 123u,
+    100u, 102u, 108u, 110u, 116u, 118u, 124u, 126u, 101u, 103u, 109u, 111u, 117u, 119u, 125u, 127u
+);
+
+const uint kColumnSwizzle8[128] = uint[128](
+     0u,  4u, 16u, 20u, 32u, 36u, 48u, 52u,  2u,  6u, 18u, 22u, 34u, 38u, 50u, 54u,
+     8u, 12u, 24u, 28u, 40u, 44u, 56u, 60u, 10u, 14u, 26u, 30u, 42u, 46u, 58u, 62u,
+    33u, 37u, 49u, 53u,  1u,  5u, 17u, 21u, 35u, 39u, 51u, 55u,  3u,  7u, 19u, 23u,
+    41u, 45u, 57u, 61u,  9u, 13u, 25u, 29u, 43u, 47u, 59u, 63u, 11u, 15u, 27u, 31u,
+    32u, 36u, 48u, 52u,  0u,  4u, 16u, 20u, 34u, 38u, 50u, 54u,  2u,  6u, 18u, 22u,
+    40u, 44u, 56u, 60u,  8u, 12u, 24u, 28u, 42u, 46u, 58u, 62u, 10u, 14u, 26u, 30u,
+     1u,  5u, 17u, 21u, 33u, 37u, 49u, 53u,  3u,  7u, 19u, 23u, 35u, 39u, 51u, 55u,
+     9u, 13u, 25u, 29u, 41u, 45u, 57u, 61u, 11u, 15u, 27u, 31u, 43u, 47u, 59u, 63u
+);
+
+const uint kColumnSwizzle4[256] = uint[256](
+      0u,   8u,  32u,  40u,  64u,  72u,  96u, 104u,   2u,  10u,  34u,  42u,  66u,  74u,  98u, 106u,
+      4u,  12u,  36u,  44u,  68u,  76u, 100u, 108u,   6u,  14u,  38u,  46u,  70u,  78u, 102u, 110u,
+     16u,  24u,  48u,  56u,  80u,  88u, 112u, 120u,  18u,  26u,  50u,  58u,  82u,  90u, 114u, 122u,
+     20u,  28u,  52u,  60u,  84u,  92u, 116u, 124u,  22u,  30u,  54u,  62u,  86u,  94u, 118u, 126u,
+     65u,  73u,  97u, 105u,   1u,   9u,  33u,  41u,  67u,  75u,  99u, 107u,   3u,  11u,  35u,  43u,
+     69u,  77u, 101u, 109u,   5u,  13u,  37u,  45u,  71u,  79u, 103u, 111u,   7u,  15u,  39u,  47u,
+     81u,  89u, 113u, 121u,  17u,  25u,  49u,  57u,  83u,  91u, 115u, 123u,  19u,  27u,  51u,  59u,
+     85u,  93u, 117u, 125u,  21u,  29u,  53u,  61u,  87u,  95u, 119u, 127u,  23u,  31u,  55u,  63u,
+     64u,  72u,  96u, 104u,   0u,   8u,  32u,  40u,  66u,  74u,  98u, 106u,   2u,  10u,  34u,  42u,
+     68u,  76u, 100u, 108u,   4u,  12u,  36u,  44u,  70u,  78u, 102u, 110u,   6u,  14u,  38u,  46u,
+     80u,  88u, 112u, 120u,  16u,  24u,  48u,  56u,  82u,  90u, 114u, 122u,  18u,  26u,  50u,  58u,
+     84u,  92u, 116u, 124u,  20u,  28u,  52u,  60u,  86u,  94u, 118u, 126u,  22u,  30u,  54u,  62u,
+      1u,   9u,  33u,  41u,  65u,  73u,  97u, 105u,   3u,  11u,  35u,  43u,  67u,  75u,  99u, 107u,
+      5u,  13u,  37u,  45u,  69u,  77u, 101u, 109u,   7u,  15u,  39u,  47u,  71u,  79u, 103u, 111u,
+     17u,  25u,  49u,  57u,  81u,  89u, 113u, 121u,  19u,  27u,  51u,  59u,  83u,  91u, 115u, 123u,
+     21u,  29u,  53u,  61u,  85u,  93u, 117u, 125u,  23u,  31u,  55u,  63u,  87u,  95u, 119u, 127u
+);
+
+uint addr_psmct32_word(uint base_block, uint tbw_64px, uint x, uint y) {
+    uint pitch_pages = max(tbw_64px, 1u);
+    uint page_ofs    = (y >> 5) * pitch_pages + (x >> 6);
+    uint bx          = (x >> 3) & 7u;
+    uint by          = (y >> 3) & 3u;
+    uint block       = (base_block + (page_ofs << 5) + kPageSwizzle32[by * 8u + bx]) & 0x3FFFu;
+
+    uint col         = (y >> 1) & 3u;
+    uint px_in_col   = ((y & 1u) << 3) | (x & 7u);
+    uint word_in_col = kColumnSwizzle32[px_in_col];
+
+    return ((block << 6) + (col << 4) + word_in_col) & 0xFFFFFu;
+}
+
+uint addr_psmct16_byte(uint base_block, uint tbw_64px, uint x, uint y, bool is_16s) {
+    uint pitch_pages = max(tbw_64px, 1u);
+    uint page_ofs    = (y >> 6) * pitch_pages + (x >> 6);
+    uint bx          = (x >> 4) & 3u;
+    uint by          = (y >> 3) & 7u;
+    uint blk_in_page = is_16s ? kPageSwizzle16S[by * 4u + bx] : kPageSwizzle16[by * 4u + bx];
+    uint block       = (base_block + (page_ofs << 5) + blk_in_page) & 0x3FFFu;
+
+    uint lx = x & 15u;
+    uint ly = y & 7u;
+    uint hw_in_blk = kColumnSwizzle16[(ly << 4) | lx];
+    return ((block << 8) + (hw_in_blk << 1)) & 0x3FFFFFu;
+}
+
+uint addr_psmt8_byte(uint base_block, uint tbw_64px, uint x, uint y) {
+    uint pitch_pages = max(tbw_64px >> 1, 1u);
+    uint page_ofs    = (y >> 6) * pitch_pages + (x >> 7);
+    uint bx          = (x >> 4) & 7u;
+    uint by          = (y >> 4) & 3u;
+    uint block       = (base_block + (page_ofs << 5) + kPageSwizzle32[by * 8u + bx]) & 0x3FFFu;
+
+    uint lx          = x & 15u;
+    uint ly          = y & 15u;
+    uint col         = ly >> 2;
+    uint byte_in_col = kColumnSwizzle8[((ly << 4) | lx) & 127u];
+    return ((block << 8) + (col << 6) + byte_in_col) & 0x3FFFFFu;
+}
+
+uint addr_psmt4_nibble(uint base_block, uint tbw_64px, uint x, uint y) {
+    uint pitch_pages = max(tbw_64px >> 1, 1u);
+    uint page_ofs    = (y >> 7) * pitch_pages + (x >> 7);
+    uint bx          = (x >> 5) & 3u;
+    uint by          = (y >> 4) & 7u;
+    uint block       = (base_block + (page_ofs << 5) + kPageSwizzle16[by * 4u + bx]) & 0x3FFFu;
+
+    uint lx          = x & 31u;
+    uint ly          = y & 15u;
+    uint col         = ly >> 2;
+    uint nib_in_col  = kColumnSwizzle4[((ly & 7u) << 5) | lx];
+    return ((block << 9) + (col << 7) + nib_in_col) & 0x7FFFFFu;
+}
+
+uint read_vram_u8(uint byte_addr) {
+    uint w = vram_u32[(byte_addr >> 2) & 0xFFFFFu];
+    return (w >> ((byte_addr & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_vram_u16(uint byte_addr) {
+    uint w = vram_u32[(byte_addr >> 2) & 0xFFFFFu];
+    return (w >> ((byte_addr & 2u) * 8u)) & 0xFFFFu;
+}
+
+uint read_vram_nibble(uint nib_addr) {
+    uint w = vram_u32[(nib_addr >> 3) & 0xFFFFFu];
+    return (w >> ((nib_addr & 7u) * 4u)) & 0xFu;
+}
+
+vec4 unpack_rgba32(uint raw) {
+    return vec4(
+        float(raw & 0xFFu),
+        float((raw >> 8) & 0xFFu),
+        float((raw >> 16) & 0xFFu),
+        float((raw >> 24) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+vec4 unpack_rgba16(uint raw16) {
+    uint r5 = (raw16 & 0x1Fu) << 3;
+    uint g5 = ((raw16 >> 5) & 0x1Fu) << 3;
+    uint b5 = ((raw16 >> 10) & 0x1Fu) << 3;
+    uint a1 = (raw16 >> 15) & 1u;
+
+    uint ta0 = pc.tex_aem_ta & 0xFFu;
+    uint ta1 = (pc.tex_aem_ta >> 8) & 0xFFu;
+    bool aem = ((pc.tex_aem_ta >> 16) & 1u) != 0u;
+
+    uint a8 = (a1 != 0u) ? ta1 : ((aem && (raw16 & 0x7FFFu) == 0u) ? 0u : ta0);
+    return vec4(float(r5), float(g5), float(b5), float(a8)) * (1.0 / 255.0);
+}
+
+uint csm1_swizzle_index(uint idx) {
+    uint bank = idx & 0x18u;
+    return (bank == 0x08u || bank == 0x10u) ? (idx ^ 0x18u) : idx;
+}
+
+vec4 lookup_clut(uint tex_index, bool four_bit) {
+    bool is_16bit = (pc.cpsm == 0x02u || pc.cpsm == 0x0Au);
+    uint csa_mask = is_16bit ? 0x1Fu : 0x0Fu;
+    uint src_idx  = four_bit ? (tex_index & 0xFu) : (tex_index & 0xFFu);
+    uint logical_idx = (src_idx + ((pc.csa & csa_mask) << 4)) & (is_16bit ? 0x1FFu : 0xFFu);
+
+    uint swz = (pc.csm == 0u) ? csm1_swizzle_index(logical_idx) : logical_idx;
+    uint cx  = (pc.csm == 0u) ? (swz & 15u) : swz;
+    uint cy  = (pc.csm == 0u) ? (swz >> 4)  : 0u;
+    uint cbw = (pc.csm == 0u) ? 1u : 4u;
+
+    if (is_16bit) {
+        uint byte_addr = addr_psmct16_byte(pc.cbp, cbw, cx, cy, pc.cpsm == 0x0Au);
+        return unpack_rgba16(read_vram_u16(byte_addr));
+    }
+
+    uint raw = vram_u32[addr_psmct32_word(pc.cbp, cbw, cx, cy)];
+    return unpack_rgba32(raw);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    vec4 color = vec4(0.0);
+    if (pc.psm == 0x00u) { // PSMCT32
+        uint w = vram_u32[addr_psmct32_word(pc.tbp0, pc.tbw, gid.x, gid.y)];
+        color = unpack_rgba32(w);
+    } else if (pc.psm == 0x01u) { // PSMCT24 (Alpha expandido via TEXA.TA0 / AEM)
+        uint w = vram_u32[addr_psmct32_word(pc.tbp0, pc.tbw, gid.x, gid.y)];
+        uint ta0 = pc.tex_aem_ta & 0xFFu;
+        bool aem = ((pc.tex_aem_ta >> 16) & 1u) != 0u;
+        uint a8  = (aem && (w & 0x00FFFFFFu) == 0u) ? 0u : ta0;
+        color = unpack_rgba32((w & 0x00FFFFFFu) | (a8 << 24));
+    } else if (pc.psm == 0x02u || pc.psm == 0x0Au) { // PSMCT16 / 16S (swizzle exato)
+        uint byte_addr = addr_psmct16_byte(pc.tbp0, pc.tbw, gid.x, gid.y, pc.psm == 0x0Au);
+        color = unpack_rgba16(read_vram_u16(byte_addr));
+    } else if (pc.psm == 0x13u) { // PSMT8 (swizzle exato + CLUT CSM1/CSM2)
+        uint idx = read_vram_u8(addr_psmt8_byte(pc.tbp0, pc.tbw, gid.x, gid.y));
+        color = lookup_clut(idx, false);
+    } else if (pc.psm == 0x14u) { // PSMT4 (swizzle exato 128x128 + CLUT)
+        uint idx = read_vram_nibble(addr_psmt4_nibble(pc.tbp0, pc.tbw, gid.x, gid.y));
+        color = lookup_clut(idx, true);
+    } else if (pc.psm == 0x1Bu) { // PSMT8H (bits 24..31 de PSMCT32)
+        uint w = vram_u32[addr_psmct32_word(pc.tbp0, pc.tbw, gid.x, gid.y)];
+        color = lookup_clut((w >> 24) & 0xFFu, false);
+    } else if (pc.psm == 0x24u) { // PSMT4HL (bits 24..27 de PSMCT32)
+        uint w = vram_u32[addr_psmct32_word(pc.tbp0, pc.tbw, gid.x, gid.y)];
+        color = lookup_clut((w >> 24) & 0xFu, true);
+    } else if (pc.psm == 0x2Cu) { // PSMT4HH (bits 28..31 de PSMCT32)
+        uint w = vram_u32[addr_psmct32_word(pc.tbp0, pc.tbw, gid.x, gid.y)];
+        color = lookup_clut((w >> 28) & 0xFu, true);
+    }
+
+    imageStore(out_tex, ivec2(gid), color);
+}

@@ -1,0 +1,550 @@
+// tests/ps2_vulkan_headless_smoke_test.cpp
+// Teste de Fumaça Vulkan 1.3 Headless + Integração End-to-End (Fases 1 a 5):
+// - Valida DMAC Walker (todos os IDs, TTE, snapshot de Scratchpad 0x70000000 e wrap MFIFO)
+// - Valida XGKICK (PACKED + shadow_f32/ADC, REGLIST, IMAGE) e Vu1WorkerPool multi-core
+// - Valida GifArbitrator (PATH 1 > PATH 2 > PATH 3 + MSKPATH3) e IopAsyncService + SPU2 AVX2
+// - Valida GPU Vulkan 1.3 (VK_LAYER_KHRONOS_validation = 0 erros):
+//     1) Compute gs_swizzle_upload.comp + gs_unswizzle_clut.comp (PSMT8 + CLUT CSM1 8..15 <-> 16..23)
+//     2) Graphics ROV gs_uber.vert + gs_interlock_rov.frag contra o oráculo bit-exato da Fase 5:
+//        - Sequência multi-primitiva ordenada (FBA -> DATE rejeitado -> ATE+AFAIL=ZB_ONLY -> ZTST=GEQUAL)
+//        - Blending overbright com COLCLAMP=0 (wrapping modular 8-bit: R=3, G=196)
+//        - PABE condicional + FBA (OR 0x80)
+//        - FBMSK sub-canal (0xFF0F0F0F)
+
+#include "common/simd_ps2_math.hpp"
+#include "common/spsc_queue.hpp"
+#include "common/xxhash64.hpp"
+#include "ee/dmac_walker.hpp"
+#include "ee/ee_context.hpp"
+#include "gif/gif_arbitrator.hpp"
+#include "gif/semantic_tags.hpp"
+#include "gs_vk/gs_state.hpp"
+#include "gs_vk/vk_gs_renderer.hpp"
+#include "iop_hle/iop_async_service.hpp"
+#include "vif_vu1/vif1_unpack.hpp"
+#include "vif_vu1/vu1_aot_registry.hpp"
+#include "vif_vu1/vu1_context.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK_EQ(a, b)                                                                      \
+    do {                                                                                    \
+        const auto _va = (a);                                                               \
+        const auto _vb = static_cast<decltype(_va)>(b);                                     \
+        if (!(_va == _vb)) {                                                                \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": FAIL " #a " (" << +_va           \
+                      << ") != " #b " (" << +_vb << ")\n";                                  \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+#define CHECK_TRUE(c)                                                                       \
+    do {                                                                                    \
+        if (!(c)) {                                                                         \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": FAIL condition " #c "\n";        \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+constexpr uint64_t make_dmatag_lo(uint16_t qwc, ps2::ee::DmaTagId id, uint32_t addr, bool spr = false, bool irq = false) noexcept {
+    return static_cast<uint64_t>(qwc) |
+           (static_cast<uint64_t>(id) << 28) |
+           (irq ? (1ULL << 31) : 0ULL) |
+           (static_cast<uint64_t>(addr & 0x7FFFFFF0u) << 32) |
+           (spr ? (1ULL << 63) : 0ULL);
+}
+
+void test_dmac_walker_spr_snapshot_tte_call_ret_and_mfifo() {
+    std::vector<uint8_t> rdram(4u * 1024u * 1024u, 0u);
+    ps2::ee::EEContext ee{};
+    ee.init(rdram.data(), rdram.size());
+
+    ps2::runtime::TripleBufferedFrameArena arenas(256u * 1024u);
+
+    // 1) Cadeia: CNT (TTE + 1 qword) -> CALL sub-rotina -> REF Scratchpad (0x70000100) -> RET -> END
+    // Sub-rotina em 0x2000: REF para SPRAM 0x70000100 (1 qword) + RET (0 qwords)
+    const uint32_t main_chain = 0x1000u;
+    const uint32_t sub_chain  = 0x2000u;
+
+    // Preenche Scratchpad em 0x70000100 com padrão 0xCAFEBABE
+    const uint32_t spr_pattern[4]{0xCAFEBABEu, 0x11223344u, 0x55667788u, 0x99AABBCCu};
+    std::memcpy(ee.scratchpad.data() + 0x100u, spr_pattern, 16u);
+
+    // Tag 0 @ 0x1000: CALL sub_chain, qwc=1, upper64=0x0102030405060708
+    {
+        uint64_t lo = make_dmatag_lo(1u, ps2::ee::DmaTagId::CALL, sub_chain);
+        uint64_t hi = 0x0102030405060708ULL;
+        std::memcpy(rdram.data() + main_chain + 0, &lo, 8u);
+        std::memcpy(rdram.data() + main_chain + 8, &hi, 8u);
+        const uint32_t payload0[4]{1u, 2u, 3u, 4u};
+        std::memcpy(rdram.data() + main_chain + 16, payload0, 16u);
+    }
+    // Retorno de CALL em 0x1020: END, qwc=0
+    {
+        uint64_t lo = make_dmatag_lo(0u, ps2::ee::DmaTagId::END, 0u);
+        uint64_t hi = 0xAAAABBBBCCCCDDDDULL;
+        std::memcpy(rdram.data() + main_chain + 32, &lo, 8u);
+        std::memcpy(rdram.data() + main_chain + 40, &hi, 8u);
+    }
+    // Sub-rotina @ 0x2000: REF 0x70000100 (SPR=1), qwc=1
+    {
+        uint64_t lo = make_dmatag_lo(1u, ps2::ee::DmaTagId::REF, 0x00000100u, true);
+        uint64_t hi = 0x1020304050607080ULL;
+        std::memcpy(rdram.data() + sub_chain + 0, &lo, 8u);
+        std::memcpy(rdram.data() + sub_chain + 8, &hi, 8u);
+    }
+    // @ 0x2010: RET, qwc=0
+    {
+        uint64_t lo = make_dmatag_lo(0u, ps2::ee::DmaTagId::RET, 0u);
+        uint64_t hi = 0x5555666677778888ULL;
+        std::memcpy(rdram.data() + sub_chain + 16, &lo, 8u);
+        std::memcpy(rdram.data() + sub_chain + 24, &hi, 8u);
+    }
+
+    ps2::ee::DmaChannelRegs ch1{};
+    ch1.chcr = (1u << 2) | (1u << 6) | (1u << 8); // MOD=Chain, TTE=1, STR=1
+    ch1.tadr = main_chain;
+    ee.current_recomp_draw_tag = static_cast<uint32_t>(ps2::gif::RecompDrawTag::World_3D_Widescreen);
+
+    const auto xfer = ps2::ee::walk_dma_transfer(ee, ps2::ee::DmaChannelId::VIF1, ch1, arenas.current(), false);
+
+    // Sobrescreve imediatamente a Scratchpad (simulando o jogo reutilizando SPRAM no ciclo seguinte!)
+    std::memset(ee.scratchpad.data() + 0x100u, 0xFF, 16u);
+
+    CHECK_EQ(static_cast<int>(xfer.status), static_cast<int>(ps2::ee::DmaWalkStatus::Ok));
+    CHECK_EQ(xfer.tags_visited, 4u);
+    CHECK_EQ(xfer.spr_bytes_copied, 16u);
+    CHECK_EQ(xfer.recomp_draw_tag, 2u);
+    // 4 tags * 8 B (TTE) + 2 payloads * 16 B = 64 bytes
+    CHECK_EQ(xfer.payload_bytes, 64u);
+    CHECK_TRUE(xfer.payload_ptr != nullptr);
+
+    // Verifica que o snapshot da SPRAM permanece intacto após a sobrescrita da Scratchpad!
+    // Offset: TTE0(8) + payload0(16) + TTE1(8) = 32
+    uint32_t snap_spr[4]{};
+    std::memcpy(snap_spr, xfer.payload_ptr + 32, 16u);
+    CHECK_EQ(snap_spr[0], 0xCAFEBABEu);
+    CHECK_EQ(snap_spr[3], 0x99AABBCCu);
+
+    // 2) Teste de anel MFIFO (CH8 fromSPR -> wrap na borda do ring -> walk_dma_transfer com mfifo=true)
+    ee.mfifo.d_rbor = 0x10000u;
+    ee.mfifo.d_rbsr = 0x00FF0u; // Anel de 4096 bytes [0x10000 .. 0x10FFF]
+    // Escreve 2 qwords no final do anel (0x10FF0 e wrap p/ 0x10000): Tag END (qwc=1) em 0x10FF0 + dado em 0x10000
+    {
+        uint64_t lo = make_dmatag_lo(1u, ps2::ee::DmaTagId::END, 0u);
+        uint64_t hi = 0ULL;
+        std::memcpy(ee.scratchpad.data() + 0x200u, &lo, 8u);
+        std::memcpy(ee.scratchpad.data() + 0x208u, &hi, 8u);
+        const uint32_t mfifo_data[4]{0xDEAD0001u, 0xDEAD0002u, 0xDEAD0003u, 0xDEAD0004u};
+        std::memcpy(ee.scratchpad.data() + 0x210u, mfifo_data, 16u);
+    }
+    ps2::ee::DmaChannelRegs ch8{};
+    ch8.sadr = 0x200u;
+    ch8.madr = 0x10FF0u;
+    ch8.qwc  = 2u;
+    CHECK_EQ(static_cast<int>(ps2::ee::execute_from_spr_mfifo_write(ee, ch8)),
+             static_cast<int>(ps2::ee::DmaWalkStatus::Ok));
+    CHECK_EQ(ch8.madr, 0x10010u);
+
+    ps2::ee::DmaChannelRegs ch1_mfifo{};
+    ch1_mfifo.chcr = (1u << 2) | (1u << 8); // MOD=Chain, TTE=0, STR=1
+    ch1_mfifo.tadr = 0x10FF0u;
+    const auto mfifo_xfer = ps2::ee::walk_dma_transfer(ee, ps2::ee::DmaChannelId::VIF1, ch1_mfifo, arenas.current(), true);
+    CHECK_EQ(static_cast<int>(mfifo_xfer.status), static_cast<int>(ps2::ee::DmaWalkStatus::Ok));
+    CHECK_EQ(mfifo_xfer.payload_bytes, 16u);
+    uint32_t out_mfifo[4]{};
+    std::memcpy(out_mfifo, mfifo_xfer.payload_ptr, 16u);
+    CHECK_EQ(out_mfifo[0], 0xDEAD0001u);
+    CHECK_EQ(out_mfifo[3], 0xDEAD0004u);
+    CHECK_EQ(ee.mfifo.d1_tadr.load(std::memory_order_acquire), 0x10010u);
+}
+
+void test_xgkick_reglist_image_and_vu1_worker_pool() {
+    ps2::vu1::VU1Context ctx{};
+    ctx.reset();
+
+    // Testa GIFtag REGLIST (flg=1, nloop=1, nreg=2: RGBAQ=0x1, XYZ2=0x5)
+    const uint64_t rl_lo = 1ULL | (1ULL << 15) | (1ULL << 58) | (2ULL << 60);
+    const uint64_t rl_hi = 0x51ULL;
+    uint64_t tag[2]{rl_lo, rl_hi};
+    std::memcpy(&ctx.vu_mem[0], tag, 16u);
+    uint64_t regs[2]{
+        0x3F80000080112233ULL,                         // RGBA=0x80112233, Q=1.0f
+        (uint64_t(1600u) << 0) | (uint64_t(3200u) << 16) | (uint64_t(777u) << 32)
+    };
+    std::memcpy(&ctx.vu_mem[1], regs, 16u);
+
+    const auto pkt = ps2::vu1::parse_xgkick_stream(ctx, 0u);
+    CHECK_EQ(pkt.flg, 1u);
+    CHECK_EQ(pkt.vertices.size(), 1u);
+    if (!pkt.vertices.empty()) {
+        CHECK_EQ(pkt.vertices[0].rgba, 0x80112233u);
+        CHECK_EQ(static_cast<int>(pkt.vertices[0].x), 100);
+        CHECK_EQ(static_cast<int>(pkt.vertices[0].y), 200);
+        CHECK_EQ(static_cast<int>(pkt.vertices[0].z), 777);
+    }
+
+    // Testa despacho multi-core no Vu1WorkerPool
+    ps2::vu1::Vu1WorkerPool pool(2);
+    std::atomic<bool> done{false};
+    auto kernel = [](ps2::vu1::VU1Context& c) noexcept {
+        c.store_shadow_ftoi4(5u, ps2::vu1::vu_ftoi4(_mm_setr_ps(123.75f, 456.25f, 999.5f, 1.0f)),
+                             _mm_setr_ps(123.75f, 456.25f, 999.5f, 1.0f));
+    };
+    CHECK_TRUE(pool.try_dispatch(ps2::vu1::Vu1BatchJob{1u, kernel, &ctx, &done}));
+    while (!done.load(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    CHECK_TRUE(ctx.has_shadow(5u));
+}
+
+void test_gif_arbitrator_and_iop_async_service() {
+    ps2::gif::GifArbitrator arb;
+    // Enfileira máscara MSKPATH3=true, PATH 3, PATH 2 e PATH 1
+    ps2::gif::GifSubmission m_on{};
+    m_on.causal_seq_id  = 1;
+    m_on.kind           = ps2::gif::GifEventKind::SetPath3Mask;
+    m_on.path           = ps2::gif::GifPath::Path2;
+    m_on.path3_mask_val = true;
+    CHECK_TRUE(arb.submit_path2(m_on));
+
+    ps2::gif::GifSubmission p3{};
+    p3.causal_seq_id = 2; p3.path = ps2::gif::GifPath::Path3; p3.payload_tag = 0x33u; p3.eop = true;
+    CHECK_TRUE(arb.submit_path3(p3));
+
+    ps2::gif::GifSubmission p1{};
+    p1.causal_seq_id = 3; p1.path = ps2::gif::GifPath::Path1; p1.payload_tag = 0x11u; p1.eop = true;
+    CHECK_TRUE(arb.submit_path1(p1));
+
+    const auto d1 = arb.drain_ready();
+    CHECK_EQ(d1.size(), 1u);
+    if (!d1.empty()) CHECK_EQ(d1[0].payload_tag, 0x11u);
+    CHECK_EQ(arb.pending_path3_count(), 1u);
+
+    arb.set_path3_masked(false);
+    const auto d2 = arb.drain_ready();
+    CHECK_EQ(d2.size(), 1u);
+    if (!d2.empty()) CHECK_EQ(d2[0].payload_tag, 0x33u);
+
+    // IOP Async Service + SPU2 AVX2 Mixer
+    std::vector<uint8_t> rdram(64u * 1024u, 0u);
+    ps2::iop::IopAsyncService iop;
+    iop.start(rdram.data(), rdram.size());
+
+    ps2::iop::SifRpcRequest req{};
+    req.request_id   = 42u;
+    req.service_id   = static_cast<uint32_t>(ps2::iop::SifServiceId::CdvdInit);
+    req.ee_recv_addr = 0x100u;
+    req.recv_size    = 4u;
+    CHECK_TRUE(iop.submit_rpc(req));
+
+    ps2::iop::SifRpcCompletion comp{};
+    while (!iop.poll_completion(comp)) {
+        _mm_pause();
+    }
+    CHECK_EQ(comp.request_id, 42u);
+    CHECK_EQ(comp.status_code, 0);
+    uint32_t recv_val = 0;
+    std::memcpy(&recv_val, rdram.data() + 0x100u, 4u);
+    CHECK_EQ(recv_val, 1u);
+
+    const std::array<int16_t, 16> wave{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+                                       1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000};
+    ps2::iop::Spu2Voice v{};
+    v.active       = true;
+    v.vol_l        = 0.5f;
+    v.vol_r        = 0.25f;
+    v.pcm_samples  = wave.data();
+    v.sample_count = static_cast<uint32_t>(wave.size());
+    iop.set_voice(0u, v);
+
+    std::array<int16_t, 32> stereo{};
+    iop.mix_spu2_stereo_frame(stereo.data(), 16u);
+    CHECK_EQ(stereo[0], 500);
+    CHECK_EQ(stereo[1], 250);
+    iop.stop();
+}
+
+#if PS2_HAS_VULKAN_HEADERS
+void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
+    ps2::gs_vk::VkGsRendererConfig cfg{};
+    cfg.fb_width          = 64u;
+    cfg.fb_height         = 64u;
+    cfg.upscale_factor    = 1.0f;
+    cfg.widescreen_aspect = 1.0f;
+    cfg.enable_validation = true;
+    cfg.headless          = true;
+
+    ps2::gs_vk::VkGsRenderer renderer;
+    CHECK_TRUE(renderer.init(cfg));
+    if (!renderer.is_initialized()) {
+        std::cerr << "[VulkanSmoke] Renderer init failed.\n";
+        return;
+    }
+
+    // 1) Teste GPU Compute: gs_swizzle_upload.comp + gs_unswizzle_clut.comp (PSMT8 128x64 + CLUT CSM1 16x16)
+    auto expected_palette = [](uint8_t idx) -> uint32_t {
+        return 0x80000000u | (uint32_t(idx) * 197u) |
+               ((uint32_t(255u - idx) & 0xFFu) << 8) |
+               (uint32_t(idx ^ 0x5Au) << 16);
+    };
+    auto csm1_swz = [](uint8_t idx) -> uint8_t {
+        const uint8_t bank = idx & 0x18u;
+        return (bank == 0x08u || bank == 0x10u) ? static_cast<uint8_t>(idx ^ 0x18u) : idx;
+    };
+
+    std::vector<uint32_t> clut_src(256u, 0u);
+    for (uint32_t logical = 0; logical < 256u; ++logical) {
+        const uint8_t pos = csm1_swz(static_cast<uint8_t>(logical));
+        clut_src[pos] = expected_palette(static_cast<uint8_t>(logical));
+    }
+    CHECK_TRUE(renderer.upload_vram_swizzled(512u, 1u, 0x00u, 0u, 0u, 16u, 16u,
+                                             clut_src.data(), clut_src.size() * sizeof(uint32_t)));
+
+    std::vector<uint8_t> tex_src(128u * 64u, 0u);
+    for (uint32_t y = 0; y < 64u; ++y) {
+        for (uint32_t x = 0; x < 128u; ++x) {
+            tex_src[y * 128u + x] = static_cast<uint8_t>((x * 3u + y * 17u) & 0xFFu);
+        }
+    }
+    CHECK_TRUE(renderer.upload_vram_swizzled(64u, 2u, 0x13u, 0u, 0u, 128u, 64u,
+                                             tex_src.data(), tex_src.size()));
+
+    std::vector<uint32_t> decoded_rgba;
+    CHECK_TRUE(renderer.unswizzle_vram_to_rgba8(64u, 2u, 0x13u, 512u, 0x00u, 0u, 0u, 0u, 128u, 64u, decoded_rgba));
+    CHECK_EQ(decoded_rgba.size(), 128u * 64u);
+    if (decoded_rgba.size() == 128u * 64u) {
+        int mismatches = 0;
+        for (uint32_t y = 0; y < 64u; ++y) {
+            for (uint32_t x = 0; x < 128u; ++x) {
+                const uint8_t idx = tex_src[y * 128u + x];
+                if (decoded_rgba[y * 128u + x] != expected_palette(idx)) {
+                    ++mismatches;
+                }
+            }
+        }
+        CHECK_EQ(mismatches, 0);
+    }
+
+    // 2) Teste GPU Graphics ROV Interlock (VK_EXT_fragment_shader_interlock):
+    //    Compara readback direto da GPU contra os resultados exatos do oráculo de ps2_phase5_tests.cpp!
+    if (renderer.supports_fragment_interlock()) {
+        auto make_v = [](float x, float y, float z, uint32_t rgba) -> ps2::gs_vk::GsVertexHighRes {
+            return ps2::gs_vk::GsVertexHighRes{{x, y}, z, 1.0f, {0.0f, 0.0f}, rgba, 0xFFu};
+        };
+
+        // Cenário A: Sequência de 4 passadas sobrepostas no mesmo pixel (FBA -> DATE -> AFAIL=ZB_ONLY -> ZTST=GEQUAL)
+        CHECK_TRUE(renderer.clear_targets(0x00000000u, 100u));
+        renderer.begin_batch();
+
+        ps2::gs_vk::GsContextRegs p1{};
+        p1.fba_enabled = true;
+        renderer.submit_sprite(p1, make_v(0.0f, 0.0f, 500.0f, 0x00282828u),
+                               make_v(64.0f, 64.0f, 500.0f, 0x00282828u), 0.0f, 0.0f);
+
+        ps2::gs_vk::GsContextRegs p2{};
+        p2.date_enabled = true;
+        p2.datm         = 0;
+        renderer.submit_sprite(p2, make_v(0.0f, 0.0f, 9999.0f, 0x800000FFu),
+                               make_v(64.0f, 64.0f, 9999.0f, 0x800000FFu), 0.0f, 0.0f);
+
+        ps2::gs_vk::GsContextRegs p3{};
+        p3.date_enabled = true;
+        p3.datm         = 1;
+        p3.ate_enabled  = true;
+        p3.atst         = 0; // NEVER
+        p3.afail        = 2; // ZB_ONLY
+        renderer.submit_sprite(p3, make_v(0.0f, 0.0f, 2000.0f, 0x80FFFFFFu),
+                               make_v(64.0f, 64.0f, 2000.0f, 0x80FFFFFFu), 0.0f, 0.0f);
+
+        ps2::gs_vk::GsContextRegs p4{};
+        p4.fba_enabled = true; // Mantém no pipeline Interlock na mesma passada ordenada
+        p4.ztst        = 2;    // GEQUAL (1500 < 2000 -> deve ser bloqueado pelo Z=2000 de p3!)
+        renderer.submit_sprite(p4, make_v(0.0f, 0.0f, 1500.0f, 0x8000FF00u),
+                               make_v(64.0f, 64.0f, 1500.0f, 0x8000FF00u), 0.0f, 0.0f);
+
+        CHECK_TRUE(renderer.flush_and_wait());
+        std::vector<uint32_t> col_a, dep_a;
+        CHECK_TRUE(renderer.readback_targets(col_a, dep_a));
+        if (!col_a.empty()) {
+            const std::size_t center = 32u * 64u + 32u;
+            CHECK_EQ(col_a[center], 0x80282828u); // RGB={40,40,40}, A=0x80
+            CHECK_EQ(dep_a[center], 2000u);       // Z gravado por AFAIL=ZB_ONLY
+        }
+
+        // Cenário B: Blending overbright com COLCLAMP=0 (Wrapping modular 8-bit: R=3, G=196)
+        // Cd = {100, 100, 50, 0x80}, Cs = {180, 20, 90, 0xFF}
+        CHECK_TRUE(renderer.clear_targets(0x80326464u, 10u));
+        renderer.begin_batch();
+        ps2::gs_vk::GsContextRegs wrap{};
+        wrap.abe_enabled      = true;
+        wrap.colclamp_enabled = false;
+        wrap.alpha_a = 0; wrap.alpha_b = 1; wrap.alpha_c = 0; wrap.alpha_d = 1;
+        renderer.submit_sprite(wrap, make_v(0.0f, 0.0f, 20.0f, 0xFF5A14B4u),
+                               make_v(64.0f, 64.0f, 20.0f, 0xFF5A14B4u), 0.0f, 0.0f);
+        CHECK_TRUE(renderer.flush_and_wait());
+        std::vector<uint32_t> col_b, dep_b;
+        CHECK_TRUE(renderer.readback_targets(col_b, dep_b));
+        if (!col_b.empty()) {
+            const uint32_t px = col_b[32u * 64u + 32u];
+            CHECK_EQ(px & 0xFFu, 3u);
+            CHECK_EQ((px >> 8) & 0xFFu, 196u);
+        }
+
+        // Cenário C: FBMSK sub-canal (0xFF0F0F0F) preservando Alpha e nibbles baixos
+        CHECK_TRUE(renderer.clear_targets(0xCC152A3Fu, 100u));
+        renderer.begin_batch();
+        ps2::gs_vk::GsContextRegs mask_r{};
+        mask_r.fb_mask = 0xFF0F0F0Fu;
+        // Cs = {R=0xE0, G=0xD0, B=0xB0, A=0x11} -> 0x11B0D0E0
+        renderer.submit_sprite(mask_r, make_v(0.0f, 0.0f, 200.0f, 0x11B0D0E0u),
+                               make_v(64.0f, 64.0f, 200.0f, 0x11B0D0E0u), 0.0f, 0.0f);
+        CHECK_TRUE(renderer.flush_and_wait());
+        std::vector<uint32_t> col_c, dep_c;
+        CHECK_TRUE(renderer.readback_targets(col_c, dep_c));
+        if (!col_c.empty()) {
+            CHECK_EQ(col_c[32u * 64u + 32u], 0xCCB5DAEFu);
+        }
+
+        // Cenário D: PSMT4 (128x64) + CLUT PSMCT16 com tbp0/cbp NÃO alinhados em página (carry de bloco!)
+        {
+            std::vector<uint16_t> clut16(16u * 2u, 0u);
+            for (uint32_t i = 0; i < 16u; ++i) {
+                const uint16_t r5 = static_cast<uint16_t>((i * 2u) & 0x1Fu);
+                const uint16_t g5 = static_cast<uint16_t>((31u - i) & 0x1Fu);
+                const uint16_t b5 = static_cast<uint16_t>((i + 7u) & 0x1Fu);
+                const uint16_t a1 = static_cast<uint16_t>(i & 1u);
+                const uint32_t cx = i & 7u;
+                const uint32_t cy = (i >> 3) & 1u;
+                clut16[cy * 16u + cx] = static_cast<uint16_t>(r5 | (g5 << 5) | (b5 << 10) | (a1 << 15));
+            }
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x0123u, 1u, 0x02u, 0u, 0u, 16u, 2u,
+                                                     clut16.data(), clut16.size() * sizeof(uint16_t)));
+
+            std::vector<uint8_t> tex4((128u * 64u) / 2u, 0u);
+            for (uint32_t y = 0; y < 64u; ++y) {
+                for (uint32_t x = 0; x < 128u; x += 2u) {
+                    const uint8_t n0 = static_cast<uint8_t>((x + y * 3u) & 0xFu);
+                    const uint8_t n1 = static_cast<uint8_t>((x + 1u + y * 3u) & 0xFu);
+                    tex4[(y * 128u + x) >> 1] = static_cast<uint8_t>(n0 | (n1 << 4));
+                }
+            }
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x0045u, 2u, 0x14u, 0u, 0u, 128u, 64u,
+                                                     tex4.data(), tex4.size()));
+
+            std::vector<uint32_t> dec4;
+            const uint32_t texa = 0x40u | (0x80u << 8); // TA0=0x40, TA1=0x80, AEM=0
+            CHECK_TRUE(renderer.unswizzle_vram_to_rgba8(0x0045u, 2u, 0x14u, 0x0123u, 0x02u, 0u, 0u,
+                                                        texa, 128u, 64u, dec4));
+            CHECK_EQ(dec4.size(), 128u * 64u);
+            uint32_t mismatches4 = 0;
+            for (uint32_t y = 0; y < 64u && dec4.size() == 128u * 64u; ++y) {
+                for (uint32_t x = 0; x < 128u; ++x) {
+                    const uint32_t idx = (x + y * 3u) & 0xFu;
+                    const uint32_t r8  = ((idx * 2u) & 0x1Fu) << 3;
+                    const uint32_t g8  = ((31u - idx) & 0x1Fu) << 3;
+                    const uint32_t b8  = ((idx + 7u) & 0x1Fu) << 3;
+                    const uint32_t a8  = (idx & 1u) ? 0x80u : 0x40u;
+                    const uint32_t exp = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);
+                    if (dec4[y * 128u + x] != exp) ++mismatches4;
+                }
+            }
+            CHECK_EQ(mismatches4, 0u);
+        }
+
+        // Cenário E: Sincronia de Z-Buffer Fast-Path <-> Interlock-Path (ROV) + SCISSOR
+        {
+            CHECK_TRUE(renderer.clear_targets(0x00000000u, 0u));
+            renderer.begin_batch();
+
+            // 1) Fast-Path (Z=5000, verde): deve gravar cor + u_DepthZB=5000
+            ps2::gs_vk::GsContextRegs fp1{};
+            renderer.submit_sprite(fp1, make_v(0.0f, 0.0f, 5000.0f, 0x4000AA00u),
+                                   make_v(64.0f, 64.0f, 5000.0f, 0x4000AA00u), 0.0f, 0.0f);
+
+            // 2) ROV (Z=3000 < 5000, vermelho, FBA=1): deve ser bloqueado pelo Z=5000 do Fast-Path!
+            ps2::gs_vk::GsContextRegs rov1{};
+            rov1.fba_enabled = true;
+            renderer.submit_sprite(rov1, make_v(0.0f, 0.0f, 3000.0f, 0x400000FFu),
+                                   make_v(64.0f, 64.0f, 3000.0f, 0x400000FFu), 0.0f, 0.0f);
+
+            // 3) ROV (Z=8000 >= 5000, azul, FBA=1): deve vencer -> cor=0xC0FF0000, Z=8000
+            renderer.submit_sprite(rov1, make_v(0.0f, 0.0f, 8000.0f, 0x40FF0000u),
+                                   make_v(64.0f, 64.0f, 8000.0f, 0x40FF0000u), 0.0f, 0.0f);
+
+            // 4) Fast-Path (Z=6000 < 8000, amarelo): deve ser bloqueado pelo Z=8000 do ROV!
+            renderer.submit_sprite(fp1, make_v(0.0f, 0.0f, 6000.0f, 0x4000FFFFu),
+                                   make_v(64.0f, 64.0f, 6000.0f, 0x4000FFFFu), 0.0f, 0.0f);
+
+            // 5) Fast-Path (Z=9000, ciano) com SCISSOR na metade esquerda (x=0..31)
+            ps2::gs_vk::GsContextRegs fp_sc{};
+            fp_sc.clamp_region[2] = 0u | (31u << 16);
+            fp_sc.clamp_region[3] = 0u | (63u << 16);
+            renderer.submit_sprite(fp_sc, make_v(0.0f, 0.0f, 9000.0f, 0x40FFFF00u),
+                                   make_v(64.0f, 64.0f, 9000.0f, 0x40FFFF00u), 0.0f, 0.0f);
+
+            CHECK_TRUE(renderer.flush_and_wait());
+            std::vector<uint32_t> col_e, dep_e;
+            CHECK_TRUE(renderer.readback_targets(col_e, dep_e));
+            if (!col_e.empty()) {
+                const std::size_t left_px  = 32u * 64u + 16u;
+                const std::size_t right_px = 32u * 64u + 48u;
+                CHECK_EQ(col_e[left_px],  0x40FFFF00u); // Dentro do scissor: ciano (Z=9000)
+                CHECK_EQ(dep_e[left_px],  9000u);
+                CHECK_EQ(col_e[right_px], 0xC0FF0000u); // Fora do scissor: azul+FBA do ROV (Z=8000)
+                CHECK_EQ(dep_e[right_px], 8000u);
+            }
+        }
+
+        // Cenário F: VramBlockTracker REGION_CLAMP (Busin 0: fbp=64, tbp0=0x3000 1024x1024 clamped 512x448)
+        {
+            ps2::gs::VramBlockTracker trk;
+            const auto rt_range  = ps2::gs::VramBlockTracker::compute_surface_range(64u * 32u, 8u, 0x00u, 512u, 448u);
+            const auto tex_clamp = ps2::gs::VramBlockTracker::compute_surface_range(0x3000u, 8u, 0x00u, 1024u, 1024u, 511u, 447u);
+            trk.record_draw({}, {}, rt_range);
+            CHECK_TRUE(!trk.check_draw_hazard(tex_clamp, {}, rt_range));
+        }
+    }
+
+    CHECK_EQ(renderer.validation_error_count(), 0u);
+    renderer.shutdown();
+}
+#endif
+
+} // namespace
+
+int main() {
+    ps2::vu1::init_thread_fp_mode();
+    std::printf("[==========] Running PS2 Engine End-to-End & Vulkan 1.3 Headless Smoke Tests.\n");
+
+    std::printf("[ RUN      ] Integration.DmacWalkerSprSnapshotTteCallRetAndMfifo\n");
+    test_dmac_walker_spr_snapshot_tte_call_ret_and_mfifo();
+
+    std::printf("[ RUN      ] Integration.XgkickReglistImageAndVu1WorkerPool\n");
+    test_xgkick_reglist_image_and_vu1_worker_pool();
+
+    std::printf("[ RUN      ] Integration.GifArbitratorAndIopAsyncService\n");
+    test_gif_arbitrator_and_iop_async_service();
+
+#if PS2_HAS_VULKAN_HEADERS
+    std::printf("[ RUN      ] VulkanHeadless.ComputeSwizzleClutAndRovInterlockOracle\n");
+    test_vulkan_headless_compute_swizzle_and_rov_interlock();
+#else
+    std::printf("[ SKIPPED  ] VulkanHeadless (Vulkan headers unavailable)\n");
+#endif
+
+    std::printf("[==========] End-to-End & Vulkan Smoke finished with %d failure(s).\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,231 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+// Compute Shader de Upload HOST->LOCAL (BITBLTBUF + TRXDIR) com tabelas exatas de silício do GS:
+// PSMCT32/24/8H/Z32, PSMCT16/16S, PSMT8 e PSMT4 (PageSwizzle + ColumnSwizzle + carry de bloco entre páginas).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, scalar) readonly buffer UploadStagingU32 {
+    uint src_u32[];
+};
+
+// VRAM canônica de 4 MiB (1.048.576 palavras de 32 bits); escritas sub-word usam atomicAnd/atomicOr
+layout(set = 0, binding = 1, scalar) buffer GsVramU32 {
+    uint vram_u32[];
+};
+
+layout(push_constant, scalar) uniform SwizzleUploadPC {
+    uint dbp;          // Destination base pointer em blocos de 256 bytes (0..16383)
+    uint dbw;          // Destination buffer width em múltiplos de 64 pixels
+    uint dpsm;         // Formato destino (0x00=PSMCT32, 0x01=PSMCT24, 0x02=PSMCT16, 0x0A=PSMCT16S, 0x13=PSMT8, 0x14=PSMT4, 0x1B=PSMT8H, 0x30/31=PSMZ32/24)
+    uint dsax;         // Destination rect X offset
+    uint dsay;         // Destination rect Y offset
+    uint rrw;          // Transfer width em pixels
+    uint rrh;          // Transfer height em pixels
+    uint src_word_ofs; // Offset inicial em palavras de 32 bits no staging buffer
+} pc;
+
+const uint kPageSwizzle32[32] = uint[32](
+     0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+     2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+     8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+    10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u
+);
+
+const uint kPageSwizzleZ32[32] = uint[32](
+    24u, 25u, 28u, 29u,  8u,  9u, 12u, 13u,
+    26u, 27u, 30u, 31u, 10u, 11u, 14u, 15u,
+    16u, 17u, 20u, 21u,  0u,  1u,  4u,  5u,
+    18u, 19u, 22u, 23u,  2u,  3u,  6u,  7u
+);
+
+// Compartilhado entre PSMCT16 e PSMT4 (4x8 blocos por página)
+const uint kPageSwizzle16[32] = uint[32](
+     0u,  2u,  8u, 10u,
+     1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u,
+     5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u,
+    17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u,
+    21u, 23u, 29u, 31u
+);
+
+const uint kPageSwizzle16S[32] = uint[32](
+     0u,  2u, 16u, 18u,
+     1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u,
+     9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u,
+     5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u,
+    13u, 15u, 29u, 31u
+);
+
+const uint kColumnSwizzle32[16] = uint[16](
+    0u, 1u, 4u, 5u, 8u, 9u, 12u, 13u,
+    2u, 3u, 6u, 7u, 10u, 11u, 14u, 15u
+);
+
+// Bloco PSMCT16/16S: 16x8 pixels (128 halfwords = 256 B)
+const uint kColumnSwizzle16[128] = uint[128](
+      0u,   2u,   8u,  10u,  16u,  18u,  24u,  26u,   1u,   3u,   9u,  11u,  17u,  19u,  25u,  27u,
+      4u,   6u,  12u,  14u,  20u,  22u,  28u,  30u,   5u,   7u,  13u,  15u,  21u,  23u,  29u,  31u,
+     32u,  34u,  40u,  42u,  48u,  50u,  56u,  58u,  33u,  35u,  41u,  43u,  49u,  51u,  57u,  59u,
+     36u,  38u,  44u,  46u,  52u,  54u,  60u,  62u,  37u,  39u,  45u,  47u,  53u,  55u,  61u,  63u,
+     64u,  66u,  72u,  74u,  80u,  82u,  88u,  90u,  65u,  67u,  73u,  75u,  81u,  83u,  89u,  91u,
+     68u,  70u,  76u,  78u,  84u,  86u,  92u,  94u,  69u,  71u,  77u,  79u,  85u,  87u,  93u,  95u,
+     96u,  98u, 104u, 106u, 112u, 114u, 120u, 122u,  97u,  99u, 105u, 107u, 113u, 115u, 121u, 123u,
+    100u, 102u, 108u, 110u, 116u, 118u, 124u, 126u, 101u, 103u, 109u, 111u, 117u, 119u, 125u, 127u
+);
+
+const uint kColumnSwizzle8[128] = uint[128](
+     0u,  4u, 16u, 20u, 32u, 36u, 48u, 52u,  2u,  6u, 18u, 22u, 34u, 38u, 50u, 54u,
+     8u, 12u, 24u, 28u, 40u, 44u, 56u, 60u, 10u, 14u, 26u, 30u, 42u, 46u, 58u, 62u,
+    33u, 37u, 49u, 53u,  1u,  5u, 17u, 21u, 35u, 39u, 51u, 55u,  3u,  7u, 19u, 23u,
+    41u, 45u, 57u, 61u,  9u, 13u, 25u, 29u, 43u, 47u, 59u, 63u, 11u, 15u, 27u, 31u,
+    32u, 36u, 48u, 52u,  0u,  4u, 16u, 20u, 34u, 38u, 50u, 54u,  2u,  6u, 18u, 22u,
+    40u, 44u, 56u, 60u,  8u, 12u, 24u, 28u, 42u, 46u, 58u, 62u, 10u, 14u, 26u, 30u,
+     1u,  5u, 17u, 21u, 33u, 37u, 49u, 53u,  3u,  7u, 19u, 23u, 35u, 39u, 51u, 55u,
+     9u, 13u, 25u, 29u, 41u, 45u, 57u, 61u, 11u, 15u, 27u, 31u, 43u, 47u, 59u, 63u
+);
+
+// Linhas 0..7 do bloco PSMT4 (32x16 pixels = 512 nibbles; colunas pares/ímpares repetem mod 8)
+const uint kColumnSwizzle4[256] = uint[256](
+      0u,   8u,  32u,  40u,  64u,  72u,  96u, 104u,   2u,  10u,  34u,  42u,  66u,  74u,  98u, 106u,
+      4u,  12u,  36u,  44u,  68u,  76u, 100u, 108u,   6u,  14u,  38u,  46u,  70u,  78u, 102u, 110u,
+     16u,  24u,  48u,  56u,  80u,  88u, 112u, 120u,  18u,  26u,  50u,  58u,  82u,  90u, 114u, 122u,
+     20u,  28u,  52u,  60u,  84u,  92u, 116u, 124u,  22u,  30u,  54u,  62u,  86u,  94u, 118u, 126u,
+     65u,  73u,  97u, 105u,   1u,   9u,  33u,  41u,  67u,  75u,  99u, 107u,   3u,  11u,  35u,  43u,
+     69u,  77u, 101u, 109u,   5u,  13u,  37u,  45u,  71u,  79u, 103u, 111u,   7u,  15u,  39u,  47u,
+     81u,  89u, 113u, 121u,  17u,  25u,  49u,  57u,  83u,  91u, 115u, 123u,  19u,  27u,  51u,  59u,
+     85u,  93u, 117u, 125u,  21u,  29u,  53u,  61u,  87u,  95u, 119u, 127u,  23u,  31u,  55u,  63u,
+     64u,  72u,  96u, 104u,   0u,   8u,  32u,  40u,  66u,  74u,  98u, 106u,   2u,  10u,  34u,  42u,
+     68u,  76u, 100u, 108u,   4u,  12u,  36u,  44u,  70u,  78u, 102u, 110u,   6u,  14u,  38u,  46u,
+     80u,  88u, 112u, 120u,  16u,  24u,  48u,  56u,  82u,  90u, 114u, 122u,  18u,  26u,  50u,  58u,
+     84u,  92u, 116u, 124u,  20u,  28u,  52u,  60u,  86u,  94u, 118u, 126u,  22u,  30u,  54u,  62u,
+      1u,   9u,  33u,  41u,  65u,  73u,  97u, 105u,   3u,  11u,  35u,  43u,  67u,  75u,  99u, 107u,
+      5u,  13u,  37u,  45u,  69u,  77u, 101u, 109u,   7u,  15u,  39u,  47u,  71u,  79u, 103u, 111u,
+     17u,  25u,  49u,  57u,  81u,  89u, 113u, 121u,  19u,  27u,  51u,  59u,  83u,  91u, 115u, 123u,
+     21u,  29u,  53u,  61u,  85u,  93u, 117u, 125u,  23u,  31u,  55u,  63u,  87u,  95u, 119u, 127u
+);
+
+uint addr_psmct32_word(uint base_block, uint tbw_64px, uint x, uint y, bool is_z) {
+    uint pitch_pages = max(tbw_64px, 1u);
+    uint page_ofs    = (y >> 5) * pitch_pages + (x >> 6);
+    uint bx          = (x >> 3) & 7u;
+    uint by          = (y >> 3) & 3u;
+    uint blk_in_page = is_z ? kPageSwizzleZ32[by * 8u + bx] : kPageSwizzle32[by * 8u + bx];
+    uint block       = (base_block + (page_ofs << 5) + blk_in_page) & 0x3FFFu;
+
+    uint col         = (y >> 1) & 3u;
+    uint px_in_col   = ((y & 1u) << 3) | (x & 7u);
+    uint word_in_col = kColumnSwizzle32[px_in_col];
+
+    return ((block << 6) + (col << 4) + word_in_col) & 0xFFFFFu;
+}
+
+uint addr_psmct16_byte(uint base_block, uint tbw_64px, uint x, uint y, bool is_16s) {
+    uint pitch_pages = max(tbw_64px, 1u);
+    uint page_ofs    = (y >> 6) * pitch_pages + (x >> 6);
+    uint bx          = (x >> 4) & 3u;
+    uint by          = (y >> 3) & 7u;
+    uint blk_in_page = is_16s ? kPageSwizzle16S[by * 4u + bx] : kPageSwizzle16[by * 4u + bx];
+    uint block       = (base_block + (page_ofs << 5) + blk_in_page) & 0x3FFFu;
+
+    uint lx = x & 15u;
+    uint ly = y & 7u;
+    uint hw_in_blk = kColumnSwizzle16[(ly << 4) | lx];
+    return ((block << 8) + (hw_in_blk << 1)) & 0x3FFFFFu;
+}
+
+uint addr_psmt8_byte(uint base_block, uint tbw_64px, uint x, uint y) {
+    uint pitch_pages = max(tbw_64px >> 1, 1u);
+    uint page_ofs    = (y >> 6) * pitch_pages + (x >> 7);
+    uint bx          = (x >> 4) & 7u;
+    uint by          = (y >> 4) & 3u;
+    uint block       = (base_block + (page_ofs << 5) + kPageSwizzle32[by * 8u + bx]) & 0x3FFFu;
+
+    uint lx          = x & 15u;
+    uint ly          = y & 15u;
+    uint col         = ly >> 2;
+    uint byte_in_col = kColumnSwizzle8[((ly << 4) | lx) & 127u];
+    return ((block << 8) + (col << 6) + byte_in_col) & 0x3FFFFFu;
+}
+
+uint addr_psmt4_nibble(uint base_block, uint tbw_64px, uint x, uint y) {
+    uint pitch_pages = max(tbw_64px >> 1, 1u);
+    uint page_ofs    = (y >> 7) * pitch_pages + (x >> 7);
+    uint bx          = (x >> 5) & 3u;
+    uint by          = (y >> 4) & 7u;
+    uint block       = (base_block + (page_ofs << 5) + kPageSwizzle16[by * 4u + bx]) & 0x3FFFu;
+
+    uint lx          = x & 31u;
+    uint ly          = y & 15u;
+    uint col         = ly >> 2;
+    uint nib_in_col  = kColumnSwizzle4[((ly & 7u) << 5) | lx];
+    return ((block << 9) + (col << 7) + nib_in_col) & 0x7FFFFFu;
+}
+
+uint read_src_u8(uint byte_idx) {
+    uint w = src_u32[pc.src_word_ofs + (byte_idx >> 2)];
+    return (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_src_u16(uint half_idx) {
+    uint w = src_u32[pc.src_word_ofs + (half_idx >> 1)];
+    return (w >> ((half_idx & 1u) * 16u)) & 0xFFFFu;
+}
+
+void write_vram_byte_atomic(uint byte_addr, uint val8) {
+    uint word_idx = (byte_addr >> 2) & 0xFFFFFu;
+    uint shift    = (byte_addr & 3u) * 8u;
+    atomicAnd(vram_u32[word_idx], ~(0xFFu << shift));
+    atomicOr(vram_u32[word_idx], (val8 & 0xFFu) << shift);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.rrw || gid.y >= pc.rrh) return;
+
+    uint dst_x = pc.dsax + gid.x;
+    uint dst_y = pc.dsay + gid.y;
+    uint linear_px = gid.y * pc.rrw + gid.x;
+
+    if (pc.dpsm == 0x00u || pc.dpsm == 0x30u) { // PSMCT32 / PSMZ32
+        uint w = src_u32[pc.src_word_ofs + linear_px];
+        vram_u32[addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, pc.dpsm == 0x30u)] = w;
+    } else if (pc.dpsm == 0x01u || pc.dpsm == 0x31u) { // PSMCT24 / PSMZ24 (preserva bits 24..31!)
+        uint b0 = read_src_u8(linear_px * 3u + 0u);
+        uint b1 = read_src_u8(linear_px * 3u + 1u);
+        uint b2 = read_src_u8(linear_px * 3u + 2u);
+        uint rgb24 = b0 | (b1 << 8) | (b2 << 16);
+        uint word_idx = addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, pc.dpsm == 0x31u);
+        atomicAnd(vram_u32[word_idx], 0xFF000000u);
+        atomicOr(vram_u32[word_idx], rgb24);
+    } else if (pc.dpsm == 0x02u || pc.dpsm == 0x0Au) { // PSMCT16 / PSMCT16S (swizzle exato)
+        uint px16 = read_src_u16(linear_px);
+        uint byte_addr = addr_psmct16_byte(pc.dbp, pc.dbw, dst_x, dst_y, pc.dpsm == 0x0Au);
+        uint word_idx  = (byte_addr >> 2) & 0xFFFFFu;
+        uint shift     = (byte_addr & 2u) * 8u;
+        atomicAnd(vram_u32[word_idx], ~(0xFFFFu << shift));
+        atomicOr(vram_u32[word_idx], px16 << shift);
+    } else if (pc.dpsm == 0x13u) { // PSMT8 (8 bpp swizzle exato)
+        uint idx8 = read_src_u8(linear_px);
+        uint byte_addr = addr_psmt8_byte(pc.dbp, pc.dbw, dst_x, dst_y);
+        write_vram_byte_atomic(byte_addr, idx8);
+    } else if (pc.dpsm == 0x1Bu) { // PSMT8H (bits 24..31 de PSMCT32)
+        uint idx8 = read_src_u8(linear_px);
+        uint word_idx = addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, false);
+        atomicAnd(vram_u32[word_idx], 0x00FFFFFFu);
+        atomicOr(vram_u32[word_idx], idx8 << 24);
+    } else if (pc.dpsm == 0x14u) { // PSMT4 (4 bpp swizzle exato 128x128)
+        uint src_byte = read_src_u8(linear_px >> 1);
+        uint nib      = (linear_px & 1u) != 0u ? ((src_byte >> 4) & 0xFu) : (src_byte & 0xFu);
+        uint nib_addr = addr_psmt4_nibble(pc.dbp, pc.dbw, dst_x, dst_y);
+        uint word_idx = (nib_addr >> 3) & 0xFFFFFu;
+        uint shift    = (nib_addr & 7u) * 4u;
+        atomicAnd(vram_u32[word_idx], ~(0xFu << shift));
+        atomicOr(vram_u32[word_idx], nib << shift);
+    }
+}
