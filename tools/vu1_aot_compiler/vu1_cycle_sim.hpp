@@ -128,6 +128,10 @@ struct IrVliwPair {
     return op != UpperOp::Nop && op != UpperOp::Clip;
 }
 
+[[nodiscard]] inline bool is_mac_flag_writing_op(UpperOp op) noexcept {
+    return op == UpperOp::Fmac || op == UpperOp::Opmula || op == UpperOp::Opmsub;
+}
+
 [[nodiscard]] inline bool is_lower_vf_load(LowerOp op) noexcept {
     return op == LowerOp::Lq || op == LowerOp::Lqi || op == LowerOp::Lqd ||
            op == LowerOp::Move || op == LowerOp::Mr32 || op == LowerOp::Mfir ||
@@ -242,7 +246,9 @@ inline void analyze_basic_block_pipelines(std::vector<IrVliwPair>& bb) noexcept 
                     }
                 }
             }
-            mac_events.push_back(FlagEvent{static_cast<int>(idx), cycle + 4u});
+            if (is_mac_flag_writing_op(inst.upper_op)) {
+                mac_events.push_back(FlagEvent{static_cast<int>(idx), cycle + 4u});
+            }
         } else if (inst.upper_op == UpperOp::Clip) {
             clip_events.push_back(FlagEvent{static_cast<int>(idx), cycle + 4u});
         }

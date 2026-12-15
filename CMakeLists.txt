@@ -197,6 +197,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/generated_aot")
     file(GLOB _PS2_GENERATED_VU1_SRCS CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/generated_aot/*.cpp"
     )
+    if(_PS2_GENERATED_VU1_SRCS)
+        if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            set_source_files_properties(${_PS2_GENERATED_VU1_SRCS} PROPERTIES COMPILE_OPTIONS "/fp:precise")
+        else()
+            set_source_files_properties(${_PS2_GENERATED_VU1_SRCS} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        endif()
+    endif()
     list(APPEND PS2_CANONICAL_CORE_SOURCES ${_PS2_GENERATED_VU1_SRCS})
 endif()
 
@@ -316,6 +323,7 @@ if(BUILD_TESTING)
     ps2_register_test_suite(ps2_phase3_phase4_tests "ps2_phase3_phase4_tests.cpp" "Phase3;Phase4;VU1AOT;GSSwizzle")
     ps2_register_test_suite(ps2_phase5_tests        "ps2_phase5_tests.cpp"        "Phase5;GSPixelPipeline;VulkanROV")
     ps2_register_test_suite(ps2_vulkan_headless_smoke_test "ps2_vulkan_headless_smoke_test.cpp" "Phase5;VulkanHeadless;Integration")
+    ps2_register_test_suite(ps2_vu1_aot_strict_tests "ps2_vu1_aot_strict_tests.cpp" "Phase3;VU1AOT;Strict")
 endif()
 
 # ============================================================================

@@ -231,13 +231,16 @@ template <uint8_t Mask>
 // ============================================================================
 struct ScopedPs2Mxcsr {
     unsigned int saved_csr = 0;
+    unsigned int ps2_csr   = 0;
 
     ScopedPs2Mxcsr() noexcept : saved_csr(_mm_getcsr()) {
-        unsigned int csr = saved_csr;
-        csr |= _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON;
-        csr = (csr & ~_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO;
-        _mm_setcsr(csr);
+        ps2_csr = saved_csr | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON;
+        ps2_csr = (ps2_csr & ~_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO;
+        _mm_setcsr(ps2_csr);
     }
+
+    inline void suspend_for_host() const noexcept { _mm_setcsr(saved_csr); }
+    inline void resume_ps2() const noexcept       { _mm_setcsr(ps2_csr); }
 
     ~ScopedPs2Mxcsr() noexcept {
         _mm_setcsr(saved_csr);
@@ -283,32 +286,59 @@ struct ScopedPs2Mxcsr {
     return vu_aot_normalize(_mm_mul_ps(vu_aot_normalize(a), vu_aot_normalize(b)));
 }
 
+[[gnu::always_inline]] inline __m128 vu_aot_abs(__m128 v) noexcept {
+    return vu_abs(vu_aot_normalize(v));
+}
+
+template <int ScaleBits>
+[[gnu::always_inline]] inline __m128 vu_aot_ftoi_scaled(__m128 v) noexcept {
+    constexpr float kScale = static_cast<float>(1u << ScaleBits);
+    const __m128 nv = vu_aot_normalize(v);
+    const __m128 scaled = (ScaleBits == 0) ? nv : _mm_mul_ps(nv, _mm_set1_ps(kScale));
+    const __m128 min_i    = _mm_set1_ps(-2147483648.0f);
+    const __m128 max_i    = _mm_set1_ps(2147483520.0f);
+    const __m128 clamped  = _mm_max_ps(scaled, min_i);
+    const __m128 ovf_mask = _mm_cmpge_ps(clamped, _mm_set1_ps(2147483648.0f));
+    const __m128i conv    = _mm_cvttps_epi32(_mm_min_ps(clamped, max_i));
+    const __m128i sat     = _mm_blendv_epi8(conv, _mm_set1_epi32(0x7FFFFFFF), _mm_castps_si128(ovf_mask));
+    return _mm_castsi128_ps(sat);
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_ftoi0(__m128 v)  noexcept { return vu_aot_ftoi_scaled<0>(v); }
+[[gnu::always_inline]] inline __m128 vu_aot_ftoi4(__m128 v)  noexcept { return vu_aot_ftoi_scaled<4>(v); }
+[[gnu::always_inline]] inline __m128 vu_aot_ftoi12(__m128 v) noexcept { return vu_aot_ftoi_scaled<12>(v); }
+[[gnu::always_inline]] inline __m128 vu_aot_ftoi15(__m128 v) noexcept { return vu_aot_ftoi_scaled<15>(v); }
+
 [[gnu::always_inline]] inline __m128 vu_aot_madd(__m128 acc, __m128 a, __m128 b) noexcept {
-    const __m128 nacc = vu_aot_normalize(acc);
-    const __m128 na   = vu_aot_normalize(a);
-    const __m128 nb   = vu_aot_normalize(b);
-    const __m128 prod = _mm_mul_ps(na, nb);
+    const __m128 nacc  = vu_aot_normalize(acc);
+    const __m128 na    = vu_aot_normalize(a);
+    const __m128 nb    = vu_aot_normalize(b);
+    const __m128 prod  = _mm_mul_ps(na, nb);
+    const __m128 f_res = vu_aot_normalize(_mm_add_ps(nacc, prod));
     const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
     const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
     if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
-        const __m256d d_res = _mm256_add_pd(_mm256_cvtps_pd(nacc), _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb)));
-        return vu_aot_normalize(_mm256_cvtpd_ps(d_res));
+        const __m256d d_prod = _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb));
+        const __m128 d_res   = vu_aot_normalize(_mm256_cvtpd_ps(_mm256_add_pd(_mm256_cvtps_pd(nacc), d_prod)));
+        return _mm_blendv_ps(f_res, d_res, _mm_castsi128_ps(sat));
     }
-    return vu_aot_normalize(_mm_add_ps(nacc, prod));
+    return f_res;
 }
 
 [[gnu::always_inline]] inline __m128 vu_aot_msub(__m128 acc, __m128 a, __m128 b) noexcept {
-    const __m128 nacc = vu_aot_normalize(acc);
-    const __m128 na   = vu_aot_normalize(a);
-    const __m128 nb   = vu_aot_normalize(b);
-    const __m128 prod = _mm_mul_ps(na, nb);
+    const __m128 nacc  = vu_aot_normalize(acc);
+    const __m128 na    = vu_aot_normalize(a);
+    const __m128 nb    = vu_aot_normalize(b);
+    const __m128 prod  = _mm_mul_ps(na, nb);
+    const __m128 f_res = vu_aot_normalize(_mm_sub_ps(nacc, prod));
     const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
     const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
     if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
-        const __m256d d_res = _mm256_sub_pd(_mm256_cvtps_pd(nacc), _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb)));
-        return vu_aot_normalize(_mm256_cvtpd_ps(d_res));
+        const __m256d d_prod = _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb));
+        const __m128 d_res   = vu_aot_normalize(_mm256_cvtpd_ps(_mm256_sub_pd(_mm256_cvtps_pd(nacc), d_prod)));
+        return _mm_blendv_ps(f_res, d_res, _mm_castsi128_ps(sat));
     }
-    return vu_aot_normalize(_mm_sub_ps(nacc, prod));
+    return f_res;
 }
 
 [[gnu::always_inline]] inline __m128 vu_aot_max(__m128 a, __m128 b) noexcept {
@@ -326,6 +356,8 @@ struct ScopedPs2Mxcsr {
 }
 
 [[gnu::always_inline]] inline __m128 vu_aot_opmsub(__m128 acc, __m128 fs, __m128 ft) noexcept {
+    // Matches VU1Interpreter (ps2_vu1_core.cpp:399) and VU1Jit (ps2_vu1_jit.cpp:730):
+    // binary64 exact product subtraction under RZ so backface-cull MAC flags match bit-for-bit.
     const __m128 a      = _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1));
     const __m128 b      = _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2));
     const __m256d d_acc = _mm256_cvtps_pd(vu_aot_normalize(acc));
@@ -349,12 +381,26 @@ struct ScopedPs2Mxcsr {
 [[gnu::always_inline]] inline uint16_t vu_aot_compute_mac_flags(
     __m128 res, uint8_t write_mask, uint16_t& out_status6) noexcept
 {
-    const uint16_t mac = vu_compute_mac_flags(res, write_mask);
+    const __m128i bits    = _mm_castps_si128(res);
+    const __m128i abs_b   = _mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i is_zero = _mm_cmpeq_epi32(abs_b, _mm_setzero_si128());
+    const __m128i is_ovf  = _mm_cmpeq_epi32(abs_b, _mm_set1_epi32(0x7F7FFFFF));
+    const int z_mask = _mm_movemask_ps(_mm_castsi128_ps(is_zero)) & write_mask;
+    const int s_mask = _mm_movemask_ps(res) & write_mask;
+    const int o_mask = _mm_movemask_ps(_mm_castsi128_ps(is_ovf)) & write_mask;
+
+    auto reverse4 = [](int m) noexcept -> uint16_t {
+        return static_cast<uint16_t>(
+            ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3)
+        );
+    };
+    const uint16_t mac = static_cast<uint16_t>(
+        reverse4(z_mask) | (reverse4(s_mask) << 4) | (reverse4(o_mask) << 12)
+    );
     uint16_t st = 0u;
-    if ((mac & 0x000Fu) != 0u) st |= 0x1u; // Z
-    if ((mac & 0x00F0u) != 0u) st |= 0x2u; // S
-    if ((mac & 0x0F00u) != 0u) st |= 0x4u; // U
-    if ((mac & 0xF000u) != 0u) st |= 0x8u; // O
+    if (z_mask != 0) st |= 0x1u; // Z
+    if (s_mask != 0) st |= 0x2u; // S
+    if (o_mask != 0) st |= 0x8u; // O
     out_status6 = st;
     return mac;
 }
