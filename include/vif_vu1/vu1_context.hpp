@@ -43,6 +43,135 @@ struct XgkickParsedPacket {
     std::vector<uint8_t>        image_bytes;
 };
 
+// Fila compacta de latência de 4 ciclos para MAC, STATUS e CLIP (cross-BB e intra-BB)
+struct FlagPipe4 {
+    enum Kind : uint8_t {
+        None   = 0,
+        Mac    = 1,
+        Fsset  = 2,
+        Clip   = 3,
+    };
+
+    struct Entry {
+        uint32_t issue_cycle = 0;
+        uint32_t ready_cycle = 0;
+        uint32_t clip_val    = 0;
+        uint16_t mac_val     = 0;
+        uint16_t status_val  = 0;
+        Kind     kind        = None;
+    };
+
+    static constexpr std::size_t kCap = 16u;
+    std::array<Entry, kCap> slots{};
+    uint8_t  head         = 0;
+    uint8_t  count        = 0;
+    uint32_t working_clip = 0;
+
+    inline void reset(uint32_t init_clip = 0u) noexcept {
+        head         = 0;
+        count        = 0;
+        working_clip = init_clip & 0xFFFFFFu;
+    }
+
+    inline void commit_entry(const Entry& e, uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        if (e.kind == Mac) {
+            mac_flags = e.mac_val;
+            const uint16_t live = e.status_val & 0x3Fu;
+            status_flags = static_cast<uint16_t>((status_flags & 0xFC0u) | live | ((live & 0x3Fu) << 6));
+        } else if (e.kind == Fsset) {
+            status_flags = static_cast<uint16_t>((status_flags & 0x3Fu) | (e.status_val & 0xFC0u));
+        } else if (e.kind == Clip) {
+            clip_flags = e.clip_val & 0xFFFFFFu;
+        }
+    }
+
+    inline void retire(uint32_t cyc, uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        while (count > 0u) {
+            const Entry& front = slots[head];
+            if (front.ready_cycle > cyc) {
+                break;
+            }
+            commit_entry(front, mac_flags, status_flags, clip_flags);
+            head = static_cast<uint8_t>((head + 1u) & (kCap - 1u));
+            --count;
+        }
+    }
+
+    inline void flush_all(uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        while (count > 0u) {
+            commit_entry(slots[head], mac_flags, status_flags, clip_flags);
+            head = static_cast<uint8_t>((head + 1u) & (kCap - 1u));
+            --count;
+        }
+    }
+
+    inline void push(const Entry& e, uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        if (count >= kCap) {
+            commit_entry(slots[head], mac_flags, status_flags, clip_flags);
+            head = static_cast<uint8_t>((head + 1u) & (kCap - 1u));
+            --count;
+        }
+        const uint8_t tail = static_cast<uint8_t>((head + count) & (kCap - 1u));
+        slots[tail] = e;
+        ++count;
+    }
+
+    inline void push_mac(uint32_t cyc, uint16_t mac_v, uint16_t status6,
+                         uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        Entry e{};
+        e.issue_cycle = cyc;
+        e.ready_cycle = cyc + 4u;
+        e.mac_val     = mac_v;
+        e.status_val  = status6;
+        e.kind        = Mac;
+        push(e, mac_flags, status_flags, clip_flags);
+    }
+
+    inline void push_fsset(uint32_t cyc, uint16_t sticky_imm,
+                           uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        for (uint8_t i = 0; i < count; ++i) {
+            Entry& sl = slots[(head + i) & (kCap - 1u)];
+            if (sl.issue_cycle == cyc && sl.kind == Mac) {
+                sl.status_val = 0u;
+            }
+        }
+        Entry e{};
+        e.issue_cycle = cyc;
+        e.ready_cycle = cyc + 4u;
+        e.status_val  = sticky_imm & 0xFC0u;
+        e.kind        = Fsset;
+        push(e, mac_flags, status_flags, clip_flags);
+    }
+
+    inline void push_clip(uint32_t cyc, uint32_t clip6,
+                          uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        working_clip = ((working_clip << 6) | (clip6 & 0x3Fu)) & 0xFFFFFFu;
+        Entry e{};
+        e.issue_cycle = cyc;
+        e.ready_cycle = cyc + 4u;
+        e.clip_val    = working_clip;
+        e.kind        = Clip;
+        push(e, mac_flags, status_flags, clip_flags);
+    }
+
+    inline void push_fcset(uint32_t cyc, uint32_t clip24,
+                           uint16_t& mac_flags, uint16_t& status_flags, uint32_t& clip_flags) noexcept {
+        working_clip = clip24 & 0xFFFFFFu;
+        for (uint8_t i = 0; i < count; ++i) {
+            Entry& sl = slots[(head + i) & (kCap - 1u)];
+            if (sl.issue_cycle == cyc && sl.kind == Clip) {
+                sl.kind = None;
+            }
+        }
+        Entry e{};
+        e.issue_cycle = cyc;
+        e.ready_cycle = cyc + 4u;
+        e.clip_val    = working_clip;
+        e.kind        = Clip;
+        push(e, mac_flags, status_flags, clip_flags);
+    }
+};
+
 // Estado completo da VU1 + Shadow Float Memory pré-FTOI4 (Hard Invariant #5)
 struct alignas(64) VU1Context {
     // 16 KiB VU1 Data Mem (1024 quadwords) — sempre preservada bit-a-bit em inteiros 12.4
@@ -70,6 +199,7 @@ struct alignas(64) VU1Context {
     uint16_t mac_flags   = 0;
     uint16_t status_flags = 0;
     uint32_t rng_state   = 0x3F800000u;
+    FlagPipe4 flag_pipe{};
 
     // 16 KiB Micro Mem (2048 instruções VLIW de 64 bits)
     alignas(64) std::array<uint64_t, 2048> micro_mem{};
@@ -93,6 +223,7 @@ struct alignas(64) VU1Context {
         reg_p = reg_i = 0.0f;
         clip_flags = 0;
         mac_flags = status_flags = 0;
+        flag_pipe.reset(0u);
     }
 
     inline void store_plain(uint16_t addr, __m128 val) noexcept {

@@ -121,6 +121,7 @@ struct IrVliwPair {
     bool     u_writes_acc      = false;
     uint16_t u_sp2             = 0;
     uint8_t  branch_old_vi_reg = 0;
+    uint32_t cycle_delta       = 1;
 };
 
 [[nodiscard]] inline bool is_fmac_writing_op(UpperOp op) noexcept {
@@ -186,8 +187,10 @@ inline void analyze_basic_block_pipelines(std::vector<IrVliwPair>& bb) noexcept 
         }
 
         const bool stalled = (required_cycle > cycle);
+        const uint32_t prev_cycle = cycle;
         cycle = required_cycle;
         inst.resolved_cycle = cycle;
+        inst.cycle_delta = (idx == 0u) ? 1u : (1u + (cycle - prev_cycle));
 
         if (stalled) {
             prev_ialu_vi_dst = -1;
@@ -254,14 +257,19 @@ inline void analyze_basic_block_pipelines(std::vector<IrVliwPair>& bb) noexcept 
                         }
                     }
                 }
-            } else if (inst.lower_op == LowerOp::Div || inst.lower_op == LowerOp::Sqrt) {
+            }
+            if (inst.lower_op == LowerOp::Div || inst.lower_op == LowerOp::Sqrt) {
                 q_pending_ssa = next_q_ssa++;
                 q_ready_cycle = cycle + 7u;
             } else if (inst.lower_op == LowerOp::Rsqrt) {
                 q_pending_ssa = next_q_ssa++;
                 q_ready_cycle = cycle + 13u;
-            } else if (inst.lower_op == LowerOp::IAlu && inst.l_vi_dst != 0u) {
+            } else if ((inst.lower_op == LowerOp::IAlu || inst.lower_op == LowerOp::Mtir) && inst.l_vi_dst != 0u) {
                 prev_ialu_vi_dst = inst.l_vi_dst;
+            } else if ((inst.lower_op == LowerOp::Lqi || inst.lower_op == LowerOp::Lqd ||
+                        inst.lower_op == LowerOp::Sqi || inst.lower_op == LowerOp::Sqd) &&
+                       inst.l_vi_src0 != 0u) {
+                prev_ialu_vi_dst = inst.l_vi_src0;
             }
         }
 

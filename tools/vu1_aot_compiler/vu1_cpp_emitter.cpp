@@ -119,37 +119,37 @@ std::string emit_upper_expr(const IrVliwPair& ir, const std::string& q_var, cons
         case UpperOp::Itof12: return "ps2::vu1::vu_itof12(" + fs + ")";
         case UpperOp::Itof15: return "ps2::vu1::vu_itof15(" + fs + ")";
         case UpperOp::Abs:    return "ps2::vu1::vu_abs(" + fs + ")";
-        case UpperOp::Opmula: return "ps2::vu1::vu_opmula(" + fs + ", " + ft + ")";
-        case UpperOp::Opmsub: return "ps2::vu1::vu_opmsub(acc, " + fs + ", " + ft + ")";
+        case UpperOp::Opmula: return "ps2::vu1::vu_aot_opmula(" + fs + ", " + ft + ")";
+        case UpperOp::Opmsub: return "ps2::vu1::vu_aot_opmsub(acc, " + fs + ", " + ft + ")";
         case UpperOp::MaxMin:
-            if (eff_op == 0x1Du) return "ps2::vu1::vu_max(" + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x1Fu) return "ps2::vu1::vu_min(" + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op >= 0x10u && eff_op <= 0x13u) return "ps2::vu1::vu_max(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op >= 0x14u && eff_op <= 0x17u) return "ps2::vu1::vu_min(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op == 0x2Bu) return "ps2::vu1::vu_max(" + fs + ", " + ft + ")";
-            return "ps2::vu1::vu_min(" + fs + ", " + ft + ")";
+            if (eff_op == 0x1Du) return "ps2::vu1::vu_aot_max(" + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x1Fu) return "ps2::vu1::vu_aot_min(" + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op >= 0x10u && eff_op <= 0x13u) return "ps2::vu1::vu_aot_max(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op >= 0x14u && eff_op <= 0x17u) return "ps2::vu1::vu_aot_min(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op == 0x2Bu) return "ps2::vu1::vu_aot_max(" + fs + ", " + ft + ")";
+            return "ps2::vu1::vu_aot_min(" + fs + ", " + ft + ")";
         default: {
-            if (eff_op <= 0x03u) return "ps2::vu1::vu_add(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op <= 0x07u) return "ps2::vu1::vu_sub(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op <= 0x0Bu) return "ps2::vu1::vu_madd(acc, " + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op <= 0x0Fu) return "ps2::vu1::vu_msub(acc, " + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op >= 0x18u && eff_op <= 0x1Bu) return "ps2::vu1::vu_mul(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
-            if (eff_op == 0x1Cu) return "ps2::vu1::vu_mul(" + fs + ", _mm_set1_ps(" + q_var + "))";
-            if (eff_op == 0x1Eu) return "ps2::vu1::vu_mul(" + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x20u) return "ps2::vu1::vu_add(" + fs + ", _mm_set1_ps(" + q_var + "))";
-            if (eff_op == 0x21u) return "ps2::vu1::vu_madd(acc, " + fs + ", _mm_set1_ps(" + q_var + "))";
-            if (eff_op == 0x22u) return "ps2::vu1::vu_add(" + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x23u) return "ps2::vu1::vu_madd(acc, " + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x24u) return "ps2::vu1::vu_sub(" + fs + ", _mm_set1_ps(" + q_var + "))";
-            if (eff_op == 0x25u) return "ps2::vu1::vu_msub(acc, " + fs + ", _mm_set1_ps(" + q_var + "))";
-            if (eff_op == 0x26u) return "ps2::vu1::vu_sub(" + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x27u) return "ps2::vu1::vu_msub(acc, " + fs + ", _mm_set1_ps(" + i_var + "))";
-            if (eff_op == 0x28u) return "ps2::vu1::vu_add(" + fs + ", " + ft + ")";
-            if (eff_op == 0x29u) return "ps2::vu1::vu_madd(acc, " + fs + ", " + ft + ")";
-            if (eff_op == 0x2Au) return "ps2::vu1::vu_mul(" + fs + ", " + ft + ")";
-            if (eff_op == 0x2Cu) return "ps2::vu1::vu_sub(" + fs + ", " + ft + ")";
-            if (eff_op == 0x2Du) return "ps2::vu1::vu_msub(acc, " + fs + ", " + ft + ")";
-            return "ps2::vu1::vu_add(" + fs + ", " + ft + ")";
+            if (eff_op <= 0x03u) return "ps2::vu1::vu_aot_add(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op <= 0x07u) return "ps2::vu1::vu_aot_sub(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op <= 0x0Bu) return "ps2::vu1::vu_aot_madd(acc, " + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op <= 0x0Fu) return "ps2::vu1::vu_aot_msub(acc, " + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op >= 0x18u && eff_op <= 0x1Bu) return "ps2::vu1::vu_aot_mul(" + fs + ", " + bc_vec(ft, ir.u_bc) + ")";
+            if (eff_op == 0x1Cu) return "ps2::vu1::vu_aot_mul(" + fs + ", _mm_set1_ps(" + q_var + "))";
+            if (eff_op == 0x1Eu) return "ps2::vu1::vu_aot_mul(" + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x20u) return "ps2::vu1::vu_aot_add(" + fs + ", _mm_set1_ps(" + q_var + "))";
+            if (eff_op == 0x21u) return "ps2::vu1::vu_aot_madd(acc, " + fs + ", _mm_set1_ps(" + q_var + "))";
+            if (eff_op == 0x22u) return "ps2::vu1::vu_aot_add(" + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x23u) return "ps2::vu1::vu_aot_madd(acc, " + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x24u) return "ps2::vu1::vu_aot_sub(" + fs + ", _mm_set1_ps(" + q_var + "))";
+            if (eff_op == 0x25u) return "ps2::vu1::vu_aot_msub(acc, " + fs + ", _mm_set1_ps(" + q_var + "))";
+            if (eff_op == 0x26u) return "ps2::vu1::vu_aot_sub(" + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x27u) return "ps2::vu1::vu_aot_msub(acc, " + fs + ", _mm_set1_ps(" + i_var + "))";
+            if (eff_op == 0x28u) return "ps2::vu1::vu_aot_add(" + fs + ", " + ft + ")";
+            if (eff_op == 0x29u) return "ps2::vu1::vu_aot_madd(acc, " + fs + ", " + ft + ")";
+            if (eff_op == 0x2Au) return "ps2::vu1::vu_aot_mul(" + fs + ", " + ft + ")";
+            if (eff_op == 0x2Cu) return "ps2::vu1::vu_aot_sub(" + fs + ", " + ft + ")";
+            if (eff_op == 0x2Du) return "ps2::vu1::vu_aot_msub(acc, " + fs + ", " + ft + ")";
+            return "ps2::vu1::vu_aot_add(" + fs + ", " + ft + ")";
         }
     }
 }
@@ -176,8 +176,9 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
     os << "#include <bit>\n";
     os << "#include <cmath>\n\n";
     os << "namespace ps2::vu1::generated {\n\n";
+    const bool track_flags = cfg.reads_mac_any || cfg.reads_status_any || cfg.reads_clip_any;
     os << "void " << fn_name << "(ps2::vu1::VU1Context& ctx) noexcept {\n";
-    os << "    ps2::vu1::init_thread_fp_mode();\n";
+    os << "    const ps2::vu1::ScopedPs2Mxcsr _ps2_mxcsr_guard;\n";
     os << "    auto& vf        = ctx.vf;\n";
     os << "    auto& vf_shadow = ctx.vf_shadow;\n";
     os << "    auto& vi        = ctx.vi;\n";
@@ -189,6 +190,14 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
     os << "    uint16_t vi_pre_hazard = 0;\n";
     os << "    uint16_t jr_target     = 0;\n";
     os << "    bool branch_taken      = false;\n";
+    if (track_flags) {
+        os << "    uint32_t vu_cyc = 0;\n";
+        os << "    uint32_t q_ready_cyc = 0;\n";
+        os << "    float q_pending = reg_q;\n";
+        os << "    bool q_busy = false;\n";
+        os << "    (void)q_ready_cyc; (void)q_pending; (void)q_busy;\n";
+        os << "    ctx.flag_pipe.reset(ctx.clip_flags);\n";
+    }
     os << "    (void)vf; (void)vf_shadow; (void)vi; (void)acc; (void)reg_q; (void)reg_p; (void)reg_i;\n";
     os << "    (void)vf_sh_mask; (void)vi_pre_hazard; (void)jr_target; (void)branch_taken;\n";
     os << "    vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);\n";
@@ -208,10 +217,19 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
 
             os << "    { // PC=0x" << std::hex << ir.pc << std::dec
                << " cyc=" << ir.resolved_cycle << "\n";
+            if (track_flags) {
+                os << "        vu_cyc += " << ir.cycle_delta << "u;\n";
+            }
 
             // 1) Se próximo ciclo tem hazard IALU -> BranchCond, salva VI antigo antes da IALU
-            if (next_has_vi_hazard && ir.l_vi_dst != 0u) {
-                os << "        vi_pre_hazard = vi[" << int(ir.l_vi_dst) << "];\n";
+            if (next_has_vi_hazard) {
+                const uint8_t hreg = (ir.lower_op == LowerOp::Lqi || ir.lower_op == LowerOp::Lqd ||
+                                      ir.lower_op == LowerOp::Sqi || ir.lower_op == LowerOp::Sqd)
+                    ? ir.l_vi_src0
+                    : ir.l_vi_dst;
+                if (hreg != 0u) {
+                    os << "        vi_pre_hazard = vi[" << int(hreg) << "];\n";
+                }
             }
 
             // 2) Avalia Upper com entradas do início do ciclo (reg_i ANTES de LOI!)
@@ -224,14 +242,21 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
                                           (ir.upper_op == UpperOp::Fmac || ir.upper_op == UpperOp::Opmula || ir.upper_op == UpperOp::Opmsub);
             const bool eval_upper       = upper_writes_vf || upper_writes_acc || upper_mac_live;
 
+            if (track_flags && !ir.i_bit && ir.lower_op == LowerOp::WaitQ) {
+                os << "        if (q_busy) { if (vu_cyc < q_ready_cyc) vu_cyc = q_ready_cyc; reg_q = q_pending; q_busy = false; }\n";
+            }
+            if (track_flags && ir.u_reads_q) {
+                os << "        if (q_busy && vu_cyc >= q_ready_cyc) { reg_q = q_pending; q_busy = false; }\n";
+            }
+
             if (eval_upper) {
                 os << "        const __m128 u_res = " << emit_upper_expr(ir, "reg_q", "reg_i") << ";\n";
                 if (upper_writes_vf && ir.upper_op == UpperOp::Ftoi4 && ((ir.u_write_mask & 0x7u) == 0x7u)) {
                     os << "        const __m128 u_pre_ftoi4 = vf[" << int(ir.u_src0) << "];\n";
                 }
             } else if (ir.upper_op == UpperOp::Clip && (ir.needs_clip_flag || cfg.reads_clip_any)) {
-                os << "        ctx.clip_flags = ((ctx.clip_flags << 6) | ps2::vu1::vu_clip_xyz_w(vf["
-                   << int(ir.u_src0) << "], vf[" << int(ir.u_src1) << "])) & 0xFFFFFFu;\n";
+                os << "        const uint32_t u_clip6 = ps2::vu1::vu_aot_clip_xyz_w(vf["
+                   << int(ir.u_src0) << "], vf[" << int(ir.u_src1) << "]);\n";
             }
 
             // 3) Avalia e aplica Lower (antes do writeback Upper para garantir WAW Upper > Lower!)
@@ -242,27 +267,51 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
             } else {
                 switch (ir.lower_op) {
                     case LowerOp::Div:
-                        os << "        {\n"
-                           << "            alignas(16) float s[4], t[4];\n"
+                        os << "        {\n";
+                        if (track_flags) {
+                            os << "            if (q_busy) { if (vu_cyc < q_ready_cyc) vu_cyc = q_ready_cyc; reg_q = q_pending; q_busy = false; }\n";
+                        }
+                        os << "            alignas(16) float s[4], t[4];\n"
                            << "            _mm_store_ps(s, vf[" << int(ir.l_vf_src) << "]);\n"
-                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n"
-                           << "            reg_q = ps2::vu1::vu_div(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n"
-                           << "        }\n";
+                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n";
+                        if (track_flags) {
+                            os << "            q_pending = ps2::vu1::vu_aot_div(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n"
+                               << "            q_ready_cyc = vu_cyc + 7u; q_busy = true;\n";
+                        } else {
+                            os << "            reg_q = ps2::vu1::vu_aot_div(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n";
+                        }
+                        os << "        }\n";
                         break;
                     case LowerOp::Sqrt:
-                        os << "        {\n"
-                           << "            alignas(16) float t[4];\n"
-                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n"
-                           << "            reg_q = ps2::vu1::vu_sqrt(t[" << int(ir.l_ftf) << "]);\n"
-                           << "        }\n";
+                        os << "        {\n";
+                        if (track_flags) {
+                            os << "            if (q_busy) { if (vu_cyc < q_ready_cyc) vu_cyc = q_ready_cyc; reg_q = q_pending; q_busy = false; }\n";
+                        }
+                        os << "            alignas(16) float t[4];\n"
+                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n";
+                        if (track_flags) {
+                            os << "            q_pending = ps2::vu1::vu_aot_sqrt(t[" << int(ir.l_ftf) << "]);\n"
+                               << "            q_ready_cyc = vu_cyc + 7u; q_busy = true;\n";
+                        } else {
+                            os << "            reg_q = ps2::vu1::vu_aot_sqrt(t[" << int(ir.l_ftf) << "]);\n";
+                        }
+                        os << "        }\n";
                         break;
                     case LowerOp::Rsqrt:
-                        os << "        {\n"
-                           << "            alignas(16) float s[4], t[4];\n"
+                        os << "        {\n";
+                        if (track_flags) {
+                            os << "            if (q_busy) { if (vu_cyc < q_ready_cyc) vu_cyc = q_ready_cyc; reg_q = q_pending; q_busy = false; }\n";
+                        }
+                        os << "            alignas(16) float s[4], t[4];\n"
                            << "            _mm_store_ps(s, vf[" << int(ir.l_vf_src) << "]);\n"
-                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n"
-                           << "            reg_q = ps2::vu1::vu_rsqrt(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n"
-                           << "        }\n";
+                           << "            _mm_store_ps(t, vf[" << int(ir.l_vf_dst) << "]);\n";
+                        if (track_flags) {
+                            os << "            q_pending = ps2::vu1::vu_aot_rsqrt(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n"
+                               << "            q_ready_cyc = vu_cyc + 13u; q_busy = true;\n";
+                        } else {
+                            os << "            reg_q = ps2::vu1::vu_aot_rsqrt(s[" << int(ir.l_fsf) << "], t[" << int(ir.l_ftf) << "]);\n";
+                        }
+                        os << "        }\n";
                         break;
                     case LowerOp::Move:
                         if (ir.l_vf_dst != 0u && ir.l_vf_write_msk != 0u) {
@@ -407,49 +456,71 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
                         os << "        ctx.trigger_xgkick(vi[" << int(ir.l_vi_src0) << "]);\n";
                         break;
                     case LowerOp::Fcset:
-                        os << "        ctx.clip_flags = 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec << "u;\n";
+                        if (track_flags) {
+                            os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+                            os << "        ctx.flag_pipe.push_fcset(vu_cyc, 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec
+                               << "u, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+                        } else {
+                            os << "        ctx.clip_flags = 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec << "u;\n";
+                        }
                         break;
                     case LowerOp::Fcget:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) os << "        vi[" << int(ir.l_vi_dst) << "] = static_cast<uint16_t>(ctx.clip_flags & 0xFFFu);\n";
                         break;
                     case LowerOp::Fceq:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         os << "        vi[1] = ((ctx.clip_flags & 0xFFFFFFu) == 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec << "u) ? 1u : 0u;\n";
                         break;
                     case LowerOp::Fcand:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         os << "        vi[1] = (((ctx.clip_flags & 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec << "u) != 0u) ? 1u : 0u);\n";
                         break;
                     case LowerOp::Fcor:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         os << "        vi[1] = (((ctx.clip_flags | 0x" << std::hex << (ir.l_imm24 & 0xFFFFFFu) << std::dec << "u) == 0xFFFFFFu) ? 1u : 0u);\n";
                         break;
                     case LowerOp::Fmand:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = static_cast<uint16_t>(ctx.mac_flags & vi[" << int(ir.l_vi_src0) << "]);\n";
                         }
                         break;
                     case LowerOp::Fmeq:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = ((ctx.mac_flags == vi[" << int(ir.l_vi_src0) << "]) ? 1u : 0u);\n";
                         }
                         break;
                     case LowerOp::Fmor:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = static_cast<uint16_t>(ctx.mac_flags | vi[" << int(ir.l_vi_src0) << "]);\n";
                         }
                         break;
                     case LowerOp::Fsset:
-                        os << "        ctx.status_flags = static_cast<uint16_t>((ctx.status_flags & 0x3Fu) | (0x" << std::hex << (ir.l_imm24 & 0xFC0u) << std::dec << "u));\n";
+                        if (track_flags) {
+                            os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+                            os << "        ctx.flag_pipe.push_fsset(vu_cyc, 0x" << std::hex << (ir.l_imm24 & 0xFC0u) << std::dec
+                               << "u, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+                        } else {
+                            os << "        ctx.status_flags = static_cast<uint16_t>((ctx.status_flags & 0x3Fu) | (0x" << std::hex << (ir.l_imm24 & 0xFC0u) << std::dec << "u));\n";
+                        }
                         break;
                     case LowerOp::Fsand:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = static_cast<uint16_t>(ctx.status_flags & 0x" << std::hex << (ir.l_imm24 & 0xFFFu) << std::dec << "u);\n";
                         }
                         break;
                     case LowerOp::Fseq:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = (((ctx.status_flags & 0xFFFu) == 0x" << std::hex << (ir.l_imm24 & 0xFFFu) << std::dec << "u) ? 1u : 0u);\n";
                         }
                         break;
                     case LowerOp::Fsor:
+                        if (track_flags) os << "        ctx.flag_pipe.retire(vu_cyc, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
                         if (ir.l_vi_dst != 0u) {
                             os << "        vi[" << int(ir.l_vi_dst) << "] = static_cast<uint16_t>((ctx.status_flags | 0x" << std::hex << (ir.l_imm24 & 0xFFFu) << std::dec << "u) & 0xFFFu);\n";
                         }
@@ -506,7 +577,22 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
                 os << "        acc = ps2::vu1::vu_blend_mask<" << int(ir.u_write_mask) << ">(acc, u_res);\n";
             }
             if (upper_mac_live) {
-                os << "        ctx.mac_flags = ps2::vu1::vu_compute_mac_flags(u_res, " << int(ir.u_write_mask) << "u);\n";
+                if (track_flags) {
+                    const bool suppressed_status = (!ir.i_bit && ir.lower_op == LowerOp::Fsset);
+                    os << "        { uint16_t _st6 = 0u; const uint16_t _mv = ps2::vu1::vu_aot_compute_mac_flags(u_res, "
+                       << int(ir.u_write_mask) << "u, _st6); ctx.flag_pipe.push_mac(vu_cyc, _mv, "
+                       << (suppressed_status ? "0u" : "_st6")
+                       << ", ctx.mac_flags, ctx.status_flags, ctx.clip_flags); }\n";
+                } else {
+                    os << "        ctx.mac_flags = ps2::vu1::vu_compute_mac_flags(u_res, " << int(ir.u_write_mask) << "u);\n";
+                }
+            } else if (ir.upper_op == UpperOp::Clip && (ir.needs_clip_flag || cfg.reads_clip_any) &&
+                       !(!ir.i_bit && ir.lower_op == LowerOp::Fcset)) {
+                if (track_flags) {
+                    os << "        ctx.flag_pipe.push_clip(vu_cyc, u_clip6, ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+                } else {
+                    os << "        ctx.clip_flags = ((ctx.clip_flags << 6) | u_clip6) & 0xFFFFFFu;\n";
+                }
             }
 
             // Avalia condição do branch aqui; o salto ocorre APÓS o delay slot!
@@ -560,6 +646,10 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
     }
 
     os << "vu1_exit:\n";
+    if (track_flags) {
+        os << "    if (q_busy) { reg_q = q_pending; q_busy = false; }\n";
+        os << "    ctx.flag_pipe.flush_all(ctx.mac_flags, ctx.status_flags, ctx.clip_flags);\n";
+    }
     os << "    ctx.acc = acc;\n";
     os << "    ctx.reg_q = reg_q;\n";
     os << "    ctx.reg_p = reg_p;\n";

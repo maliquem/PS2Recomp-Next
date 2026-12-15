@@ -223,4 +223,162 @@ template <uint8_t Mask>
     return static_cast<uint16_t>(reverse4(z_mask) | (reverse4(s_mask) << 4));
 }
 
+// ============================================================================
+// Caminho estrito PS2 VU1 usado exclusivamente pelos kernels AOT emitidos:
+// - ScopedPs2Mxcsr: ativa FTZ + DAZ + ROUND_TOWARD_ZERO na entrada e restaura na saída
+// - vu_aot_normalize: exp==0 -> +-0.0f, exp==0xFF (Inf/NaN) -> +-FLT_MAX (silício PS2)
+// - mul + add separados (sem FMA fundido) para eliminar desvio de 1-2 ULP
+// ============================================================================
+struct ScopedPs2Mxcsr {
+    unsigned int saved_csr = 0;
+
+    ScopedPs2Mxcsr() noexcept : saved_csr(_mm_getcsr()) {
+        unsigned int csr = saved_csr;
+        csr |= _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON;
+        csr = (csr & ~_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO;
+        _mm_setcsr(csr);
+    }
+
+    ~ScopedPs2Mxcsr() noexcept {
+        _mm_setcsr(saved_csr);
+    }
+
+    ScopedPs2Mxcsr(const ScopedPs2Mxcsr&) = delete;
+    ScopedPs2Mxcsr& operator=(const ScopedPs2Mxcsr&) = delete;
+};
+
+[[gnu::always_inline]] inline __m128 vu_aot_normalize(__m128 v) noexcept {
+    const __m128i bits    = _mm_castps_si128(v);
+    const __m128i sign    = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+    const __m128i exp     = _mm_and_si128(bits, _mm_set1_epi32(0x7F800000));
+    const __m128i is_zero = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+    const __m128i is_max  = _mm_cmpeq_epi32(exp, _mm_set1_epi32(0x7F800000));
+    const __m128i max_val = _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF));
+    __m128i res = _mm_blendv_epi8(bits, sign, is_zero);
+    res         = _mm_blendv_epi8(res, max_val, is_max);
+    return _mm_castsi128_ps(res);
+}
+
+[[gnu::always_inline]] inline float vu_aot_normalize_scalar(float v) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    const uint32_t exp  = bits & 0x7F800000u;
+    if (exp == 0u) [[unlikely]] {
+        return std::bit_cast<float>(bits & 0x80000000u);
+    }
+    if (exp == 0x7F800000u) [[unlikely]] {
+        return std::bit_cast<float>((bits & 0x80000000u) | 0x7F7FFFFFu);
+    }
+    return v;
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_add(__m128 a, __m128 b) noexcept {
+    return vu_aot_normalize(_mm_add_ps(vu_aot_normalize(a), vu_aot_normalize(b)));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_sub(__m128 a, __m128 b) noexcept {
+    return vu_aot_normalize(_mm_sub_ps(vu_aot_normalize(a), vu_aot_normalize(b)));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_mul(__m128 a, __m128 b) noexcept {
+    return vu_aot_normalize(_mm_mul_ps(vu_aot_normalize(a), vu_aot_normalize(b)));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_madd(__m128 acc, __m128 a, __m128 b) noexcept {
+    const __m128 nacc = vu_aot_normalize(acc);
+    const __m128 na   = vu_aot_normalize(a);
+    const __m128 nb   = vu_aot_normalize(b);
+    const __m128 prod = _mm_mul_ps(na, nb);
+    const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
+    if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
+        const __m256d d_res = _mm256_add_pd(_mm256_cvtps_pd(nacc), _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb)));
+        return vu_aot_normalize(_mm256_cvtpd_ps(d_res));
+    }
+    return vu_aot_normalize(_mm_add_ps(nacc, prod));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_msub(__m128 acc, __m128 a, __m128 b) noexcept {
+    const __m128 nacc = vu_aot_normalize(acc);
+    const __m128 na   = vu_aot_normalize(a);
+    const __m128 nb   = vu_aot_normalize(b);
+    const __m128 prod = _mm_mul_ps(na, nb);
+    const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
+    if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
+        const __m256d d_res = _mm256_sub_pd(_mm256_cvtps_pd(nacc), _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb)));
+        return vu_aot_normalize(_mm256_cvtpd_ps(d_res));
+    }
+    return vu_aot_normalize(_mm_sub_ps(nacc, prod));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_max(__m128 a, __m128 b) noexcept {
+    return _mm_max_ps(vu_aot_normalize(a), vu_aot_normalize(b));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_min(__m128 a, __m128 b) noexcept {
+    return _mm_min_ps(vu_aot_normalize(a), vu_aot_normalize(b));
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_opmula(__m128 fs, __m128 ft) noexcept {
+    const __m128 a = _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 b = _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2));
+    return vu_aot_mul(a, b);
+}
+
+[[gnu::always_inline]] inline __m128 vu_aot_opmsub(__m128 acc, __m128 fs, __m128 ft) noexcept {
+    const __m128 a      = _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 b      = _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2));
+    const __m256d d_acc = _mm256_cvtps_pd(vu_aot_normalize(acc));
+    const __m256d d_a   = _mm256_cvtps_pd(vu_aot_normalize(a));
+    const __m256d d_b   = _mm256_cvtps_pd(vu_aot_normalize(b));
+    return vu_aot_normalize(_mm256_cvtpd_ps(_mm256_sub_pd(d_acc, _mm256_mul_pd(d_a, d_b))));
+}
+
+[[gnu::always_inline]] inline float vu_aot_div(float num, float den) noexcept {
+    return vu_div(vu_aot_normalize_scalar(num), vu_aot_normalize_scalar(den));
+}
+
+[[gnu::always_inline]] inline float vu_aot_sqrt(float x) noexcept {
+    return vu_sqrt(vu_aot_normalize_scalar(x));
+}
+
+[[gnu::always_inline]] inline float vu_aot_rsqrt(float num, float den) noexcept {
+    return vu_rsqrt(vu_aot_normalize_scalar(num), vu_aot_normalize_scalar(den));
+}
+
+[[gnu::always_inline]] inline uint16_t vu_aot_compute_mac_flags(
+    __m128 res, uint8_t write_mask, uint16_t& out_status6) noexcept
+{
+    const uint16_t mac = vu_compute_mac_flags(res, write_mask);
+    uint16_t st = 0u;
+    if ((mac & 0x000Fu) != 0u) st |= 0x1u; // Z
+    if ((mac & 0x00F0u) != 0u) st |= 0x2u; // S
+    if ((mac & 0x0F00u) != 0u) st |= 0x4u; // U
+    if ((mac & 0xF000u) != 0u) st |= 0x8u; // O
+    out_status6 = st;
+    return mac;
+}
+
+// CLIPw.xyz exato de silício PS2 (comparação sign-magnitude inteira, w==0 -> limit=0x007FFFFF)
+[[gnu::always_inline]] inline uint32_t vu_aot_clip_xyz_w(__m128 xyz_v, __m128 w_src) noexcept {
+    alignas(16) uint32_t v[4], w[4];
+    _mm_store_ps(reinterpret_cast<float*>(v), xyz_v);
+    _mm_store_ps(reinterpret_cast<float*>(w), w_src);
+    const uint32_t wb = w[3];
+    const int32_t limit = ((wb & 0x7F800000u) != 0u)
+        ? static_cast<int32_t>(wb & 0x7FFFFFFFu)
+        : 0x007FFFFF;
+    auto exceeds = [limit](uint32_t bits, uint32_t sign_mask) noexcept -> bool {
+        return static_cast<int32_t>(bits ^ sign_mask) > limit;
+    };
+    uint32_t flags = 0u;
+    if (exceeds(v[0], 0x00000000u)) flags |= 0x01u;
+    if (exceeds(v[0], 0x80000000u)) flags |= 0x02u;
+    if (exceeds(v[1], 0x00000000u)) flags |= 0x04u;
+    if (exceeds(v[1], 0x80000000u)) flags |= 0x08u;
+    if (exceeds(v[2], 0x00000000u)) flags |= 0x10u;
+    if (exceeds(v[2], 0x80000000u)) flags |= 0x20u;
+    return flags;
+}
+
 } // namespace ps2::vu1
