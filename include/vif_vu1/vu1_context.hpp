@@ -198,6 +198,7 @@ struct alignas(64) VU1Context {
     uint16_t itop        = 0;
     uint16_t xgkick_addr = 0;
     uint16_t exit_pc     = 0;
+    bool     abnormal_exit = false;
     float    reg_q       = 1.0f;
     float    reg_p       = 0.0f;
     float    reg_i       = 0.0f;

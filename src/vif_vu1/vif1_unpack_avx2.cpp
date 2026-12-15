@@ -21,7 +21,8 @@ namespace {
     uint32_t write_cycle_idx,
     __m128i unpacked_data,
     bool use_mask,
-    uint8_t vn = 3u) noexcept
+    uint8_t vn = 3u,
+    bool has_source = true) noexcept
 {
     dst_qw &= 0x3FFu;
     const uint32_t cyc     = std::min<uint32_t>(write_cycle_idx, 3u);
@@ -31,11 +32,15 @@ namespace {
     const __m128i old_mem = _mm_loadu_si128(&vu_mem_qwords[dst_qw]);
 
     __m128i data_after_mod = unpacked_data;
-    if (st.mode == 1u || st.mode == 2u) {
+    if (has_source && (st.mode == 1u || st.mode == 2u)) {
         data_after_mod = _mm_add_epi32(unpacked_data, r_vec);
     }
 
     if (cyc_mask == 0u) [[likely]] {
+        if (!has_source) {
+            _mm_storeu_si128(&vu_mem_qwords[dst_qw], r_vec);
+            return;
+        }
         __m128i out_vec = data_after_mod;
         if (st.mode == 0u && vn == 1u) {
             out_vec = _mm_castps_si128(_mm_blend_ps(_mm_castsi128_ps(old_mem), _mm_castsi128_ps(data_after_mod), 0x3));
@@ -60,10 +65,16 @@ namespace {
     for (int ch = 0; ch < 4; ++ch) {
         const uint8_t m = (cyc_mask >> (ch * 2)) & 0x3u;
         switch (m) {
-            case 0: // Data
-                out_arr[ch] = d_arr[ch];
-                if (st.mode == 2u) st.row[ch] = d_arr[ch];
-                else if (st.mode == 3u) st.row[ch] = raw_arr[ch];
+            case 0: // Data (em Filling Write sem source, preenche com Row; em V2/V3 mode 0, preserva lanes > vn)
+                if (!has_source) {
+                    out_arr[ch] = r_arr[ch];
+                } else if (st.mode == 0u && (vn == 1u || vn == 2u) && ch > static_cast<int>(vn)) {
+                    out_arr[ch] = old_arr[ch];
+                } else {
+                    out_arr[ch] = d_arr[ch];
+                    if (st.mode == 2u) st.row[ch] = d_arr[ch];
+                    else if (st.mode == 3u) st.row[ch] = raw_arr[ch];
+                }
                 break;
             case 1: // MaskRow
                 out_arr[ch] = r_arr[ch];
@@ -310,12 +321,13 @@ const uint8_t* execute_vif1_unpack(
         uint32_t written = 0;
         while (written < num_qw) {
             for (uint8_t w = 0; w < wl && written < num_qw; ++w, ++written) {
-                if (w < cl) {
+                const bool has_source = (w < cl);
+                if (has_source) {
                     cur = decode_one_vector(cur, vn, vl, usn, last_vec);
                 }
                 const uint16_t a = dst_addr & 0x3FFu;
                 clear_shadow_bit(shadow_valid_mask, a);
-                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask, vn);
+                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask, vn, has_source);
                 dst_addr = static_cast<uint16_t>((dst_addr + 1u) & 0x3FFu);
             }
         }

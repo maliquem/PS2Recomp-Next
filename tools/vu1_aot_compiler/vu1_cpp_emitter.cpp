@@ -220,6 +220,7 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
     }
     os << "    (void)vf; (void)vf_shadow; (void)vi; (void)acc; (void)reg_q; (void)reg_p; (void)reg_i;\n";
     os << "    (void)vf_sh_mask; (void)vi_pre_hazard; (void)jr_target; (void)branch_taken;\n";
+    os << "    ctx.abnormal_exit = false;\n";
     os << "    vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);\n";
     os << "    vi[0] = 0;\n";
     os << "    goto bb_" << cfg.entry_pc << ";\n\n";
@@ -634,7 +635,7 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
                     os << "        case " << tgt << "u: goto bb_" << tgt << ";\n";
                 }
             }
-            os << "        default: goto vu1_exit;\n";
+            os << "        default: ctx.exit_pc = jr_target; ctx.abnormal_exit = true; goto vu1_exit;\n";
             os << "    }\n\n";
         } else {
             if (pending_kind == PendingBranchKind::Cond) {
@@ -649,6 +650,11 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
             } else if (bb.has_fallthrough && cfg.blocks.count(bb.fallthrough_pc) != 0u) {
                 os << "    goto bb_" << bb.fallthrough_pc << ";\n\n";
             } else {
+                if (!bb.instructions.empty()) {
+                    const uint16_t next_pc = static_cast<uint16_t>((bb.instructions.back().pc + 1u) & 0x7FFu);
+                    os << "    ctx.exit_pc = " << next_pc << "u;\n";
+                }
+                os << "    ctx.abnormal_exit = true;\n";
                 os << "    goto vu1_exit;\n\n";
             }
         }
