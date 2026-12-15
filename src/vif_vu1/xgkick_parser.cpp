@@ -106,9 +106,10 @@ XgkickParsedPacket parse_xgkick_stream(
     uint32_t cur_fog  = 0xFFu;
     bool     use_uv   = false;
 
+    const __m128* vu_mem = ctx.vu_mem_ptr();
     for (uint32_t tag_iter = 0; tag_iter < max_tags; ++tag_iter) {
         uint64_t tag_lo = 0, tag_hi = 0;
-        read_u64_pair(ctx.vu_mem[cur], tag_lo, tag_hi);
+        read_u64_pair(ctx.load_qword(cur), tag_lo, tag_hi);
         cur = static_cast<uint16_t>((cur + 1u) & 0x3FFu);
         ++pkt.qwords_consumed;
 
@@ -138,8 +139,8 @@ XgkickParsedPacket parse_xgkick_stream(
 
                     float    f[4];
                     uint32_t u[4];
-                    std::memcpy(f, &ctx.vu_mem[qw_addr], 16u);
-                    std::memcpy(u, &ctx.vu_mem[qw_addr], 16u);
+                    std::memcpy(f, &vu_mem[qw_addr], 16u);
+                    std::memcpy(u, &vu_mem[qw_addr], 16u);
 
                     switch (reg_desc) {
                         case 0x00u: // PRIM
@@ -174,7 +175,7 @@ XgkickParsedPacket parse_xgkick_stream(
                         case 0x09u: // CLAMP_2
                         {
                             uint64_t lo = 0, hi = 0;
-                            read_u64_pair(ctx.vu_mem[qw_addr], lo, hi);
+                            read_u64_pair(ctx.load_qword(qw_addr), lo, hi);
                             pkt.reg_writes.push_back(XgkickRegWrite{reg_desc, lo});
                             break;
                         }
@@ -183,7 +184,7 @@ XgkickParsedPacket parse_xgkick_stream(
                             break;
                         case 0x0Eu: { // A+D
                             uint64_t lo = 0, hi = 0;
-                            read_u64_pair(ctx.vu_mem[qw_addr], lo, hi);
+                            read_u64_pair(ctx.load_qword(qw_addr), lo, hi);
                             const uint8_t addr = static_cast<uint8_t>(hi & 0xFFu);
                             if (addr != 0x7Fu) {
                                 pkt.reg_writes.push_back(XgkickRegWrite{addr, lo});
@@ -201,7 +202,7 @@ XgkickParsedPacket parse_xgkick_stream(
             uint32_t emitted_regs = 0;
             while (emitted_regs < total_regs) {
                 uint64_t words[2]{0, 0};
-                read_u64_pair(ctx.vu_mem[cur], words[0], words[1]);
+                read_u64_pair(ctx.load_qword(cur), words[0], words[1]);
                 cur = static_cast<uint16_t>((cur + 1u) & 0x3FFu);
                 ++pkt.qwords_consumed;
 
@@ -253,7 +254,7 @@ XgkickParsedPacket parse_xgkick_stream(
             pkt.image_bytes.resize(old_size + static_cast<std::size_t>(nloop) * 16u);
             for (uint32_t i = 0; i < nloop; ++i) {
                 std::memcpy(pkt.image_bytes.data() + old_size + static_cast<std::size_t>(i) * 16u,
-                            &ctx.vu_mem[cur], 16u);
+                            &vu_mem[cur], 16u);
                 cur = static_cast<uint16_t>((cur + 1u) & 0x3FFu);
                 ++pkt.qwords_consumed;
             }

@@ -318,8 +318,15 @@ template <int ScaleBits>
     const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
     const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
     if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
+#if defined(__AVX__)
         const __m256d d_prod = _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb));
         const __m128 d_res   = vu_aot_normalize(_mm256_cvtpd_ps(_mm256_add_pd(_mm256_cvtps_pd(nacc), d_prod)));
+#else
+        alignas(16) float fa[4], fb[4], fc[4], fd[4];
+        _mm_store_ps(fc, nacc); _mm_store_ps(fa, na); _mm_store_ps(fb, nb);
+        for (int i = 0; i < 4; ++i) fd[i] = static_cast<float>(static_cast<double>(fc[i]) + static_cast<double>(fa[i]) * static_cast<double>(fb[i]));
+        const __m128 d_res = vu_aot_normalize(_mm_load_ps(fd));
+#endif
         return _mm_blendv_ps(f_res, d_res, _mm_castsi128_ps(sat));
     }
     return f_res;
@@ -334,8 +341,15 @@ template <int ScaleBits>
     const __m128i pabs = _mm_and_si128(_mm_castps_si128(prod), _mm_set1_epi32(0x7FFFFFFF));
     const __m128i sat  = _mm_cmpeq_epi32(pabs, _mm_set1_epi32(0x7F7FFFFF));
     if (_mm_movemask_epi8(sat) != 0) [[unlikely]] {
+#if defined(__AVX__)
         const __m256d d_prod = _mm256_mul_pd(_mm256_cvtps_pd(na), _mm256_cvtps_pd(nb));
         const __m128 d_res   = vu_aot_normalize(_mm256_cvtpd_ps(_mm256_sub_pd(_mm256_cvtps_pd(nacc), d_prod)));
+#else
+        alignas(16) float fa[4], fb[4], fc[4], fd[4];
+        _mm_store_ps(fc, nacc); _mm_store_ps(fa, na); _mm_store_ps(fb, nb);
+        for (int i = 0; i < 4; ++i) fd[i] = static_cast<float>(static_cast<double>(fc[i]) - static_cast<double>(fa[i]) * static_cast<double>(fb[i]));
+        const __m128 d_res = vu_aot_normalize(_mm_load_ps(fd));
+#endif
         return _mm_blendv_ps(f_res, d_res, _mm_castsi128_ps(sat));
     }
     return f_res;
@@ -358,12 +372,21 @@ template <int ScaleBits>
 [[gnu::always_inline]] inline __m128 vu_aot_opmsub(__m128 acc, __m128 fs, __m128 ft) noexcept {
     // Matches VU1Interpreter (ps2_vu1_core.cpp:399) and VU1Jit (ps2_vu1_jit.cpp:730):
     // binary64 exact product subtraction under RZ so backface-cull MAC flags match bit-for-bit.
-    const __m128 a      = _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1));
-    const __m128 b      = _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2));
+    const __m128 a = _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 b = _mm_shuffle_ps(ft, ft, _MM_SHUFFLE(3, 1, 0, 2));
+#if defined(__AVX__)
     const __m256d d_acc = _mm256_cvtps_pd(vu_aot_normalize(acc));
     const __m256d d_a   = _mm256_cvtps_pd(vu_aot_normalize(a));
     const __m256d d_b   = _mm256_cvtps_pd(vu_aot_normalize(b));
     return vu_aot_normalize(_mm256_cvtpd_ps(_mm256_sub_pd(d_acc, _mm256_mul_pd(d_a, d_b))));
+#else
+    alignas(16) float fa[4], fb[4], fc[4], fd[4];
+    _mm_store_ps(fc, vu_aot_normalize(acc));
+    _mm_store_ps(fa, vu_aot_normalize(a));
+    _mm_store_ps(fb, vu_aot_normalize(b));
+    for (int i = 0; i < 4; ++i) fd[i] = static_cast<float>(static_cast<double>(fc[i]) - static_cast<double>(fa[i]) * static_cast<double>(fb[i]));
+    return vu_aot_normalize(_mm_load_ps(fd));
+#endif
 }
 
 [[gnu::always_inline]] inline float vu_aot_div(float num, float den) noexcept {

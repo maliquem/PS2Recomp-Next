@@ -197,6 +197,7 @@ struct alignas(64) VU1Context {
     uint16_t top         = 0;
     uint16_t itop        = 0;
     uint16_t xgkick_addr = 0;
+    uint16_t exit_pc     = 0;
     float    reg_q       = 1.0f;
     float    reg_p       = 0.0f;
     float    reg_i       = 0.0f;
@@ -212,6 +213,16 @@ struct alignas(64) VU1Context {
     // Callback opcional disparado em cada instrução XGKICK
     void* xgkick_user = nullptr;
     void (*on_xgkick)(void* user, const VU1Context& ctx, uint16_t kick_addr) = nullptr;
+
+    // Ponteiro opcional para memória VU1 externa (16 KiB, zero-copy ao integrar com PS2Memory)
+    __m128* ext_vu_mem = nullptr;
+
+    [[nodiscard]] inline __m128* vu_mem_ptr() noexcept {
+        return (ext_vu_mem != nullptr) ? ext_vu_mem : vu_mem;
+    }
+    [[nodiscard]] inline const __m128* vu_mem_ptr() const noexcept {
+        return (ext_vu_mem != nullptr) ? ext_vu_mem : vu_mem;
+    }
 
     void reset() noexcept {
         std::memset(vu_mem, 0, sizeof(vu_mem));
@@ -233,13 +244,13 @@ struct alignas(64) VU1Context {
 
     inline void store_plain(uint16_t addr, __m128 val) noexcept {
         const uint16_t a = addr & 0x3FFu;
-        vu_mem[a] = val;
+        _mm_storeu_ps(reinterpret_cast<float*>(&vu_mem_ptr()[a]), val);
         shadow_mask[a >> 6] &= ~(1ULL << (a & 63u));
     }
 
     inline void store_shadow_ftoi4(uint16_t addr, __m128 raw_int_qword, __m128 pre_ftoi4_xyz) noexcept {
         const uint16_t a = addr & 0x3FFu;
-        vu_mem[a]     = raw_int_qword;
+        _mm_storeu_ps(reinterpret_cast<float*>(&vu_mem_ptr()[a]), raw_int_qword);
         shadow_f32[a] = pre_ftoi4_xyz;
         shadow_mask[a >> 6] |= (1ULL << (a & 63u));
     }
@@ -250,7 +261,7 @@ struct alignas(64) VU1Context {
     }
 
     [[nodiscard]] inline __m128 load_qword(uint16_t addr) const noexcept {
-        return vu_mem[addr & 0x3FFu];
+        return _mm_loadu_ps(reinterpret_cast<const float*>(&vu_mem_ptr()[addr & 0x3FFu]));
     }
 
     inline void trigger_xgkick(uint16_t addr) noexcept {
@@ -275,10 +286,11 @@ struct alignas(64) VU1Context {
 template <uint8_t Mask>
 [[gnu::always_inline]] inline void vu_store_plain_masked(VU1Context& ctx, uint16_t addr, __m128 val) noexcept {
     const uint16_t a = addr & 0x3FFu;
+    float* dst = reinterpret_cast<float*>(&ctx.vu_mem_ptr()[a]);
     if constexpr (Mask == 0xFu) {
-        ctx.vu_mem[a] = val;
+        _mm_storeu_ps(dst, val);
     } else if constexpr (Mask != 0u) {
-        ctx.vu_mem[a] = _mm_blend_ps(ctx.vu_mem[a], val, Mask);
+        _mm_storeu_ps(dst, _mm_blend_ps(_mm_loadu_ps(dst), val, Mask));
     }
     if constexpr ((Mask & 0x7u) != 0u) {
         ctx.shadow_mask[a >> 6] &= ~(1ULL << (a & 63u));
@@ -290,10 +302,11 @@ template <uint8_t Mask>
     VU1Context& ctx, uint16_t addr, __m128 raw_int_qword, __m128 pre_ftoi4_xyz) noexcept
 {
     const uint16_t a = addr & 0x3FFu;
+    float* dst = reinterpret_cast<float*>(&ctx.vu_mem_ptr()[a]);
     if constexpr (Mask == 0xFu) {
-        ctx.vu_mem[a] = raw_int_qword;
+        _mm_storeu_ps(dst, raw_int_qword);
     } else if constexpr (Mask != 0u) {
-        ctx.vu_mem[a] = _mm_blend_ps(ctx.vu_mem[a], raw_int_qword, Mask);
+        _mm_storeu_ps(dst, _mm_blend_ps(_mm_loadu_ps(dst), raw_int_qword, Mask));
     }
     if constexpr ((Mask & 0x7u) == 0x7u) {
         ctx.shadow_f32[a] = pre_ftoi4_xyz;
@@ -306,7 +319,7 @@ template <uint8_t Mask>
 [[gnu::always_inline]] inline uint16_t vu_load_ilw(const VU1Context& ctx, uint16_t addr, uint8_t dest_mask) noexcept {
     const uint16_t a = addr & 0x3FFu;
     alignas(16) uint32_t words[4];
-    _mm_store_ps(reinterpret_cast<float*>(words), ctx.vu_mem[a]);
+    _mm_store_ps(reinterpret_cast<float*>(words), ctx.load_qword(a));
     int comp = 3;
     if ((dest_mask & 1u) != 0u) comp = 0;
     else if ((dest_mask & 2u) != 0u) comp = 1;

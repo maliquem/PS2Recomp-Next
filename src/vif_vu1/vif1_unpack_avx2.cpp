@@ -9,6 +9,7 @@ namespace ps2::vif1 {
 namespace {
 
 [[gnu::always_inline]] inline void clear_shadow_bit(uint64_t* shadow_valid_mask, uint16_t addr) noexcept {
+    if (shadow_valid_mask == nullptr) return;
     const uint16_t a = addr & 0x3FFu;
     shadow_valid_mask[a >> 6] &= ~(1ULL << (a & 63u));
 }
@@ -19,14 +20,15 @@ namespace {
     uint16_t dst_qw,
     uint32_t write_cycle_idx,
     __m128i unpacked_data,
-    bool use_mask) noexcept
+    bool use_mask,
+    uint8_t vn = 3u) noexcept
 {
     dst_qw &= 0x3FFu;
     const uint32_t cyc     = std::min<uint32_t>(write_cycle_idx, 3u);
     const uint8_t cyc_mask = use_mask ? static_cast<uint8_t>((st.mask >> (cyc * 8u)) & 0xFFu) : 0u;
 
     const __m128i r_vec   = _mm_load_si128(reinterpret_cast<const __m128i*>(st.row));
-    const __m128i old_mem = _mm_load_si128(&vu_mem_qwords[dst_qw]);
+    const __m128i old_mem = _mm_loadu_si128(&vu_mem_qwords[dst_qw]);
 
     __m128i data_after_mod = unpacked_data;
     if (st.mode == 1u || st.mode == 2u) {
@@ -34,7 +36,13 @@ namespace {
     }
 
     if (cyc_mask == 0u) [[likely]] {
-        _mm_store_si128(&vu_mem_qwords[dst_qw], data_after_mod);
+        __m128i out_vec = data_after_mod;
+        if (st.mode == 0u && vn == 1u) {
+            out_vec = _mm_castps_si128(_mm_blend_ps(_mm_castsi128_ps(old_mem), _mm_castsi128_ps(data_after_mod), 0x3));
+        } else if (st.mode == 0u && vn == 2u) {
+            out_vec = _mm_castps_si128(_mm_blend_ps(_mm_castsi128_ps(old_mem), _mm_castsi128_ps(data_after_mod), 0x7));
+        }
+        _mm_storeu_si128(&vu_mem_qwords[dst_qw], out_vec);
         if (st.mode == 2u) {
             _mm_store_si128(reinterpret_cast<__m128i*>(st.row), data_after_mod);
         } else if (st.mode == 3u) {
@@ -68,7 +76,7 @@ namespace {
                 break;
         }
     }
-    _mm_store_si128(&vu_mem_qwords[dst_qw], _mm_load_si128(reinterpret_cast<const __m128i*>(out_arr)));
+    _mm_storeu_si128(&vu_mem_qwords[dst_qw], _mm_load_si128(reinterpret_cast<const __m128i*>(out_arr)));
 }
 
 [[gnu::always_inline]] inline const uint8_t* decode_one_vector(
@@ -194,7 +202,7 @@ namespace {
                 cur += 32;
             }
             if (i < num_qw) {
-                _mm_store_si128(&vu_mem_qwords[dst_addr + i], _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur)));
+                _mm_storeu_si128(&vu_mem_qwords[dst_addr + i], _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur)));
                 clear_shadow_bit(shadow_valid_mask, static_cast<uint16_t>(dst_addr + i));
                 cur += 16;
             }
@@ -214,7 +222,7 @@ namespace {
                 uint64_t u = 0;
                 std::memcpy(&u, cur, 8);
                 const __m128i raw = _mm_cvtsi64_si128(static_cast<int64_t>(u));
-                _mm_store_si128(&vu_mem_qwords[dst_addr + i], usn ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw));
+                _mm_storeu_si128(&vu_mem_qwords[dst_addr + i], usn ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw));
                 clear_shadow_bit(shadow_valid_mask, static_cast<uint16_t>(dst_addr + i));
                 cur += 8;
             }
@@ -236,7 +244,7 @@ namespace {
                 uint32_t u = 0;
                 std::memcpy(&u, cur, 4);
                 const __m128i raw = _mm_cvtsi32_si128(static_cast<int>(u));
-                _mm_store_si128(&vu_mem_qwords[dst_addr + i], usn ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw));
+                _mm_storeu_si128(&vu_mem_qwords[dst_addr + i], usn ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw));
                 clear_shadow_bit(shadow_valid_mask, static_cast<uint16_t>(dst_addr + i));
                 cur += 4;
             }
@@ -290,7 +298,7 @@ const uint8_t* execute_vif1_unpack(
                 cur = decode_one_vector(cur, vn, vl, usn, last_vec);
                 const uint16_t a = dst_addr & 0x3FFu;
                 clear_shadow_bit(shadow_valid_mask, a);
-                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask);
+                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask, vn);
                 dst_addr = static_cast<uint16_t>((dst_addr + 1u) & 0x3FFu);
             }
             if (written < num_qw) {
@@ -307,7 +315,7 @@ const uint8_t* execute_vif1_unpack(
                 }
                 const uint16_t a = dst_addr & 0x3FFu;
                 clear_shadow_bit(shadow_valid_mask, a);
-                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask);
+                apply_mode_and_mask_qword(st, vu_mem_qwords, a, w, last_vec, use_mask, vn);
                 dst_addr = static_cast<uint16_t>((dst_addr + 1u) & 0x3FFu);
             }
         }

@@ -15,6 +15,8 @@ option(PS2_ENABLE_VULKAN      "Habilita backend Vulkan 1.3 e compilação autom�
 option(PS2_REQUIRE_VULKAN     "Falha a configuração caso Vulkan SDK/glslc não estejam instalados" OFF)
 option(PS2_USE_GTEST          "Usa GoogleTest externo (GTest::gtest_main) em vez do runner standalone embutido" OFF)
 option(PS2_ENABLE_ASAN_UBSAN  "Ativa AddressSanitizer + UndefinedBehaviorSanitizer em GCC/Clang" OFF)
+option(PS2_BUILD_TOOLS        "Compila ferramentas CLI (vu1_aot_compiler)" ${PROJECT_IS_TOP_LEVEL})
+option(PS2_BUILD_TESTS        "Registra suítes de testes unitários no CTest" ${PROJECT_IS_TOP_LEVEL})
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -258,7 +260,7 @@ endif()
 # ============================================================================
 # 5. FERRAMENTA RECOMPILADORA AOT DA VU1 (QUANDO IMPLEMENTADA NA FASE 3)
 # ============================================================================
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vu1_aot_compiler/vu1_cpp_emitter.cpp")
+if(PS2_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vu1_aot_compiler/vu1_cpp_emitter.cpp")
     add_executable(vu1_aot_compiler
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/vu1_aot_compiler/vu1_cpp_emitter.cpp"
     )
@@ -274,7 +276,7 @@ endif()
 # ============================================================================
 include(CTest)
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND PS2_BUILD_TESTS)
     if(PS2_USE_GTEST)
         find_package(GTest REQUIRED)
         include(GoogleTest)

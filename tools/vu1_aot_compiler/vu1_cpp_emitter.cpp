@@ -641,6 +641,10 @@ std::string emit_kernel_cpp(const ManifestProgram& prog) {
                 os << "    if (branch_taken) goto bb_" << pending_target << ";\n";
             }
             if (bb.ends_with_e_bit) {
+                if (!bb.instructions.empty()) {
+                    const uint16_t next_pc = static_cast<uint16_t>((bb.instructions.back().pc + 1u) & 0x7FFu);
+                    os << "    ctx.exit_pc = " << next_pc << "u;\n";
+                }
                 os << "    goto vu1_exit;\n\n";
             } else if (bb.has_fallthrough && cfg.blocks.count(bb.fallthrough_pc) != 0u) {
                 os << "    goto bb_" << bb.fallthrough_pc << ";\n\n";
