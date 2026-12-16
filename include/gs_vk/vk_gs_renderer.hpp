@@ -186,15 +186,12 @@ public:
     };
 
     struct PreambleOp {
-        enum class Kind : uint8_t { SwizzleUpload = 0, VramCopyLinear = 1, UnswizzleTex = 2 };
+        enum class Kind : uint8_t { SwizzleUpload = 0, UnswizzleTex = 1 };
         Kind            kind          = Kind::SwizzleUpload;
         bool            dst_undefined = false;
         PageMask        write_pages{};
         PageMask        read_pages{};
         uint32_t        dbp = 0, dbw = 0, dpsm = 0, dsax = 0, dsay = 0, rrw = 0, rrh = 0, src_word_ofs = 0;
-        VkDeviceSize    src_byte_ofs  = 0;
-        VkDeviceSize    dst_byte_ofs  = 0;
-        VkDeviceSize    copy_bytes    = 0;
         VkImage         dst_img       = VK_NULL_HANDLE;
         VkDescriptorSet unswz_set     = VK_NULL_HANDLE;
         uint32_t        tbp0 = 0, tbw = 0, psm = 0, cbp = 0, cpsm = 0, csm = 0, csa = 0, tex_aem_ta = 0, w = 0, h = 0;

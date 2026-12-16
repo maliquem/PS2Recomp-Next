@@ -690,7 +690,40 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             CHECK_TRUE(renderer.prepare_present_frame(64u * 32u, 1u, 0x00u, 64u, 64u, p_img, p_view, pw, ph));
             CHECK_EQ(renderer.telemetry().frame_segments, 1u);
             CHECK_EQ(renderer.telemetry().frame_render_passes, 1u);
+
+            // Quadro 2: upload pre-draw logo apos prepare_present_frame (slot.recording == false) deve ir ao preamble unico
+            std::vector<uint32_t> clut3(256u, 0x80FF0000u);
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2000u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut3.data(), clut3.size() * 4u));
+            CHECK_TRUE(renderer.select_framebuffer(64u * 32u, 1u, 0x00u, 0u, 64u, 64u, 0x31u));
+            const uint32_t slot3 = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            CHECK_TRUE(slot3 != 0u);
+            renderer.submit_sprite(tr, make_v(0, 0, 100, 0x80808080u), make_v(64, 64, 100, 0x80808080u), 0, 0, slot3, 0, 0, 16, 16);
+            CHECK_TRUE(renderer.prepare_present_frame(64u * 32u, 1u, 0x00u, 64u, 64u, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_segments, 1u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 1u);
             renderer.wait_idle();
+
+            // Readback real nos alvos padrao: confirma que slot1 saiu vermelho (clut1) e slot2 verde (clut2) no mesmo segmento
+            renderer.reset_hd_caches();
+            CHECK_TRUE(renderer.clear_targets(0x80000000u, 0u));
+            renderer.begin_batch();
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x1000u, 2u, 0x13u, 0u, 0u, 16u, 16u, idx_tex.data(), idx_tex.size()));
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2000u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut1.data(), clut1.size() * 4u));
+            const uint32_t r_slot1 = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            renderer.submit_sprite(tr, make_v(0, 0, 100, 0x80808080u), make_v(32, 64, 100, 0x80808080u), 0, 0, r_slot1, 0, 0, 16, 16);
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2000u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut2.data(), clut2.size() * 4u));
+            const uint32_t r_slot2 = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            CHECK_TRUE(r_slot2 != 0u && r_slot2 != r_slot1);
+            renderer.submit_sprite(tr, make_v(32, 0, 100, 0x80808080u), make_v(64, 64, 100, 0x80808080u), 0, 0, r_slot2, 0, 0, 16, 16);
+            const uint64_t seg_before = renderer.telemetry().frame_segments;
+            const uint64_t rp_before  = renderer.telemetry().frame_render_passes;
+            CHECK_TRUE(renderer.flush_and_wait());
+            CHECK_EQ(renderer.telemetry().frame_segments - seg_before, 1u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes - rp_before, 1u);
+            std::vector<uint32_t> col_h, dep_h;
+            CHECK_TRUE(renderer.readback_targets(col_h, dep_h));
+            CHECK_EQ(col_h[32u * 64u + 16u], 0x800000FFu);
+            CHECK_EQ(col_h[32u * 64u + 48u], 0x8000FF00u);
         }
     }
 

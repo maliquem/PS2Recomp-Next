@@ -1321,6 +1321,9 @@ bool VkGsRenderer::dispatch_hle_postfx(const ps2::gif::HlePostProcessDesc& desc)
 
 bool VkGsRenderer::clear_targets(uint32_t clear_rgba_u32, uint32_t clear_depth_u32) {
     if (device_ == VK_NULL_HANDLE) return false;
+    if (frames_[cur_frame_].recording) {
+        flush_and_submit_open_slot(true);
+    }
     const std::size_t px_count = static_cast<std::size_t>(cfg_.fb_width) * cfg_.fb_height;
     const VkDeviceSize bytes   = px_count * sizeof(uint32_t);
     if (bytes * 2u > upload_staging_.size) return false;
@@ -1468,7 +1471,7 @@ bool VkGsRenderer::upload_vram_swizzled(
     FrameSlot& slot = frames_[cur_frame_];
     const VkDeviceSize half_up = upload_staging_.size / kFramesInFlight;
     const VkDeviceSize aligned_len = (static_cast<VkDeviceSize>(byte_len) + 15u) & ~VkDeviceSize(15u);
-    if (slot.recording && aligned_len <= half_up) {
+    if (aligned_len <= half_up && ensure_frame_recording()) {
         if (!body_ops_.empty() && dma_pages.overlaps(active_rt_page_mask())) {
             (void)flush_segment();
         }
@@ -1495,15 +1498,6 @@ bool VkGsRenderer::upload_vram_swizzled(
 
         vram_tracker_.mark_dma_upload(dma_range);
         update_alpha_gt128_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
-        for (auto& [fk, fb] : fb_cache_) {
-            const uint32_t px = std::max<uint32_t>(fb.width_1x / 64u, 1u);
-            const uint32_t py = std::max<uint32_t>((fb.height_1x + 31u) / 32u, 1u);
-            PageMask fb_pages{};
-            add_range_to_pages({static_cast<uint16_t>(fk.fbp & 0x3FFFu), static_cast<uint16_t>(std::min<uint32_t>(px * py * 32u, 16384u))}, fb_pages);
-            if (dma_pages.overlaps(fb_pages)) {
-                fb.rtt_valid = false;
-            }
-        }
         mark_pages_written(dma_pages);
         return true;
     }
@@ -1539,15 +1533,6 @@ bool VkGsRenderer::upload_vram_swizzled(
 
     vram_tracker_.mark_dma_upload(dma_range);
     update_alpha_gt128_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
-    for (auto& [fk, fb] : fb_cache_) {
-        const uint32_t px = std::max<uint32_t>(fb.width_1x / 64u, 1u);
-        const uint32_t py = std::max<uint32_t>((fb.height_1x + 31u) / 32u, 1u);
-        PageMask fb_pages{};
-        add_range_to_pages({static_cast<uint16_t>(fk.fbp & 0x3FFFu), static_cast<uint16_t>(std::min<uint32_t>(px * py * 32u, 16384u))}, fb_pages);
-        if (dma_pages.overlaps(fb_pages)) {
-            fb.rtt_valid = false;
-        }
-    }
     mark_pages_written(dma_pages);
 
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1u, &timeline_sem_, &signal_val};
@@ -1581,14 +1566,8 @@ bool VkGsRenderer::copy_vram_local_to_local(
         const auto dst_range = compute_rect_range(dbp, dbw, dpsm, dsax, dsay, rrw, rrh);
         PageMask dst_pages{};
         add_range_to_pages(dst_range, dst_pages);
-        for (auto& [fk, fb] : fb_cache_) {
-            const uint32_t px = std::max<uint32_t>(fb.width_1x / 64u, 1u);
-            const uint32_t py = std::max<uint32_t>((fb.height_1x + 31u) / 32u, 1u);
-            PageMask fb_pages{};
-            add_range_to_pages({static_cast<uint16_t>(fk.fbp & 0x3FFFu), static_cast<uint16_t>(std::min<uint32_t>(px * py * 32u, 16384u))}, fb_pages);
-            if (dst_pages.overlaps(fb_pages)) {
-                fb.rtt_valid = false;
-            }
+        if (frames_[cur_frame_].recording && !body_ops_.empty() && dst_pages.overlaps(active_rt_page_mask())) {
+            (void)flush_segment();
         }
         mark_pages_written(dst_pages);
         return true;
@@ -1845,11 +1824,24 @@ void VkGsRenderer::clear_tape() noexcept {
 }
 
 void VkGsRenderer::begin_batch() noexcept {
+    if (!preamble_ops_.empty() && frames_[cur_frame_].recording) {
+        (void)flush_segment();
+        return;
+    }
     clear_tape();
 }
 
 void VkGsRenderer::mark_pages_written(const PageMask& pages) noexcept {
     if (!pages.any()) return;
+    for (auto& [fk, fb] : fb_cache_) {
+        const uint32_t px = std::max<uint32_t>(fb.width_1x / 64u, 1u);
+        const uint32_t py = std::max<uint32_t>((fb.height_1x + 31u) / 32u, 1u);
+        PageMask fb_pages{};
+        add_range_to_pages({static_cast<uint16_t>(fk.fbp & 0x3FFFu), static_cast<uint16_t>(std::min<uint32_t>(px * py * 32u, 16384u))}, fb_pages);
+        if (pages.overlaps(fb_pages)) {
+            fb.rtt_valid = false;
+        }
+    }
     const uint64_t g = ++vram_generation_;
     for (int i = 0; i < 8; ++i) {
         uint64_t m = pages.w[i];
@@ -1911,8 +1903,9 @@ void VkGsRenderer::flush_and_submit_open_slot(bool wait_all_idle) noexcept {
                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
             VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1u, &cbsi, 1u, &ssi};
             std::scoped_lock lk(queue_mutex_);
-            vkQueueSubmit2(queue_, 1u, &si, VK_NULL_HANDLE);
-            slot.pending_val = flush_val;
+            if (vkQueueSubmit2(queue_, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
+                slot.pending_val = flush_val;
+            }
         }
         slot.recording = false;
         slot.ts_valid  = false;
@@ -3024,11 +3017,10 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
         // 1 barreira inicial cobrindo hazards cross-segment/frame em vram_ssbo_ + todas as transicoes -> GENERAL
         VkMemoryBarrier2 init_mb{};
         init_mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        init_mb.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-        init_mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        init_mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-        init_mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        init_mb.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        init_mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        init_mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        init_mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         VkDependencyInfo pre_dep{};
         pre_dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         pre_dep.memoryBarrierCount      = 1u;
@@ -3037,29 +3029,23 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
         pre_dep.pImageMemoryBarriers    = pre_img_barriers_.data();
         vkCmdPipelineBarrier2(cmd, &pre_dep);
 
-        PageMask written_comp{}, written_copy{}, read_comp{}, read_copy{};
+        PageMask written_comp{}, read_comp{};
         VkPipeline bound_comp = VK_NULL_HANDLE;
         for (const auto& op : preamble_ops_) {
-            const bool raw_c = op.read_pages.overlaps(written_comp);
-            const bool raw_t = op.read_pages.overlaps(written_copy);
-            const bool waw_c = op.write_pages.overlaps(written_comp);
-            const bool waw_t = op.write_pages.overlaps(written_copy);
-            const bool war_c = op.write_pages.overlaps(read_comp);
-            const bool war_t = op.write_pages.overlaps(read_copy);
-            if (raw_c || raw_t || waw_c || waw_t || war_c || war_t) {
+            const bool hazard = op.read_pages.overlaps(written_comp) ||
+                                op.write_pages.overlaps(written_comp) ||
+                                op.write_pages.overlaps(read_comp);
+            if (hazard) {
                 VkMemoryBarrier2 mb{};
-                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-                if (written_comp.any() || read_comp.any()) mb.srcStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                if (written_copy.any() || read_copy.any()) mb.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
-                if (written_comp.any()) mb.srcAccessMask |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-                if (written_copy.any()) mb.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                mb.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = written_comp.any() ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0;
+                mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
                 VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1u, &mb, 0u, nullptr, 0u, nullptr};
                 vkCmdPipelineBarrier2(cmd, &dep);
-                written_comp.reset(); written_copy.reset();
-                read_comp.reset();    read_copy.reset();
+                written_comp.reset();
+                read_comp.reset();
             }
 
             if (op.kind == PreambleOp::Kind::SwizzleUpload) {
@@ -3072,13 +3058,6 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                 vkCmdPushConstants(cmd, swizzle_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
                 vkCmdDispatch(cmd, (op.rrw + 7u) / 8u, (op.rrh + 7u) / 8u, 1u);
                 written_comp.unite(op.write_pages);
-            } else if (op.kind == PreambleOp::Kind::VramCopyLinear) {
-                if (op.copy_bytes > 0u) {
-                    const VkBufferCopy cp{op.src_byte_ofs, op.dst_byte_ofs, op.copy_bytes};
-                    vkCmdCopyBuffer(cmd, vram_ssbo_.buffer, vram_ssbo_.buffer, 1u, &cp);
-                    read_copy.unite(op.read_pages);
-                    written_copy.unite(op.write_pages);
-                }
             } else if (op.kind == PreambleOp::Kind::UnswizzleTex) {
                 if (bound_comp != unswizzle_clut_pipe_) {
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_clut_pipe_);
@@ -3168,7 +3147,6 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
     uint8_t    cur_dop   = 0u;
     bool       sc_set    = false;
     uint32_t   cur_sx    = 0u, cur_sy = 0u;
-    float      pushed_sc = -1.0f;
     uint64_t   fast_draws = 0u, rov_draws = 0u, transitions = 0u, rp_count = 0u;
 
     auto close_rp = [&]() noexcept {
@@ -3328,10 +3306,7 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                 VkDescriptorSet r_set = fb ? get_or_create_rov_set(fb->color_view_r32ui, d_r32ui) : rov_set_;
                 VkDescriptorSet sets[2]{bindless_set, r_set};
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe_layout_, 0u, 2u, sets, 0u, nullptr);
-                if (pushed_sc != sc_factor) {
-                    vkCmdPushConstants(cmd, gfx_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
-                    pushed_sc = sc_factor;
-                }
+                vkCmdPushConstants(cmd, gfx_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, interlock_pipeline_);
                 cur_pipe = interlock_pipeline_;
             } else {
@@ -3397,7 +3372,6 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, z_sync_pipe_layout_, 0u, 1u, &zs_set, 0u, nullptr);
                         vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
                         ++transitions;
-                        pushed_sc = -1.0f;
                     }
                 } else if (from_general && rp_count > 0u) {
                     ++transitions;
@@ -3408,10 +3382,7 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                 }
 
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe_layout_, 0u, 1u, &bindless_set, 0u, nullptr);
-                if (pushed_sc != sc_factor) {
-                    vkCmdPushConstants(cmd, gfx_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
-                    pushed_sc = sc_factor;
-                }
+                vkCmdPushConstants(cmd, gfx_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
             }
 
             rp_open   = true;
@@ -3644,7 +3615,22 @@ bool VkGsRenderer::prepare_present_frame(
 }
 
 bool VkGsRenderer::flush_and_wait() {
-    if (device_ == VK_NULL_HANDLE || tape_empty()) return true;
+    if (device_ == VK_NULL_HANDLE || (tape_empty() && !frames_[cur_frame_].recording)) return true;
+
+    if (frames_[cur_frame_].recording) {
+        const bool ok = flush_segment();
+        const FrameSlot& slot = frames_[cur_frame_];
+        telemetry_.frame_draws          += slot.frame_draws;
+        telemetry_.frame_indirect_cmds  += slot.frame_cmds;
+        telemetry_.fast_rop_draws       += slot.frame_fast_draws;
+        telemetry_.rov_fallback_draws   += slot.frame_rov_draws;
+        telemetry_.fast_rov_transitions += slot.frame_transitions;
+        telemetry_.frame_render_passes  += slot.frame_render_passes;
+        telemetry_.frame_segments       += slot.frame_segments;
+        flush_and_submit_open_slot(true);
+        vram_tracker_.flush_batch();
+        return ok;
+    }
 
     vkResetCommandBuffer(cmd_buf_, 0);
     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -3678,6 +3664,9 @@ bool VkGsRenderer::readback_targets(
     std::vector<uint32_t>& out_depth_u32)
 {
     if (device_ == VK_NULL_HANDLE) return false;
+    if (frames_[cur_frame_].recording) {
+        flush_and_submit_open_slot(true);
+    }
     const std::size_t px_count = static_cast<std::size_t>(cfg_.fb_width) * cfg_.fb_height;
     const VkDeviceSize bytes   = px_count * sizeof(uint32_t);
     if (bytes * 2u > upload_staging_.size) return false;
