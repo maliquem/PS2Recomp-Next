@@ -772,6 +772,158 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             CHECK_EQ(rb2[5u * 8192u], 0x3Cu);
             CHECK_TRUE(std::memcmp(rb2.data() + 2u * 8192u, rb.data() + 2u * 8192u, 8192u) == 0);
         }
+
+        // Cenário J: Etapa 6.1 RTT != active_fb (1024 quads -> 0 copies, 1 RP) + Self-RTT disjunto (1024 quads -> 1 copy, 1 RP) + overlap regional
+        {
+            renderer.wait_idle();
+            renderer.reset_hd_caches();
+
+            constexpr uint32_t kBgFbp = 64u * 32u;
+            constexpr uint32_t kUiFbp = 128u * 32u;
+            constexpr uint32_t kW = 64u, kH = 64u;
+            CHECK_TRUE(renderer.select_framebuffer(kBgFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80204060u));
+
+            // 1) 1024 quads no kUiFbp amostrando kBgFbp (RT != active_fb): deve reutilizar 1 PrepareRtt (0 self_rtt_cp, 1 RP)
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80000000u));
+            ps2::gs_vk::GsContextRegs rtt_r{};
+            rtt_r.tme = true; rtt_r.tfx = 1; // DECAL
+            auto make_uv = [](float x, float y, float u, float v, uint32_t rgba) {
+                ps2::gs_vk::GsVertexHighRes vert{};
+                vert.pos_xy[0] = x; vert.pos_xy[1] = y; vert.pos_z = 100.0f; vert.q = 1.0f;
+                vert.st[0] = u; vert.st[1] = v; vert.rgba = rgba; vert.fog_flags = 0x200u; // UseUV
+                return vert;
+            };
+            bool is_rtt = false;
+            for (uint32_t i = 0u; i < 1024u; ++i) {
+                const uint32_t slot = renderer.resolve_texture(kBgFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+                CHECK_TRUE(is_rtt && slot != 0u);
+                const float x = static_cast<float>((i & 31u) * 2u);
+                const float y = static_cast<float>((i >> 5u) * 2u);
+                renderer.submit_sprite(rtt_r, make_uv(x, y, x, y, 0x80808080u),
+                                       make_uv(x + 2.0f, y + 2.0f, x + 2.0f, y + 2.0f, 0x80808080u),
+                                       0.0f, 0.0f, slot, 0u, 0u, kW, kH);
+            }
+            VkImage p_img = VK_NULL_HANDLE; VkImageView p_view = VK_NULL_HANDLE; uint32_t pw = 0u, ph = 0u;
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 0u);
+            CHECK_EQ(renderer.telemetry().frame_hd_copies, 0u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 1u);
+
+            // 2) 1024 quads Self-RTT disjuntos em kUiFbp (grade 32x32 de 2x2): exatamente 1 snapshot e 1 RP!
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            for (uint32_t i = 0u; i < 1024u; ++i) {
+                const uint32_t slot = renderer.resolve_texture(kUiFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+                CHECK_TRUE(is_rtt && slot != 0u);
+                const float x = static_cast<float>((i & 31u) * 2u);
+                const float y = static_cast<float>((i >> 5u) * 2u);
+                renderer.submit_sprite(rtt_r, make_uv(x, y, x, y, 0x80808080u),
+                                       make_uv(x + 2.0f, y + 2.0f, x + 2.0f, y + 2.0f, 0x80808080u),
+                                       0.0f, 0.0f, slot, 0u, 0u, kW, kH);
+            }
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 1u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 1u);
+
+            // 3) Self-RTT com overlap real parcial: limpa com fundo, captura snapshot inicial em [56,64),
+            //    grava verde em [0,8), le [0,8) -> [16,24) (copia regional SO de [0,8)) e le [40,48) -> [40,48) (preservado!)
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80204060u));
+            const uint32_t sslot = renderer.resolve_texture(kUiFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+            CHECK_TRUE(is_rtt && sslot != 0u);
+            renderer.submit_sprite(rtt_r, make_uv(56.0f, 56.0f, 56.0f, 56.0f, 0x80808080u),
+                                   make_uv(64.0f, 64.0f, 64.0f, 64.0f, 0x80808080u), 0.0f, 0.0f, sslot, 0u, 0u, kW, kH);
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 1u);
+            // Novo frame: limpa [0,8) com verde e amostra [0,8) + [40,48) (agora dirty=[0,8) U [56,64) -> copia parcial!)
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            ps2::gs_vk::GsContextRegs solid{};
+            renderer.submit_sprite(solid, make_v(0.0f, 0.0f, 200.0f, 0x8000FF00u), make_v(8.0f, 8.0f, 200.0f, 0x8000FF00u), 0.0f, 0.0f);
+            renderer.submit_sprite(rtt_r, make_uv(16.0f, 16.0f, 0.0f, 0.0f, 0x80808080u),
+                                   make_uv(24.0f, 24.0f, 8.0f, 8.0f, 0x80808080u), 0.0f, 0.0f, sslot, 0u, 0u, kW, kH);
+            renderer.submit_sprite(rtt_r, make_uv(40.0f, 40.0f, 40.0f, 40.0f, 0x80808080u),
+                                   make_uv(48.0f, 48.0f, 48.0f, 48.0f, 0x80808080u), 0.0f, 0.0f, sslot, 0u, 0u, kW, kH);
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 1u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 2u);
+            renderer.wait_idle();
+
+            // Readback de p_img (TRANSFER_SRC_OPTIMAL) para confirmar copia regional verde em (20,20) e fundo preservado em (40,40)
+            VkDevice dev = renderer.vk_device();
+            VkPhysicalDevice pdev = renderer.vk_physical_device();
+            const VkDeviceSize bsz = static_cast<VkDeviceSize>(pw) * ph * 4u;
+            VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+            CHECK_TRUE(vkCreateBuffer(dev, &bci, nullptr, &sb) == VK_SUCCESS);
+            VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, sb, &mr);
+            VkPhysicalDeviceMemoryProperties mp{}; vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+            uint32_t mi = 0u;
+            for (; mi < mp.memoryTypeCount; ++mi) {
+                if ((mr.memoryTypeBits & (1u << mi)) && (mp.memoryTypes[mi].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) break;
+            }
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mi};
+            CHECK_TRUE(vkAllocateMemory(dev, &mai, nullptr, &sm) == VK_SUCCESS);
+            CHECK_TRUE(vkBindBufferMemory(dev, sb, sm, 0) == VK_SUCCESS);
+            VkCommandPool cp = VK_NULL_HANDLE; VkCommandBuffer cb = VK_NULL_HANDLE;
+            VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, renderer.vk_queue_family()};
+            CHECK_TRUE(vkCreateCommandPool(dev, &cpci, nullptr, &cp) == VK_SUCCESS);
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
+            CHECK_TRUE(vkAllocateCommandBuffers(dev, &cbai, &cb) == VK_SUCCESS);
+            VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            vkBeginCommandBuffer(cb, &cbbi);
+            VkBufferImageCopy bic{}; bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u}; bic.imageExtent = {pw, ph, 1u};
+            vkCmdCopyImageToBuffer(cb, p_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1u, &bic);
+            vkEndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1u, &cb, 0, nullptr};
+            { std::scoped_lock lk(renderer.queue_mutex()); CHECK_TRUE(vkQueueSubmit(renderer.vk_queue(), 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS); CHECK_TRUE(vkQueueWaitIdle(renderer.vk_queue()) == VK_SUCCESS); }
+            void* mapped = nullptr; vkMapMemory(dev, sm, 0, bsz, 0, &mapped);
+            const auto* px = static_cast<const uint32_t*>(mapped);
+            CHECK_EQ(px[20u * pw + 20u], 0x8000FF00u); // copiado da sub-regiao regional suja
+            CHECK_EQ(px[40u * pw + 40u], 0x80204060u); // preservado do kBgFbp
+            vkUnmapMemory(dev, sm);
+            vkDestroyCommandPool(dev, cp, nullptr); vkDestroyBuffer(dev, sb, nullptr); vkFreeMemory(dev, sm, nullptr);
+
+            // 4) Blur diagonal 4-passes em tiles 8x8 (offset (-2,-2), (+2,-2), (-2,+2), (+2,+2)) com 2px overlap:
+            //    exatamente 4 SelfRttCopy e 4 RenderPasses (1 por passe, nao 1 por tile!)
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80404040u));
+            ps2::gs_vk::GsContextRegs blur_r{};
+            blur_r.tme = true; blur_r.tfx = 0; blur_r.abe_enabled = true;
+            blur_r.alpha_a = 0; blur_r.alpha_b = 1; blur_r.alpha_c = 0; blur_r.alpha_d = 1;
+            blur_r.clamp_region[2] = 0u | ((kW - 1u) << 16);
+            blur_r.clamp_region[3] = 0u | ((kH - 1u) << 16);
+            const float offs[4][2]{{-2.0f, -2.0f}, {2.0f, -2.0f}, {-2.0f, 2.0f}, {2.0f, 2.0f}};
+            for (int pass = 0; pass < 4; ++pass) {
+                for (uint32_t cx = 0u; cx < 8u; ++cx) {
+                    for (uint32_t cy = 0u; cy < 9u; ++cy) { // cy=8 fora de scissor, nao deve quebrar o passe!
+                        const uint32_t bslot = renderer.resolve_texture(kUiFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+                        const float x = static_cast<float>(cx * 8u);
+                        const float y = static_cast<float>(cy * 8u);
+                        renderer.submit_sprite(blur_r,
+                            make_uv(x + offs[pass][0], y + offs[pass][1], x + 0.5f, y + 0.5f, 0x40808080u),
+                            make_uv(x + 8.0f + offs[pass][0], y + 8.0f + offs[pass][1], x + 8.5f, y + 8.5f, 0x40808080u),
+                            0.0f, 0.0f, bslot, 1u, 0u, kW, kH);
+                    }
+                }
+            }
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 4u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 4u);
+
+            // 5) Copia em cascata (|dx| == tile_w >= 0.5*tile_w) NAO e agrupada como blur: dispara 2 copias!
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80102030u));
+            const uint32_t cslot = renderer.resolve_texture(kUiFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+            renderer.submit_sprite(rtt_r, make_uv(8.0f, 0.0f, 0.5f, 0.5f, 0x80808080u),
+                                   make_uv(16.0f, 8.0f, 8.5f, 8.5f, 0x80808080u), 0.0f, 0.0f, cslot, 0u, 0u, kW, kH);
+            renderer.submit_sprite(rtt_r, make_uv(16.0f, 0.0f, 8.5f, 0.5f, 0x80808080u),
+                                   make_uv(24.0f, 8.0f, 16.5f, 8.5f, 0x80808080u), 0.0f, 0.0f, cslot, 0u, 0u, kW, kH);
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 2u);
+            renderer.wait_idle();
+            renderer.reset_hd_caches();
+        }
     }
 
     CHECK_EQ(renderer.validation_error_count(), 0u);

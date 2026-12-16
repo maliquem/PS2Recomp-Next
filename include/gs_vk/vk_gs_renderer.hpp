@@ -63,6 +63,8 @@ struct VkGsTelemetry {
     uint64_t fast_rov_transitions   = 0;
     uint64_t frame_render_passes    = 0;
     uint64_t frame_segments         = 0;
+    uint64_t frame_self_rtt_copies  = 0;
+    uint64_t frame_hd_copies        = 0;
 };
 
 // Montador de primitivas sem Geometry Shader (expande SPRITE e TRIANGLE_FAN no CPU/buffer)
@@ -173,6 +175,12 @@ public:
             if (ax1 > x1) x1 = ax1;
             if (ay1 > y1) y1 = ay1;
         }
+        void unite(const DirtyRect& o) noexcept {
+            if (!o.empty()) unite(o.x0, o.y0, o.x1, o.y1);
+        }
+        [[nodiscard]] bool overlaps(const DirtyRect& o) const noexcept {
+            return !empty() && !o.empty() && x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1;
+        }
     };
 
     struct FastDrawState {
@@ -255,8 +263,10 @@ private:
         uint64_t        frame_fast_draws    = 0;
         uint64_t        frame_rov_draws     = 0;
         uint64_t        frame_transitions   = 0;
-        uint64_t        frame_render_passes = 0;
-        uint64_t        frame_segments      = 0;
+        uint64_t        frame_render_passes   = 0;
+        uint64_t        frame_segments        = 0;
+        uint64_t        frame_self_rtt_copies = 0;
+        uint64_t        frame_hd_copies       = 0;
         VkImage         present_img         = VK_NULL_HANDLE;
         VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
         VkImageView     present_view = VK_NULL_HANDLE;
@@ -301,6 +311,8 @@ private:
         bool           rtt_valid          = false;
         bool           dirty_for_sample   = false;
         bool           cpu_needs_rtt_prep = false;
+        uint64_t       write_gen          = 0;
+        uint64_t       sampled_gen        = 0;
         uint64_t       last_drawn_frame   = 0;
     };
 
@@ -413,9 +425,20 @@ private:
     VkImage                  self_rtt_img_    = VK_NULL_HANDLE;
     VkDeviceMemory           self_rtt_mem_    = VK_NULL_HANDLE;
     VkImageView              self_rtt_view_   = VK_NULL_HANDLE;
-    uint32_t                 self_rtt_slot_   = 0u;
-    uint32_t                 self_rtt_w_      = 0u;
-    uint32_t                 self_rtt_h_      = 0u;
+    uint32_t                 self_rtt_slot_            = 0u;
+    uint32_t                 self_rtt_w_               = 0u;
+    uint32_t                 self_rtt_h_               = 0u;
+    bool                     self_rtt_img_initialized_ = false;
+    bool                     self_rtt_valid_           = false;
+    FbKey                    self_rtt_fb_key_{UINT32_MAX, 0u, 0u};
+    DirtyRect                self_rtt_dirty_1x_{};
+    uint32_t                 self_rtt_bits_w_          = 0u;
+    uint32_t                 self_rtt_bits_h_          = 0u;
+    std::vector<uint64_t>    self_rtt_dirty_bits_{};
+    bool                     self_rtt_pass_active_     = false;
+    float                    self_rtt_pass_dx_         = 0.0f;
+    float                    self_rtt_pass_dy_         = 0.0f;
+    GsPrimitiveState         self_rtt_pass_state_{};
 
     // Bindless table (Set 0) e Rov targets descriptor set (Set 1)
     VkBindlessTable          bindless_{};
@@ -500,10 +523,23 @@ private:
     bool sync_z_d32_to_r32(VkCommandBuffer cmd, VkImage depth_img, VkImage fast_depth_img,
                            VkImageLayout& fast_depth_layout, VkDescriptorSet z_sync_set,
                            const DirtyRect& rect, uint32_t rt_w, uint32_t rt_h) noexcept;
+    void invalidate_self_rtt() noexcept {
+        self_rtt_valid_       = false;
+        self_rtt_pass_active_ = false;
+        self_rtt_fb_key_      = FbKey{UINT32_MAX, 0u, 0u};
+        self_rtt_dirty_1x_.reset();
+    }
+    void invalidate_self_rtt_for(const FbKey& fk) noexcept {
+        if (self_rtt_valid_ && self_rtt_fb_key_ == fk) invalidate_self_rtt();
+    }
     void submit_indexed(const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
                         uint32_t max_vertex_alpha, float xyoff_x, float xyoff_y,
                         uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
-                        uint32_t tex_w, uint32_t tex_h);
+                        uint32_t tex_w, uint32_t tex_h,
+                        const DirtyRect* dest_rect_1x = nullptr,
+                        const DirtyRect* sample_rect_1x = nullptr,
+                        bool is_tiled_sprite = false, float tile_dx = 0.0f, float tile_dy = 0.0f,
+                        float tile_w = 0.0f, float tile_h = 0.0f);
     [[nodiscard]] bool texture_may_have_alpha_gt128(uint32_t tbp0, uint32_t tbw, uint32_t psm,
                                                     uint32_t cbp, uint32_t cpsm, uint32_t csm,
                                                     uint32_t csa, uint32_t tex_aem_ta,
