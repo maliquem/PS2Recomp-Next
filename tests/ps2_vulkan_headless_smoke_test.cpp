@@ -1530,6 +1530,131 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
     CHECK_EQ(renderer.validation_error_count(), 0u);
     renderer.shutdown();
 }
+
+void test_update_alpha_range_avx2_parity() {
+    using namespace ps2::gs_vk;
+    constexpr uint32_t kSwiz32[32] = {
+         0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+         2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+         8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+        10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u,
+    };
+    auto col_idx = [&](uint32_t base_block, uint32_t bw, uint32_t x, uint32_t y) noexcept {
+        const uint32_t pitch = std::max<uint32_t>(bw, 1u);
+        const uint32_t page  = (y >> 5u) * pitch + (x >> 6u);
+        const uint32_t blk   = (base_block + (page << 5u) + kSwiz32[((y >> 3u) & 3u) * 8u + ((x >> 3u) & 7u)]) & 0x3FFFu;
+        return (blk << 2u) | ((y >> 1u) & 3u);
+    };
+
+    VkGsRenderer r;
+
+    // 1) Constantes 0x00, 0x80, 0xFF em bloco 8x2
+    for (uint8_t c : {uint8_t{0x00u}, uint8_t{0x80u}, uint8_t{0xFFu}}) {
+        std::array<uint32_t, 16> px{};
+        for (std::size_t i = 0; i < px.size(); ++i) {
+            px[i] = (static_cast<uint32_t>(c) << 24u) | (static_cast<uint32_t>(i * 17u) & 0x00FFFFFFu);
+        }
+        r.update_alpha_range_on_upload(0x100u, 1u, 0x00u, 0u, 0u, 8u, 2u, px.data(), px.size() * 4u);
+        uint8_t lo = 1u, hi = 2u;
+        r.col_alpha_range(col_idx(0x100u, 1u, 0u, 0u), lo, hi);
+        CHECK_EQ(lo, c);
+        CHECK_EQ(hi, c);
+    }
+
+    // 2) Extremo unico (min e max) em cada uma das 16 lanes (0..15) do bloco 8x2
+    for (std::size_t lane = 0u; lane < 16u; ++lane) {
+        std::array<uint32_t, 16> px_min{};
+        std::array<uint32_t, 16> px_max{};
+        for (std::size_t i = 0u; i < 16u; ++i) {
+            const uint32_t rgb = 0x00ABCDEFu ^ static_cast<uint32_t>(i * 0x010305u);
+            px_min[i] = (0x80u << 24u) | (rgb & 0x00FFFFFFu);
+            px_max[i] = (0x80u << 24u) | (rgb & 0x00FFFFFFu);
+        }
+        px_min[lane] = (0x13u << 24u) | 0x00FFFFFFu; // RGB alto nao pode contaminar min alpha
+        px_max[lane] = (0xE7u << 24u) | 0x00000000u; // RGB zero nao pode contaminar max alpha
+
+        r.update_alpha_range_on_upload(0x120u, 1u, 0x00u, 0u, 0u, 8u, 2u, px_min.data(), px_min.size() * 4u);
+        uint8_t lo = 0u, hi = 0u;
+        r.col_alpha_range(col_idx(0x120u, 1u, 0u, 0u), lo, hi);
+        CHECK_EQ(lo, uint8_t{0x13u});
+        CHECK_EQ(hi, uint8_t{0x80u});
+
+        r.update_alpha_range_on_upload(0x120u, 1u, 0x00u, 0u, 0u, 8u, 2u, px_max.data(), px_max.size() * 4u);
+        r.col_alpha_range(col_idx(0x120u, 1u, 0u, 0u), lo, hi);
+        CHECK_EQ(lo, uint8_t{0x80u});
+        CHECK_EQ(hi, uint8_t{0xE7u});
+    }
+
+    // 3) Upload multi-pagina e multi-CLUT alinhado (72x34 @ dbp=0x400, dbw=2, dsax=8, dsay=2) vs oraculo escalar
+    {
+        constexpr uint32_t dbp = 0x400u, dbw = 2u, dsax = 8u, dsay = 2u, rrw = 72u, rrh = 34u;
+        std::vector<uint32_t> img(static_cast<std::size_t>(rrw) * rrh, 0u);
+        uint32_t state = 0x12345678u;
+        for (std::size_t i = 0; i < img.size(); ++i) {
+            state = state * 1664525u + 1013904223u;
+            const uint8_t a = static_cast<uint8_t>((state >> 24u) & 0xFFu);
+            img[i] = (static_cast<uint32_t>(a) << 24u) | (state & 0x00FFFFFFu);
+        }
+        r.update_alpha_range_on_upload(dbp, dbw, 0x00u, dsax, dsay, rrw, rrh, img.data(), img.size() * 4u);
+        for (uint32_t cy = 0u; cy < rrh; cy += 2u) {
+            for (uint32_t cx = 0u; cx < rrw; cx += 8u) {
+                uint8_t exp_lo = 255u, exp_hi = 0u;
+                for (uint32_t ry = 0u; ry < 2u; ++ry) {
+                    for (uint32_t rx = 0u; rx < 8u; ++rx) {
+                        const uint8_t a = static_cast<uint8_t>(img[(cy + ry) * rrw + (cx + rx)] >> 24u);
+                        if (a < exp_lo) exp_lo = a;
+                        if (a > exp_hi) exp_hi = a;
+                    }
+                }
+                uint8_t got_lo = 0u, got_hi = 0u;
+                r.col_alpha_range(col_idx(dbp, dbw, dsax + cx, dsay + cy), got_lo, got_hi);
+                CHECK_EQ(got_lo, exp_lo);
+                CHECK_EQ(got_hi, exp_hi);
+            }
+        }
+    }
+
+    // 4) Caminho desalinhado complete (SIMD 8-px + tail escalar) com extremos em cada posicao
+    for (uint32_t len : {1u, 7u, 8u, 9u, 15u, 16u, 17u, 23u}) {
+        for (uint32_t pos = 0u; pos < len; ++pos) {
+            // Semeia bloco 8x8 em 0x600 com alpha=0x80 via upload alinhado
+            std::vector<uint32_t> seed(8u * 8u, 0x80112233u);
+            r.update_alpha_range_on_upload(0x600u, 1u, 0x00u, 0u, 0u, 8u, 8u, seed.data(), seed.size() * 4u);
+
+            // Upload desalinhado (rrw=len, rrh=1) com minimo=0x22 e maximo=0xCC em pos
+            std::vector<uint32_t> strip(len, 0x80445566u);
+            strip[pos] = 0x22FFFFFFu;
+            r.update_alpha_range_on_upload(0x600u, 1u, 0x00u, 1u, 1u, len, 1u, strip.data(), strip.size() * 4u);
+            uint8_t lo = 0u, hi = 0u;
+            r.col_alpha_range(col_idx(0x600u, 1u, 0u, 0u), lo, hi);
+            CHECK_EQ(lo, uint8_t{0x22u});
+            CHECK_EQ(hi, uint8_t{0x80u});
+
+            strip[pos] = 0xCC000000u;
+            r.update_alpha_range_on_upload(0x600u, 1u, 0x00u, 1u, 1u, len, 1u, strip.data(), strip.size() * 4u);
+            r.col_alpha_range(col_idx(0x600u, 1u, 0u, 0u), lo, hi);
+            CHECK_EQ(lo, uint8_t{0x22u});
+            CHECK_EQ(hi, uint8_t{0xCCu});
+        }
+    }
+
+    // 5) PSMCT24 (0x01) preserva alpha e byte_len truncado cai em [0, 255]
+    {
+        std::array<uint32_t, 16> px{};
+        px.fill(0x77112233u);
+        r.update_alpha_range_on_upload(0x700u, 1u, 0x00u, 0u, 0u, 8u, 2u, px.data(), px.size() * 4u);
+        r.update_alpha_range_on_upload(0x700u, 1u, 0x01u, 0u, 0u, 8u, 2u, px.data(), 0u);
+        uint8_t lo = 0u, hi = 0u;
+        r.col_alpha_range(col_idx(0x700u, 1u, 0u, 0u), lo, hi);
+        CHECK_EQ(lo, uint8_t{0x77u});
+        CHECK_EQ(hi, uint8_t{0x77u});
+
+        r.update_alpha_range_on_upload(0x700u, 1u, 0x00u, 0u, 0u, 8u, 2u, px.data(), 12u);
+        r.col_alpha_range(col_idx(0x700u, 1u, 0u, 0u), lo, hi);
+        CHECK_EQ(lo, uint8_t{0x00u});
+        CHECK_EQ(hi, uint8_t{0xFFu});
+    }
+}
 #endif
 
 } // namespace
@@ -1624,6 +1749,9 @@ int main() {
     }
 
 #if PS2_HAS_VULKAN_HEADERS
+    std::printf("[ RUN      ] VulkanHeadless.AlphaRangeAvx2Parity\n");
+    test_update_alpha_range_avx2_parity();
+
     std::printf("[ RUN      ] VulkanHeadless.ComputeSwizzleClutAndRovInterlockOracle\n");
     test_vulkan_headless_compute_swizzle_and_rov_interlock();
 #else

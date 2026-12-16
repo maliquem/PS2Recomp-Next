@@ -8,6 +8,10 @@
 #include <fstream>
 #include <iostream>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #if PS2_HAS_VULKAN_HEADERS
 
 namespace ps2::gs_vk {
@@ -79,6 +83,20 @@ inline uint32_t psmct32_col_index(uint32_t base_block, uint32_t bw_64px, uint32_
     const uint32_t blk   = (base_block + (page << 5) + kPageSwizzle32[((y >> 3) & 3u) * 8u + ((x >> 3) & 7u)]) & 0x3FFFu;
     return (blk << 2) | ((y >> 1) & 3u);
 }
+
+#if defined(__AVX2__)
+inline void reduce_minmax_alpha_avx2(__m256i vmin256, __m256i vmax256,
+                                     uint8_t& out_lo, uint8_t& out_hi) noexcept {
+    __m128i vmin128 = _mm_min_epu32(_mm256_castsi256_si128(vmin256), _mm256_extracti128_si256(vmin256, 1));
+    __m128i vmax128 = _mm_max_epu32(_mm256_castsi256_si128(vmax256), _mm256_extracti128_si256(vmax256, 1));
+    vmin128 = _mm_min_epu32(vmin128, _mm_shuffle_epi32(vmin128, _MM_SHUFFLE(1, 0, 3, 2)));
+    vmax128 = _mm_max_epu32(vmax128, _mm_shuffle_epi32(vmax128, _MM_SHUFFLE(1, 0, 3, 2)));
+    vmin128 = _mm_min_epu32(vmin128, _mm_shuffle_epi32(vmin128, _MM_SHUFFLE(2, 3, 0, 1)));
+    vmax128 = _mm_max_epu32(vmax128, _mm_shuffle_epi32(vmax128, _MM_SHUFFLE(2, 3, 0, 1)));
+    out_lo = static_cast<uint8_t>(_mm_cvtsi128_si32(vmin128));
+    out_hi = static_cast<uint8_t>(_mm_cvtsi128_si32(vmax128));
+}
+#endif
 
 inline ps2::gs::VramBlockTracker::BlockRange compute_rect_range(
     uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept
@@ -3081,12 +3099,21 @@ void VkGsRenderer::update_alpha_range_on_upload(
         const bool col_aligned = ((dsax & 7u) == 0u) && ((dsay & 1u) == 0u) &&
                                  ((rrw & 7u) == 0u) && ((rrh & 1u) == 0u);
         const uint64_t total_px = static_cast<uint64_t>(rrw) * rrh;
-        const bool complete = (total_px > 0u) && (total_px * 4u <= byte_len);
+        const bool complete = (total_px > 0u) && (total_px <= (byte_len / 4u));
         if (col_aligned && complete) {
             // Sempre calcula min/max por coluna 8x2 (evita contaminar CLUTs empacotadas num DMA PSMCT32 > 4096 px)
             for (uint32_t cy = 0u; cy < rrh; cy += 2u) {
                 for (uint32_t cx = 0u; cx < rrw; cx += 8u) {
                     uint8_t lo = 255u, hi = 0u;
+#if defined(__AVX2__)
+                    const std::size_t row0_ofs = (static_cast<std::size_t>(cy) * rrw + cx) * 4u;
+                    const std::size_t row1_ofs = (static_cast<std::size_t>(cy + 1u) * rrw + cx) * 4u;
+                    const __m256i a0 = _mm256_srli_epi32(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u8 + row0_ofs)), 24);
+                    const __m256i a1 = _mm256_srli_epi32(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u8 + row1_ofs)), 24);
+                    reduce_minmax_alpha_avx2(_mm256_min_epu32(a0, a1), _mm256_max_epu32(a0, a1), lo, hi);
+#else
                     for (uint32_t ry = 0u; ry < 2u; ++ry) {
                         const std::size_t row_ofs = (static_cast<std::size_t>(cy + ry) * rrw + cx) * 4u;
                         for (uint32_t rx = 0u; rx < 8u; ++rx) {
@@ -3095,6 +3122,7 @@ void VkGsRenderer::update_alpha_range_on_upload(
                             if (a > hi) hi = a;
                         }
                     }
+#endif
                     const uint32_t ci = psmct32_col_index(dbp, dbw, dsax + cx, dsay + cy);
                     col_min_alpha_[ci] = lo;
                     col_max_alpha_[ci] = hi;
@@ -3106,11 +3134,24 @@ void VkGsRenderer::update_alpha_range_on_upload(
         uint8_t hi = complete ? 0u : 255u;
         if (complete) {
             const std::size_t n_px = static_cast<std::size_t>(total_px);
-            for (std::size_t i = 0u; i < n_px; ++i) {
+            std::size_t i = 0u;
+#if defined(__AVX2__)
+            __m256i vmin256 = _mm256_set1_epi32(255);
+            __m256i vmax256 = _mm256_setzero_si256();
+            for (; i + 8u <= n_px; i += 8u) {
+                const __m256i a = _mm256_srli_epi32(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u8 + i * 4u)), 24);
+                vmin256 = _mm256_min_epu32(vmin256, a);
+                vmax256 = _mm256_max_epu32(vmax256, a);
+            }
+            if (i > 0u) {
+                reduce_minmax_alpha_avx2(vmin256, vmax256, lo, hi);
+            }
+#endif
+            for (; i < n_px && !(lo == 0u && hi == 255u); ++i) {
                 const uint8_t a = u8[i * 4u + 3u];
                 if (a < lo) lo = a;
                 if (a > hi) hi = a;
-                if (lo == 0u && hi == 255u) break;
             }
         }
         const uint32_t pitch = std::max<uint32_t>(dbw, 1u);
@@ -3737,6 +3778,20 @@ uint32_t VkGsRenderer::resolve_texture(
     const uint32_t w = std::clamp(width, 1u, 1024u);
     const uint32_t h = std::clamp(height, 1u, 1024u);
     const BindlessTextureKey key{tbp0, tbw, psm, cbp, cpsm, csm, csa, w, h, tex_aem_ta};
+
+    auto it = tex_cache_.find(key);
+    if (it != tex_cache_.end()) {
+        // 1) Procura versao ja atualizada (nenhuma pagina de textura/CLUT mudou desde content_gen)
+        for (auto& ct : it->second.versions) {
+            if (is_texture_fresh(ct)) {
+                ct.used_in_segment = current_segment_id_;
+                ct.last_frame      = frame_counter_;
+                ++telemetry_.tex_cache_hits;
+                return ct.slot;
+            }
+        }
+    }
+
     const PageMask tex_pages = compute_texture_pages(tbp0, tbw, psm, cbp, cpsm, csm, w, h);
 
     auto queue_unswizzle = [&](CachedTexture& ct) {
@@ -3768,17 +3823,8 @@ uint32_t VkGsRenderer::resolve_texture(
                                     slot_min_alpha_[ct.slot], slot_max_alpha_[ct.slot]);
     };
 
-    if (auto it = tex_cache_.find(key); it != tex_cache_.end()) {
+    if (it != tex_cache_.end()) {
         auto& versions = it->second.versions;
-        // 1) Procura versao ja atualizada (nenhuma pagina de textura/CLUT mudou desde content_gen)
-        for (auto& ct : versions) {
-            if (is_texture_fresh(ct)) {
-                ct.used_in_segment = current_segment_id_;
-                ct.last_frame      = frame_counter_;
-                ++telemetry_.tex_cache_hits;
-                return ct.slot;
-            }
-        }
         // 2) VRAM mudou: reaproveita versao ociosa (nao lida por nenhum draw do segmento aberto)
         for (auto& ct : versions) {
             if (ct.used_in_segment != current_segment_id_) {

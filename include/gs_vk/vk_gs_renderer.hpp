@@ -651,9 +651,6 @@ private:
                                      uint32_t csa, uint32_t tex_aem_ta,
                                      uint32_t w, uint32_t h,
                                      uint8_t& out_min, uint8_t& out_max) const noexcept;
-    void update_alpha_range_on_upload(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
-                                      uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
-                                      const void* src_bytes, std::size_t byte_len) noexcept;
     [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
     void destroy_hd_caches(bool destroy_present = true) noexcept;
     void destroy_tex_cache() noexcept;
@@ -763,6 +760,15 @@ public:
     [[nodiscard]] bool readback_targets(
         std::vector<uint32_t>& out_color_u32,
         std::vector<uint32_t>& out_depth_u32);
+
+    void update_alpha_range_on_upload(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+                                      uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                      const void* src_bytes, std::size_t byte_len) noexcept;
+    void col_alpha_range(uint32_t col_idx, uint8_t& out_min, uint8_t& out_max) const noexcept {
+        const std::size_t idx = col_idx & 0xFFFFu;
+        out_min = col_min_alpha_[idx];
+        out_max = col_max_alpha_[idx];
+    }
 };
 
 #endif // PS2_HAS_VULKAN_HEADERS
