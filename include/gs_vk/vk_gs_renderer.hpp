@@ -342,6 +342,8 @@ private:
         uint64_t        used_in_segment = 0;
         uint64_t        last_frame      = 0;
         PageMask        pages{};
+        uint8_t         min_alpha       = 0u;
+        uint8_t         max_alpha       = 255u;
         bool            initialized     = false;
     };
 
@@ -479,9 +481,12 @@ private:
     VkPipelineLayout         unswizzle_pipe_layout_  = VK_NULL_HANDLE;
     VkPipeline               unswizzle_clut_pipe_    = VK_NULL_HANDLE;
 
-    // Rastreio conservador de alpha > 0x80 por coluna de 64 B (65536 colunas = 8 KiB) e por slot bindless
-    std::bitset<65536>                               col_alpha_gt128_{};
-    std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_alpha_gt128_{};
+    // Rastreio conservador de [min_alpha, max_alpha] por coluna de 64 B (65536 colunas) e por slot bindless
+    std::array<uint8_t, 65536>                         col_min_alpha_{};
+    std::array<uint8_t, 65536>                         col_max_alpha_{};
+    std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_min_alpha_{};
+    std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_max_alpha_{};
+    uint32_t                                           last_state_idx_[2]{UINT32_MAX, UINT32_MAX};
 
     // Estado CPU do batch/segmento atual (Command Tape: Compute Preamble + Graphics Body)
     ps2::gs::VramBlockTracker                 vram_tracker_{};
@@ -533,18 +538,20 @@ private:
         if (self_rtt_valid_ && self_rtt_fb_key_ == fk) invalidate_self_rtt();
     }
     void submit_indexed(const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
-                        uint32_t max_vertex_alpha, float xyoff_x, float xyoff_y,
+                        uint32_t min_vertex_alpha, uint32_t max_vertex_alpha,
+                        float xyoff_x, float xyoff_y,
                         uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
                         uint32_t tex_w, uint32_t tex_h,
                         const DirtyRect* dest_rect_1x = nullptr,
                         const DirtyRect* sample_rect_1x = nullptr,
                         bool is_tiled_sprite = false, float tile_dx = 0.0f, float tile_dy = 0.0f,
                         float tile_w = 0.0f, float tile_h = 0.0f);
-    [[nodiscard]] bool texture_may_have_alpha_gt128(uint32_t tbp0, uint32_t tbw, uint32_t psm,
-                                                    uint32_t cbp, uint32_t cpsm, uint32_t csm,
-                                                    uint32_t csa, uint32_t tex_aem_ta,
-                                                    uint32_t w, uint32_t h) const noexcept;
-    void update_alpha_gt128_on_upload(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+    void compute_texture_alpha_range(uint32_t tbp0, uint32_t tbw, uint32_t psm,
+                                     uint32_t cbp, uint32_t cpsm, uint32_t csm,
+                                     uint32_t csa, uint32_t tex_aem_ta,
+                                     uint32_t w, uint32_t h,
+                                     uint8_t& out_min, uint8_t& out_max) const noexcept;
+    void update_alpha_range_on_upload(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
                                       uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
                                       const void* src_bytes, std::size_t byte_len) noexcept;
     [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;

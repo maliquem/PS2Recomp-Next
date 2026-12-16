@@ -123,7 +123,7 @@ void main() {
         Cs.rgb = ((Cs.rgb * f) + fcol * (256 - f)) >> 8;
     }
 
-    ivec3 out_rgb = Cs.rgb;
+    vec3  out_rgb_f    = vec3(Cs.rgb);
     float blend_factor = 1.0;
     if (abe) {
         const uint sel_a = st.alpha_reg & 3u;
@@ -131,15 +131,21 @@ void main() {
         const uint sel_c = (st.alpha_reg >> 4) & 3u;
         const int  C     = (sel_c == 0u) ? Cs.a : int((st.alpha_reg >> 8) & 0xFFu);
         if (sel_a == 0u && sel_b == 1u) {
-            blend_factor = float(C) * (1.0 / 128.0);
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+            if (C > 0 && C < 96 && C != 64) {
+                const int q = 1 << findLSB(C);
+                const int k = (128 - q + C) / (C * 2);
+                out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
+            }
         } else if (sel_a == 0u) {
-            out_rgb = min((Cs.rgb * C) >> 7, ivec3(255));
+            out_rgb_f = vec3(min((Cs.rgb * C) >> 7, ivec3(255)));
         } else {
-            out_rgb = min((Cs.rgb * C + 127) >> 7, ivec3(255));
+            out_rgb_f = vec3(min((Cs.rgb * C + 127) >> 7, ivec3(255)));
         }
     }
 
     const int out_a = fba ? (Cs.a | 0x80) : Cs.a;
-    out_color = vec4(vec3(out_rgb), float(out_a)) * (1.0 / 255.0);
+    out_color = vec4(out_rgb_f, float(out_a)) * (1.0 / 255.0);
     out_blend = vec4(blend_factor);
 }

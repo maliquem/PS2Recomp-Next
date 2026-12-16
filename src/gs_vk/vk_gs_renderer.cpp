@@ -59,6 +59,20 @@ constexpr uint32_t kPageSwizzle32[32] = {
     10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u,
 };
 
+constexpr uint32_t kPageSwizzle16[32] = {
+     0u,  2u,  8u, 10u,  1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u,  5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u, 17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u, 21u, 23u, 29u, 31u,
+};
+
+constexpr uint32_t kPageSwizzle16S[32] = {
+     0u,  2u, 16u, 18u,  1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u,  9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u,  5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u, 13u, 15u, 29u, 31u,
+};
+
 inline uint32_t psmct32_col_index(uint32_t base_block, uint32_t bw_64px, uint32_t x, uint32_t y) noexcept {
     const uint32_t pitch = std::max<uint32_t>(bw_64px, 1u);
     const uint32_t page  = (y >> 5) * pitch + (x >> 6);
@@ -1035,7 +1049,11 @@ bool VkGsRenderer::create_targets() noexcept {
     if (vkCreateDescriptorPool(device_, &zspci, nullptr, &z_sync_pool_) != VK_SUCCESS) return false;
     z_sync_set_ = allocate_z_sync_set(depth_view_r32ui_, fast_depth_view_);
     if (z_sync_set_ == VK_NULL_HANDLE) return false;
-    slot_alpha_gt128_.fill(1u);
+    col_min_alpha_.fill(0u);
+    col_max_alpha_.fill(255u);
+    slot_min_alpha_.fill(0u);
+    slot_max_alpha_.fill(255u);
+    slot_min_alpha_[0u] = 255u; // fallback 1x1 branca (1,1,1,1)
 
     // Textura fallback 1x1 branca no slot bindless 0 (evita acesso inválido quando tme=0/slot=0)
     VkImageCreateInfo fici{};
@@ -1618,16 +1636,20 @@ bool VkGsRenderer::upload_vram_raw(const void* vram_bytes, std::size_t byte_len)
     }
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1u, &timeline_sem_, &signal_val};
     if (vkWaitSemaphores(device_, &wi, UINT64_MAX) != VK_SUCCESS) return false;
-    col_alpha_gt128_.set();
+    col_min_alpha_.fill(0u);
+    col_max_alpha_.fill(255u);
     const auto* raw_u8 = static_cast<const uint8_t*>(vram_bytes);
-    const std::size_t n_cols = copy_len / 64u;
+    const std::size_t n_cols = std::min<std::size_t>(copy_len / 64u, col_min_alpha_.size());
     for (std::size_t c = 0; c < n_cols; ++c) {
         const uint8_t* p = raw_u8 + c * 64u;
-        bool gt = false;
+        uint8_t lo = 255u, hi = 0u;
         for (std::size_t i = 0; i < 16u; ++i) {
-            if (p[i * 4u + 3u] > 0x80u) { gt = true; break; }
+            const uint8_t a = p[i * 4u + 3u];
+            if (a < lo) lo = a;
+            if (a > hi) hi = a;
         }
-        col_alpha_gt128_.set(c, gt);
+        col_min_alpha_[c] = lo;
+        col_max_alpha_[c] = hi;
     }
     ++vram_generation_;
     page_gen_.fill(vram_generation_);
@@ -1662,13 +1684,17 @@ bool VkGsRenderer::upload_vram_pages(const void* vram_bytes, std::size_t byte_le
         copies.push_back(VkBufferCopy{ofs, ofs, len});
         const std::size_t c0 = ofs / 64u;
         const std::size_t cn = len / 64u;
-        for (std::size_t c = c0; c < c0 + cn; ++c) {
+        const std::size_t c_end = std::min<std::size_t>(c0 + cn, col_min_alpha_.size());
+        for (std::size_t c = c0; c < c_end; ++c) {
             const uint8_t* col = src + c * 64u;
-            bool gt = false;
+            uint8_t lo = 255u, hi = 0u;
             for (std::size_t i = 0u; i < 16u; ++i) {
-                if (col[i * 4u + 3u] > 0x80u) { gt = true; break; }
+                const uint8_t a = col[i * 4u + 3u];
+                if (a < lo) lo = a;
+                if (a > hi) hi = a;
             }
-            col_alpha_gt128_.set(c, gt);
+            col_min_alpha_[c] = lo;
+            col_max_alpha_[c] = hi;
         }
     }
     if (copies.empty()) return true;
@@ -1784,7 +1810,8 @@ bool VkGsRenderer::queue_vram_linear_page_copy(uint32_t sbp, uint32_t dbp, uint3
         const std::size_t sc = static_cast<std::size_t>((sp0 + i) & 511u) * 128u;
         const std::size_t dc = static_cast<std::size_t>((dp0 + i) & 511u) * 128u;
         for (std::size_t c = 0u; c < 128u; ++c) {
-            col_alpha_gt128_.set(dc + c, col_alpha_gt128_.test(sc + c));
+            col_min_alpha_[dc + c] = col_min_alpha_[sc + c];
+            col_max_alpha_[dc + c] = col_max_alpha_[sc + c];
         }
     }
     return true;
@@ -1833,7 +1860,7 @@ bool VkGsRenderer::upload_vram_swizzled(
         preamble_ops_.push_back(op);
 
         vram_tracker_.mark_dma_upload(dma_range);
-        update_alpha_gt128_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
+        update_alpha_range_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
         mark_pages_written(dma_pages);
         return true;
     }
@@ -1868,7 +1895,7 @@ bool VkGsRenderer::upload_vram_swizzled(
     }
 
     vram_tracker_.mark_dma_upload(dma_range);
-    update_alpha_gt128_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
+    update_alpha_range_on_upload(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, src_bytes, byte_len);
     mark_pages_written(dma_pages);
 
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1u, &timeline_sem_, &signal_val};
@@ -2184,6 +2211,8 @@ void VkGsRenderer::clear_tape() noexcept {
     body_ops_.clear();
     body_copies_.clear();
     tape_cmds_.clear();
+    last_state_idx_[0] = UINT32_MAX;
+    last_state_idx_[1] = UINT32_MAX;
     ++current_segment_id_;
 }
 
@@ -2567,98 +2596,177 @@ bool VkGsRenderer::sync_z_d32_to_r32(
     return true;
 }
 
-void VkGsRenderer::update_alpha_gt128_on_upload(
+void VkGsRenderer::update_alpha_range_on_upload(
     uint32_t dbp, uint32_t dbw, uint32_t dpsm,
     uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
     const void* src_bytes, std::size_t byte_len) noexcept
 {
     const uint32_t pm = dpsm & 0x3Fu;
     if (pm == 0x01u || pm == 0x31u) return; // PSMCT24/PSMZ24 preservam o byte alpha
+    if (rrw == 0u || rrh == 0u) return;
     if (pm == 0x00u && src_bytes != nullptr) {
         const auto* u8 = static_cast<const uint8_t*>(src_bytes);
         const bool col_aligned = ((dsax & 7u) == 0u) && ((dsay & 1u) == 0u) &&
                                  ((rrw & 7u) == 0u) && ((rrh & 1u) == 0u);
         const uint64_t total_px = static_cast<uint64_t>(rrw) * rrh;
-        if (col_aligned && total_px <= 4096u && total_px * 4u <= byte_len) {
-            for (uint32_t cy = 0; cy < rrh; cy += 2u) {
-                for (uint32_t cx = 0; cx < rrw; cx += 8u) {
-                    bool gt = false;
-                    for (uint32_t ry = 0; ry < 2u && !gt; ++ry) {
+        const bool complete = (total_px > 0u) && (total_px * 4u <= byte_len);
+        if (col_aligned && complete) {
+            // Sempre calcula min/max por coluna 8x2 (evita contaminar CLUTs empacotadas num DMA PSMCT32 > 4096 px)
+            for (uint32_t cy = 0u; cy < rrh; cy += 2u) {
+                for (uint32_t cx = 0u; cx < rrw; cx += 8u) {
+                    uint8_t lo = 255u, hi = 0u;
+                    for (uint32_t ry = 0u; ry < 2u; ++ry) {
                         const std::size_t row_ofs = (static_cast<std::size_t>(cy + ry) * rrw + cx) * 4u;
-                        for (uint32_t rx = 0; rx < 8u; ++rx) {
-                            if (u8[row_ofs + rx * 4u + 3u] > 0x80u) { gt = true; break; }
+                        for (uint32_t rx = 0u; rx < 8u; ++rx) {
+                            const uint8_t a = u8[row_ofs + rx * 4u + 3u];
+                            if (a < lo) lo = a;
+                            if (a > hi) hi = a;
                         }
                     }
-                    col_alpha_gt128_.set(psmct32_col_index(dbp, dbw, dsax + cx, dsay + cy), gt);
+                    const uint32_t ci = psmct32_col_index(dbp, dbw, dsax + cx, dsay + cy);
+                    col_min_alpha_[ci] = lo;
+                    col_max_alpha_[ci] = hi;
                 }
             }
             return;
         }
-        const std::size_t n_px = static_cast<std::size_t>(std::min<uint64_t>(total_px, byte_len / 4u));
-        bool any = (total_px * 4u > byte_len);
-        for (std::size_t i = 0; i < n_px && !any; ++i) {
-            if (u8[i * 4u + 3u] > 0x80u) any = true;
+        uint8_t lo = complete ? 255u : 0u;
+        uint8_t hi = complete ? 0u : 255u;
+        if (complete) {
+            const std::size_t n_px = static_cast<std::size_t>(total_px);
+            for (std::size_t i = 0u; i < n_px; ++i) {
+                const uint8_t a = u8[i * 4u + 3u];
+                if (a < lo) lo = a;
+                if (a > hi) hi = a;
+                if (lo == 0u && hi == 255u) break;
+            }
         }
-        if (col_aligned) {
-            for (uint32_t cy = 0; cy < rrh; cy += 2u) {
-                for (uint32_t cx = 0; cx < rrw; cx += 8u) {
-                    col_alpha_gt128_.set(psmct32_col_index(dbp, dbw, dsax + cx, dsay + cy), any);
+        const uint32_t pitch = std::max<uint32_t>(dbw, 1u);
+        const uint32_t x0 = dsax & ~7u, x1 = dsax + rrw;
+        const uint32_t y0 = dsay & ~7u, y1 = dsay + rrh;
+        for (uint32_t y = y0; y < y1; y += 8u) {
+            for (uint32_t x = x0; x < x1; x += 8u) {
+                const uint32_t page = (y >> 5u) * pitch + (x >> 6u);
+                const std::size_t blk = static_cast<std::size_t>(
+                    (dbp + (page << 5u) + kPageSwizzle32[((y >> 3u) & 3u) * 8u + ((x >> 3u) & 7u)]) & 0x3FFFu) << 2;
+                for (std::size_t k = 0u; k < 4u; ++k) {
+                    if (lo < col_min_alpha_[blk + k]) col_min_alpha_[blk + k] = lo;
+                    if (hi > col_max_alpha_[blk + k]) col_max_alpha_[blk + k] = hi;
                 }
             }
-            return;
         }
-        if (!any) return;
+        return;
+    }
+    auto poison_block = [&](uint32_t blk_idx) noexcept {
+        const std::size_t blk = static_cast<std::size_t>(blk_idx & 0x3FFFu) << 2;
+        for (std::size_t k = 0u; k < 4u; ++k) {
+            col_min_alpha_[blk + k] = 0u;
+            col_max_alpha_[blk + k] = 255u;
+        }
+    };
+    // Invalidacao exata por bloco de 256 B (evita sujar CLUTs que dividem a mesma pagina de 8 KiB com PSMT8/PSMT4!)
+    if (pm == 0x13u) { // PSMT8 (bloco 16x16, pagina 128x64)
+        const uint32_t pitch = std::max<uint32_t>(dbw >> 1u, 1u);
+        for (uint32_t y = dsay & ~15u; y < dsay + rrh; y += 16u) {
+            for (uint32_t x = dsax & ~15u; x < dsax + rrw; x += 16u) {
+                const uint32_t page = (y >> 6u) * pitch + (x >> 7u);
+                poison_block(dbp + (page << 5u) + kPageSwizzle32[((y >> 4u) & 3u) * 8u + ((x >> 4u) & 7u)]);
+            }
+        }
+        return;
+    }
+    if (pm == 0x14u) { // PSMT4 (bloco 32x16, pagina 128x128)
+        const uint32_t pitch = std::max<uint32_t>(dbw >> 1u, 1u);
+        for (uint32_t y = dsay & ~15u; y < dsay + rrh; y += 16u) {
+            for (uint32_t x = dsax & ~31u; x < dsax + rrw; x += 32u) {
+                const uint32_t page = (y >> 7u) * pitch + (x >> 7u);
+                poison_block(dbp + (page << 5u) + kPageSwizzle16[((y >> 4u) & 7u) * 4u + ((x >> 5u) & 3u)]);
+            }
+        }
+        return;
+    }
+    if (pm == 0x02u || pm == 0x0Au) { // PSMCT16 / 16S (bloco 16x8, pagina 64x64)
+        const uint32_t pitch = std::max<uint32_t>(dbw, 1u);
+        const uint32_t* swz = (pm == 0x0Au) ? kPageSwizzle16S : kPageSwizzle16;
+        for (uint32_t y = dsay & ~7u; y < dsay + rrh; y += 8u) {
+            for (uint32_t x = dsax & ~15u; x < dsax + rrw; x += 16u) {
+                const uint32_t page = (y >> 6u) * pitch + (x >> 6u);
+                poison_block(dbp + (page << 5u) + swz[((y >> 3u) & 7u) * 4u + ((x >> 4u) & 3u)]);
+            }
+        }
+        return;
     }
     const auto rng = compute_rect_range(dbp, dbw, dpsm, dsax, dsay, rrw, rrh);
-    for (uint16_t b = 0; b < rng.block_count; ++b) {
-        const std::size_t blk = static_cast<std::size_t>((rng.first_block + b) & 0x3FFFu) << 2;
-        col_alpha_gt128_.set(blk + 0u);
-        col_alpha_gt128_.set(blk + 1u);
-        col_alpha_gt128_.set(blk + 2u);
-        col_alpha_gt128_.set(blk + 3u);
+    for (uint16_t b = 0u; b < rng.block_count; ++b) {
+        poison_block(rng.first_block + b);
     }
 }
 
-bool VkGsRenderer::texture_may_have_alpha_gt128(
+void VkGsRenderer::compute_texture_alpha_range(
     uint32_t tbp0, uint32_t tbw, uint32_t psm,
     uint32_t cbp, uint32_t cpsm, uint32_t csm, uint32_t csa,
-    uint32_t tex_aem_ta, uint32_t w, uint32_t h) const noexcept
+    uint32_t tex_aem_ta, uint32_t w, uint32_t h,
+    uint8_t& out_min, uint8_t& out_max) const noexcept
 {
     const uint32_t pm  = psm & 0x3Fu;
-    const uint32_t ta0 = tex_aem_ta & 0xFFu;
-    const uint32_t ta1 = (tex_aem_ta >> 8) & 0xFFu;
-    if (pm == 0x01u) return ta0 > 0x80u;
-    if (pm == 0x02u || pm == 0x0Au) return ta0 > 0x80u || ta1 > 0x80u;
+    const uint8_t  ta0 = static_cast<uint8_t>(tex_aem_ta & 0xFFu);
+    const uint8_t  ta1 = static_cast<uint8_t>((tex_aem_ta >> 8) & 0xFFu);
+    const bool     aem = ((tex_aem_ta >> 16) & 1u) != 0u;
+    if (pm == 0x01u) { // PSMCT24
+        out_min = aem ? 0u : ta0;
+        out_max = ta0;
+        return;
+    }
+    if (pm == 0x02u || pm == 0x0Au) { // PSMCT16 / 16S
+        out_min = aem ? 0u : std::min(ta0, ta1);
+        out_max = std::max(ta0, ta1);
+        return;
+    }
     if (pm == 0x13u || pm == 0x14u || pm == 0x1Bu || pm == 0x24u || pm == 0x2Cu) {
         const uint32_t cp = cpsm & 0xFu;
-        if (cp == 0x02u || cp == 0x0Au) return ta0 > 0x80u || ta1 > 0x80u;
-        const bool four_bit = (pm == 0x14u || pm == 0x24u || pm == 0x2Cu);
+        if (cp == 0x02u || cp == 0x0Au) {
+            out_min = aem ? 0u : std::min(ta0, ta1);
+            out_max = std::max(ta0, ta1);
+            return;
+        }
+        const bool four_bit  = (pm == 0x14u || pm == 0x24u || pm == 0x2Cu);
         const uint32_t start = (csa & 0x0Fu) << 4;
         const uint32_t count = four_bit ? 16u : 256u;
-        if (csm == 0u) {
-            for (uint32_t i = 0; i < count; i += 8u) {
-                const uint32_t logical = (start + i) & 0xFFu;
-                const uint32_t bank    = logical & 0x18u;
-                const uint32_t swz     = (bank == 0x08u || bank == 0x10u) ? (logical ^ 0x18u) : logical;
-                if (col_alpha_gt128_.test(psmct32_col_index(cbp, 1u, swz & 15u, swz >> 4))) return true;
+        uint8_t lo = 255u, hi = 0u;
+        for (uint32_t i = 0u; i < count; i += 8u) {
+            const uint32_t logical = (start + i) & 0xFFu;
+            uint32_t ci = 0u;
+            if (csm == 0u) {
+                const uint32_t bank = logical & 0x18u;
+                const uint32_t swz  = (bank == 0x08u || bank == 0x10u) ? (logical ^ 0x18u) : logical;
+                ci = psmct32_col_index(cbp, 1u, swz & 15u, swz >> 4);
+            } else {
+                ci = psmct32_col_index(cbp, 4u, logical, 0u);
             }
-        } else {
-            for (uint32_t i = 0; i < count; i += 8u) {
-                const uint32_t logical = (start + i) & 0xFFu;
-                if (col_alpha_gt128_.test(psmct32_col_index(cbp, 4u, logical, 0u))) return true;
+            if (col_min_alpha_[ci] < lo) lo = col_min_alpha_[ci];
+            if (col_max_alpha_[ci] > hi) hi = col_max_alpha_[ci];
+            if (lo == 0u && hi == 255u) break;
+        }
+        out_min = (lo <= hi) ? lo : 0u;
+        out_max = (lo <= hi) ? hi : 255u;
+        return;
+    }
+    if (pm == 0x00u && w > 0u && h > 0u && w <= 1024u && h <= 1024u) {
+        uint8_t lo = 255u, hi = 0u;
+        for (uint32_t y = 0u; y < h; y += 2u) {
+            for (uint32_t x = 0u; x < w; x += 8u) {
+                const uint32_t ci = psmct32_col_index(tbp0, tbw, x, y);
+                if (col_min_alpha_[ci] < lo) lo = col_min_alpha_[ci];
+                if (col_max_alpha_[ci] > hi) hi = col_max_alpha_[ci];
+                if (lo == 0u && hi == 255u) { out_min = 0u; out_max = 255u; return; }
             }
         }
-        return false;
+        out_min = (lo <= hi) ? lo : 0u;
+        out_max = (lo <= hi) ? hi : 255u;
+        return;
     }
-    if (pm == 0x00u && w <= 1024u && h <= 1024u) {
-        for (uint32_t y = 0; y < h; y += 2u) {
-            for (uint32_t x = 0; x < w; x += 8u) {
-                if (col_alpha_gt128_.test(psmct32_col_index(tbp0, tbw, x, y))) return true;
-            }
-        }
-        return false;
-    }
-    return true;
+    out_min = 0u;
+    out_max = 255u;
 }
 
 bool VkGsRenderer::ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept {
@@ -3111,7 +3219,8 @@ uint32_t VkGsRenderer::resolve_texture(
                         }
                         if (self_rtt_img_ != VK_NULL_HANDLE && self_rtt_slot_ != 0u) {
                             // Adia a decisao de SelfRttCopy para submit_indexed(), onde o UV bbox exato do draw e conhecido
-                            slot_alpha_gt128_[self_rtt_slot_] = 1u;
+                            slot_min_alpha_[self_rtt_slot_] = 0u;
+                            slot_max_alpha_[self_rtt_slot_] = 255u;
                             out_is_rtt = true;
                             ++telemetry_.rtt_hits;
                             return self_rtt_slot_;
@@ -3126,7 +3235,8 @@ uint32_t VkGsRenderer::resolve_texture(
                         fb.cpu_needs_rtt_prep = false;
                     }
                 }
-                slot_alpha_gt128_[fb.bindless_tex_id] = 1u;
+                slot_min_alpha_[fb.bindless_tex_id] = 0u;
+                slot_max_alpha_[fb.bindless_tex_id] = 255u;
                 out_is_rtt = true;
                 ++telemetry_.rtt_hits;
                 return fb.bindless_tex_id;
@@ -3166,7 +3276,10 @@ uint32_t VkGsRenderer::resolve_texture(
         ct.used_in_segment = current_segment_id_;
         ct.last_frame      = frame_counter_;
         ct.initialized     = true;
-        slot_alpha_gt128_[ct.slot] = texture_may_have_alpha_gt128(tbp0, tbw, psm, cbp, cpsm, csm, csa, tex_aem_ta, w, h) ? 1u : 0u;
+        compute_texture_alpha_range(tbp0, tbw, psm, cbp, cpsm, csm, csa, tex_aem_ta, w, h,
+                                    ct.min_alpha, ct.max_alpha);
+        slot_min_alpha_[ct.slot] = ct.min_alpha;
+        slot_max_alpha_[ct.slot] = ct.max_alpha;
     };
 
     if (auto it = tex_cache_.find(key); it != tex_cache_.end()) {
@@ -3226,12 +3339,44 @@ uint32_t VkGsRenderer::resolve_texture(
 }
 
 void VkGsRenderer::submit_indexed(
-    const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count, uint32_t max_vertex_alpha,
+    const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
+    uint32_t min_vertex_alpha, uint32_t max_vertex_alpha,
     float xyoff_x, float xyoff_y, uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
     uint32_t tex_w, uint32_t tex_h,
     const DirtyRect* dest_rect_1x, const DirtyRect* sample_rect_1x,
     bool is_tiled_sprite, float tile_dx, float tile_dy, float tile_w, float tile_h)
 {
+    uint32_t c_min = min_vertex_alpha;
+    uint32_t c_max = max_vertex_alpha;
+    if (regs.tme && regs.tcc) {
+        const uint32_t t_min = (tex_id < slot_min_alpha_.size()) ? slot_min_alpha_[tex_id] : 0u;
+        const uint32_t t_max = (tex_id < slot_max_alpha_.size()) ? slot_max_alpha_[tex_id] : 255u;
+        if (regs.tfx == 0u) {
+            c_min = std::min((t_min * min_vertex_alpha) >> 7, 255u);
+            c_max = std::min((t_max * max_vertex_alpha) >> 7, 255u);
+        } else if (regs.tfx == 1u || regs.tfx == 3u) {
+            c_min = t_min;
+            c_max = t_max;
+        } else {
+            c_min = std::min(min_vertex_alpha + t_min, 255u);
+            c_max = std::min(max_vertex_alpha + t_max, 255u);
+        }
+    }
+
+    const bool z_sync_ready = (active_zb_ != nullptr) ? (active_zb_->z_sync_set != VK_NULL_HANDLE)
+                                                      : (z_sync_set_ != VK_NULL_HANDLE);
+    const FastRopPlan plan = (cfg_.enable_fast_rop && z_sync_ready)
+                                 ? plan_hardware_rop_fast_path(regs, active_zpsm_, dual_src_blend_supported_,
+                                                               static_cast<uint8_t>(c_min),
+                                                               static_cast<uint8_t>(c_max))
+                                 : FastRopPlan{};
+    if (plan.supported && plan.pass_count == 0u) {
+        if (first_idx + idx_count == assembler_.indices.size()) {
+            assembler_.indices.resize(first_idx);
+        }
+        return; // Draw provadamente no-op (ex.: ATE=NEVER com AFAIL=KEEP ou FBMSK=0xFFFFFFFF com ZMSK=1)
+    }
+
     const GsPrimitiveState st = regs.to_primitive_state(
         xyoff_x, xyoff_y, active_fb_w_1x_, active_fb_h_1x_, tex_w, tex_h, tex_id, sampler_id, recomp_tag);
     // Snapshot Self-RTT sob demanda:
@@ -3305,51 +3450,15 @@ void VkGsRenderer::submit_indexed(
                regs.fb_mask != 0xFFFFFFFFu) {
         self_rtt_pass_active_ = false;
     }
-    bool src_alpha_le_128 = false;
-    if (regs.abe_enabled && regs.alpha_c == 0u && regs.alpha_a == 0u && regs.alpha_b == 1u && regs.alpha_d == 1u) {
-        if (!regs.tme || !regs.tcc) {
-            src_alpha_le_128 = (max_vertex_alpha <= 0x80u);
-        } else {
-            const bool tex_le_128 = (tex_id < slot_alpha_gt128_.size()) && (slot_alpha_gt128_[tex_id] == 0u);
-            if (regs.tfx == 0u) {
-                src_alpha_le_128 = (max_vertex_alpha <= 0x40u) || ((max_vertex_alpha <= 0x80u) && tex_le_128);
-            } else if (regs.tfx == 1u || regs.tfx == 3u) {
-                src_alpha_le_128 = tex_le_128;
-            } else {
-                src_alpha_le_128 = (max_vertex_alpha == 0u) && tex_le_128;
-            }
-        }
-    }
-
-    FastRopKey fast_key{};
-    const bool z_sync_ready = (active_zb_ != nullptr) ? (active_zb_->z_sync_set != VK_NULL_HANDLE)
-                                                      : (z_sync_set_ != VK_NULL_HANDLE);
-    const bool use_fast =
-        cfg_.enable_fast_rop && z_sync_ready &&
-        can_use_hardware_rop_fast_path(regs, active_zpsm_, dual_src_blend_supported_, src_alpha_le_128, fast_key);
-    const bool needs_interlock = !use_fast && interlock_supported_;
-
-    // No GS, ZTE=0 com !ZMSK ainda escreve Z; em Vulkan depthTestEnable=FALSE bloqueia escrita, entao usa ALWAYS.
-    FastDrawState fds{};
-    if (!needs_interlock) {
-        fds.pipe_key    = fast_key;
-        fds.depth_write = !regs.zmsk;
-        if (regs.zte_enabled) {
-            fds.depth_test = true;
-            fds.depth_op   = regs.ztst & 3u;
-        } else {
-            fds.depth_test = !regs.zmsk;
-            fds.depth_op   = 1u; // ALWAYS
-        }
-        fds.scissor_x = regs.clamp_region[2];
-        fds.scissor_y = regs.clamp_region[3];
-    }
-
-    const bool writes_z = !regs.zmsk && !(regs.ate_enabled && regs.atst == 0u && regs.afail != 2u);
+    const bool needs_interlock = !plan.supported && interlock_supported_;
+    const bool writes_color = plan.supported
+                                  ? ((plan.pass[0].key.write_mask != 3u) ||
+                                     (plan.pass_count > 1u && plan.pass[1].key.write_mask != 3u))
+                                  : (regs.fb_mask != 0xFFFFFFFFu);
     if (active_fb_ != nullptr) {
         // Draw Fast-Path Z-only (fb_mask == 0xFFFFFFFF) ainda transiciona color_layout -> COLOR_ATTACHMENT_OPTIMAL
         active_fb_->cpu_needs_rtt_prep = true;
-        if (regs.fb_mask != 0xFFFFFFFFu) {
+        if (writes_color) {
             const DirtyRect drect = (dest_rect_1x != nullptr)
                                         ? *dest_rect_1x
                                         : DirtyRect{0u, 0u, active_fb_->width_1x, active_fb_->height_1x};
@@ -3368,58 +3477,100 @@ void VkGsRenderer::submit_indexed(
         }
     }
 
-    const bool same_bucket = !body_ops_.empty() &&
-                             body_ops_.back().kind == BodyOp::Kind::Draw &&
-                             body_ops_.back().fb_key == active_fb_key_ &&
-                             body_ops_.back().zb_key == active_zb_key_ &&
-                             body_ops_.back().interlock == needs_interlock &&
-                             (needs_interlock || body_ops_.back().fast == fds);
-    if (!same_bucket) {
-        BodyOp op{};
-        op.kind      = BodyOp::Kind::Draw;
-        op.fb_key    = active_fb_key_;
-        op.zb_key    = active_zb_key_;
-        op.interlock = needs_interlock;
-        op.writes_z  = writes_z;
-        op.fast      = fds;
-        op.first_cmd = static_cast<uint32_t>(tape_cmds_.size());
-        op.cmd_count = 0u;
-        body_ops_.push_back(op);
-    } else if (writes_z) {
-        body_ops_.back().writes_z = true;
-    }
+    auto emit_draw_pass = [&](bool is_rov, const FastDrawState& fds, bool wz, const GsPrimitiveState& pst) {
+        const bool same_bucket = !body_ops_.empty() &&
+                                 body_ops_.back().kind == BodyOp::Kind::Draw &&
+                                 body_ops_.back().fb_key == active_fb_key_ &&
+                                 body_ops_.back().zb_key == active_zb_key_ &&
+                                 body_ops_.back().interlock == is_rov &&
+                                 (is_rov || body_ops_.back().fast == fds);
+        if (!same_bucket) {
+            BodyOp op{};
+            op.kind      = BodyOp::Kind::Draw;
+            op.fb_key    = active_fb_key_;
+            op.zb_key    = active_zb_key_;
+            op.interlock = is_rov;
+            op.writes_z  = wz;
+            op.fast      = fds;
+            op.first_cmd = static_cast<uint32_t>(tape_cmds_.size());
+            op.cmd_count = 0u;
+            body_ops_.push_back(op);
+        } else if (wz) {
+            body_ops_.back().writes_z = true;
+        }
 
-    auto& cur_op = body_ops_.back();
-    if (needs_interlock && writes_z) {
-        if (regs.clamp_region[2] == 0u && regs.clamp_region[3] == 0u) {
-            cur_op.rov_sc_full = true;
-        } else if (!cur_op.rov_sc_full) {
-            const uint32_t x0 = regs.clamp_region[2] & 0x7FFu;
-            const uint32_t x1 = (regs.clamp_region[2] >> 16) & 0x7FFu;
-            const uint32_t y0 = regs.clamp_region[3] & 0x7FFu;
-            const uint32_t y1 = (regs.clamp_region[3] >> 16) & 0x7FFu;
-            if (x0 <= x1 && y0 <= y1) {
-                cur_op.rov_sc_1x.unite(x0, y0, x1 + 1u, y1 + 1u);
+        auto& cur_op = body_ops_.back();
+        if (is_rov && wz) {
+            if (regs.clamp_region[2] == 0u && regs.clamp_region[3] == 0u) {
+                cur_op.rov_sc_full = true;
+            } else if (!cur_op.rov_sc_full) {
+                const uint32_t x0 = regs.clamp_region[2] & 0x7FFu;
+                const uint32_t x1 = (regs.clamp_region[2] >> 16) & 0x7FFu;
+                const uint32_t y0 = regs.clamp_region[3] & 0x7FFu;
+                const uint32_t y1 = (regs.clamp_region[3] >> 16) & 0x7FFu;
+                if (x0 <= x1 && y0 <= y1) {
+                    cur_op.rov_sc_1x.unite(x0, y0, x1 + 1u, y1 + 1u);
+                }
             }
         }
-    }
 
-    uint32_t state_idx = 0u;
-    if (!states_.empty() && states_.back() == st) {
-        state_idx = static_cast<uint32_t>(states_.size() - 1u);
+        uint32_t state_idx = UINT32_MAX;
+        if (!states_.empty() && states_.back() == pst) {
+            state_idx = static_cast<uint32_t>(states_.size() - 1u);
+        } else if (last_state_idx_[0] < states_.size() && states_[last_state_idx_[0]] == pst) {
+            state_idx = last_state_idx_[0];
+        } else if (last_state_idx_[1] < states_.size() && states_[last_state_idx_[1]] == pst) {
+            state_idx = last_state_idx_[1];
+        } else {
+            state_idx = static_cast<uint32_t>(states_.size());
+            states_.push_back(pst);
+        }
+        if (last_state_idx_[0] != state_idx) {
+            last_state_idx_[1] = last_state_idx_[0];
+            last_state_idx_[0] = state_idx;
+        }
         if (cur_op.cmd_count > 0u && !tape_cmds_.empty() &&
             tape_cmds_.back().firstIndex + tape_cmds_.back().indexCount == first_idx &&
             tape_cmds_.back().firstInstance == state_idx) {
             tape_cmds_.back().indexCount += idx_count;
             return;
         }
-    } else {
-        state_idx = static_cast<uint32_t>(states_.size());
-        states_.push_back(st);
+        tape_cmds_.push_back(VkDrawIndexedIndirectCommand{idx_count, 1u, first_idx, 0, state_idx});
+        ++cur_op.cmd_count;
+    };
+
+    if (plan.supported) {
+        const bool z_never = regs.zte_enabled && (regs.ztst == 0u);
+        for (uint8_t pi = 0u; pi < plan.pass_count; ++pi) {
+            const FastRopPass& pp = plan.pass[pi];
+            // No GS, ZTE=0 com !ZMSK ainda escreve Z; em Vulkan depthTestEnable=FALSE bloqueia escrita, entao usa ALWAYS.
+            FastDrawState fds{};
+            fds.pipe_key    = pp.key;
+            fds.depth_write = pp.write_z;
+            fds.depth_test  = regs.zte_enabled ? true : pp.write_z;
+            fds.depth_op    = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
+            fds.scissor_x   = regs.clamp_region[2];
+            fds.scissor_y   = regs.clamp_region[3];
+            GsPrimitiveState pst = st;
+            pst.test_reg = (pst.test_reg & ~0x0Fu) |
+                           (pp.ate_enabled ? 1u : 0u) |
+                           (static_cast<uint32_t>(pp.atst & 7u) << 1);
+            emit_draw_pass(false, fds, pp.write_z && !z_never, pst);
+        }
+        return;
     }
 
-    tape_cmds_.push_back(VkDrawIndexedIndirectCommand{idx_count, 1u, first_idx, 0, state_idx});
-    ++cur_op.cmd_count;
+    FastDrawState fds{};
+    if (!needs_interlock) {
+        fds.depth_write = !regs.zmsk;
+        fds.depth_test  = regs.zte_enabled ? true : !regs.zmsk;
+        fds.depth_op    = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
+        fds.scissor_x   = regs.clamp_region[2];
+        fds.scissor_y   = regs.clamp_region[3];
+    }
+    const bool writes_z = !regs.zmsk && !(regs.ate_enabled && regs.atst == 0u && regs.afail != 2u) &&
+                          !(regs.zte_enabled && regs.ztst == 0u);
+    emit_draw_pass(needs_interlock, fds, writes_z, st);
 }
 
 void VkGsRenderer::submit_sprite(
@@ -3473,11 +3624,12 @@ void VkGsRenderer::submit_sprite(
             }
         }
     }
-    ensure_tape_ring_space(4u, 6u, 1u, 1u);
+    ensure_tape_ring_space(4u, 6u, 2u, 2u);
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_sprite(v0, v1);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
-    submit_indexed(regs, first_idx, idx_count, (v1.rgba >> 24) & 0xFFu,
+    const uint32_t va = (v1.rgba >> 24) & 0xFFu;
+    submit_indexed(regs, first_idx, idx_count, va, va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h,
                    dptr, sptr, is_tiled, tdx, tdy, tw, th);
 }
@@ -3506,12 +3658,16 @@ void VkGsRenderer::submit_triangle(
             }
         }
     }
-    ensure_tape_ring_space(3u, 3u, 1u, 1u);
+    ensure_tape_ring_space(3u, 3u, 2u, 2u);
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_triangle(v0, v1, v2);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
-    const uint32_t max_va = std::max({(v0.rgba >> 24) & 0xFFu, (v1.rgba >> 24) & 0xFFu, (v2.rgba >> 24) & 0xFFu});
-    submit_indexed(regs, first_idx, idx_count, max_va,
+    const uint32_t a0 = (v0.rgba >> 24) & 0xFFu;
+    const uint32_t a1 = (v1.rgba >> 24) & 0xFFu;
+    const uint32_t a2 = (v2.rgba >> 24) & 0xFFu;
+    const uint32_t min_va = std::min({a0, a1, a2});
+    const uint32_t max_va = std::max({a0, a1, a2});
+    submit_indexed(regs, first_idx, idx_count, min_va, max_va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h, dptr, sptr);
 }
 

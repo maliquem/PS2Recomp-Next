@@ -143,7 +143,7 @@ void main() {
         discard;
     }
 
-    ivec3 out_rgb = Cs.rgb;
+    vec3  out_rgb_f    = vec3(Cs.rgb);
     float blend_factor = 1.0;
     if (abe) {
         const uint sel_a = st.alpha_reg & 3u;
@@ -151,18 +151,26 @@ void main() {
         const uint sel_c = (st.alpha_reg >> 4) & 3u;
         const int  C     = (sel_c == 0u) ? Cs.a : int((st.alpha_reg >> 8) & 0xFFu);
         if (sel_a == 0u && sel_b == 1u) {
-            // (Cs - Cd) * (C / 128) + Cd com C <= 0x80 via SRC1_COLOR / ONE_MINUS_SRC1_COLOR
-            blend_factor = float(C) * (1.0 / 128.0);
+            // (Cs - Cd) * (C / 128) + Cd com C <= 0x80 via SRC1_COLOR / ONE_MINUS_SRC1_COLOR.
+            // O ROP UNORM8 quantiza out_color/out_blend em 8 bits e usa round() vs >> 7 (floor) do GS.
+            // Emite fb_u8 exato e subtrai bias inteiro em Cs para C em (0, 96) \ {64}, cortando vies +0.5 LSB/pass.
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+            if (C > 0 && C < 96 && C != 64) {
+                const int q = 1 << findLSB(C);
+                const int k = (128 - q + C) / (C * 2);
+                out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
+            }
         } else if (sel_a == 0u) {
             // Aditivo (Cs - 0) * C >> 7 + Cd: pre-multiplica p/ suportar C > 0x80 exato em UNORM
-            out_rgb = min((Cs.rgb * C) >> 7, ivec3(255));
+            out_rgb_f = vec3(min((Cs.rgb * C) >> 7, ivec3(255)));
         } else {
             // Subtrativo ((0 - Cs) * C >> 7) + Cd: (-x)>>7 == -((x+127)>>7)
-            out_rgb = min((Cs.rgb * C + 127) >> 7, ivec3(255));
+            out_rgb_f = vec3(min((Cs.rgb * C + 127) >> 7, ivec3(255)));
         }
     }
 
     const int out_a = fba ? (Cs.a | 0x80) : Cs.a;
-    out_color = vec4(vec3(out_rgb), float(out_a)) * (1.0 / 255.0);
+    out_color = vec4(out_rgb_f, float(out_a)) * (1.0 / 255.0);
     out_blend = vec4(blend_factor);
 }

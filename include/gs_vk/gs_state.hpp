@@ -421,4 +421,144 @@ static constexpr uint32_t kFastRopPipelineCount = 32u;
     return true;
 }
 
+enum class AteRangeOutcome : uint8_t { AlwaysPass = 0u, AlwaysFail = 1u, Mixed = 2u };
+
+[[nodiscard]] constexpr AteRangeOutcome eval_ate_range(
+    uint8_t atst, uint8_t aref, uint8_t min_a, uint8_t max_a) noexcept
+{
+    switch (atst & 7u) {
+        case 0u: return AteRangeOutcome::AlwaysFail; // NEVER
+        case 1u: return AteRangeOutcome::AlwaysPass; // ALWAYS
+        case 2u: // LESS
+            if (max_a < aref) return AteRangeOutcome::AlwaysPass;
+            return (min_a >= aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+        case 3u: // LEQUAL
+            if (max_a <= aref) return AteRangeOutcome::AlwaysPass;
+            return (min_a > aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+        case 4u: // EQUAL
+            if (min_a == aref && max_a == aref) return AteRangeOutcome::AlwaysPass;
+            return (max_a < aref || min_a > aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+        case 5u: // GEQUAL
+            if (min_a >= aref) return AteRangeOutcome::AlwaysPass;
+            return (max_a < aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+        case 6u: // GREATER
+            if (min_a > aref) return AteRangeOutcome::AlwaysPass;
+            return (max_a <= aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+        default: // NOTEQUAL
+            if (max_a < aref || min_a > aref) return AteRangeOutcome::AlwaysPass;
+            return (min_a == aref && max_a == aref) ? AteRangeOutcome::AlwaysFail : AteRangeOutcome::Mixed;
+    }
+}
+
+[[nodiscard]] constexpr uint8_t invert_atst(uint8_t atst) noexcept {
+    constexpr uint8_t kInv[8]{1u, 0u, 5u, 6u, 7u, 2u, 3u, 4u};
+    return kInv[atst & 7u];
+}
+
+struct FastRopPass {
+    FastRopKey key{};
+    bool       ate_enabled = false;
+    uint8_t    atst        = 1u;
+    bool       write_z     = false;
+};
+
+struct FastRopPlan {
+    bool        supported  = false;
+    uint8_t     pass_count = 0u; // 0=no-op, 1=single-pass, 2=two-pass (AFAIL=FB_ONLY/RGB_ONLY)
+    FastRopPass pass[2]{};
+};
+
+// Planejador da Etapa 6.2: inclui AFAIL=FB_ONLY e AFAIL=RGB_ONLY no Hardware ROP (0, 1 ou 2 passadas
+// no mesmo dyn_rp, zero ping-pong Fast<->ROV). Mantem requires_interlock_pipeline e
+// can_use_hardware_rop_fast_path inalterados para compatibilidade com os testes anteriores.
+[[nodiscard]] constexpr FastRopPlan plan_hardware_rop_fast_path(
+    const GsContextRegs& r,
+    uint32_t zpsm,
+    bool dual_src_blend_supported,
+    uint8_t min_src_alpha,
+    uint8_t max_src_alpha) noexcept
+{
+    FastRopPlan plan{};
+    if (r.date_enabled || r.pabe_enabled) return plan;
+
+    uint8_t wmask = 0u;
+    switch (r.fb_mask) {
+        case 0x00000000u: wmask = 0u; break; // R|G|B|A
+        case 0xFF000000u: wmask = 1u; break; // R|G|B
+        case 0x00FFFFFFu: wmask = 2u; break; // A
+        case 0xFFFFFFFFu: wmask = 3u; break; // 0
+        default:          return plan;
+    }
+
+    const uint32_t zp = zpsm & 0x3Fu;
+    if (zp != 0x31u && zp != 0x32u && zp != 0x3Au) return plan;
+
+    const AteRangeOutcome ate_out = r.ate_enabled
+                                        ? eval_ate_range(r.atst, r.aref, min_src_alpha, max_src_alpha)
+                                        : AteRangeOutcome::AlwaysPass;
+    if (r.ate_enabled && ate_out != AteRangeOutcome::AlwaysPass && r.afail == 2u) {
+        return plan; // AFAIL=ZB_ONLY permanece no ROV
+    }
+    if (r.ate_enabled && ate_out == AteRangeOutcome::AlwaysFail && r.afail == 0u) {
+        plan.supported = true; // Nenhum pixel sobrevive (no-op)
+        return plan;
+    }
+
+    FastRopBlendMode bmode = FastRopBlendMode::Opaque;
+    if (r.abe_enabled) {
+        if (!dual_src_blend_supported || !r.colclamp_enabled) return plan;
+        if (r.alpha_c != 0u && r.alpha_c != 2u) return plan;
+
+        if (r.alpha_a == 0u && r.alpha_b == 1u && r.alpha_d == 1u) {
+            if (r.alpha_c == 2u) {
+                if (r.alpha_fix > 0x80u) return plan;
+            } else {
+                // Em AFAIL=FB_ONLY/RGB_ONLY, pixels que falham no ATE ainda sao misturados; so KEEP limita As!
+                const bool ate_caps_alpha =
+                    r.ate_enabled && r.afail == 0u &&
+                    ((r.atst == 2u && r.aref <= 0x81u) ||
+                     ((r.atst == 3u || r.atst == 4u) && r.aref <= 0x80u));
+                if (max_src_alpha > 0x80u && !ate_caps_alpha) return plan;
+            }
+            bmode = FastRopBlendMode::Alpha;
+        } else if (r.alpha_a == 0u && r.alpha_b == 2u && r.alpha_d == 1u) {
+            bmode = FastRopBlendMode::Additive;
+        } else if (r.alpha_a == 2u && r.alpha_b == 0u && r.alpha_d == 1u) {
+            bmode = FastRopBlendMode::Subtractive;
+        } else {
+            return plan;
+        }
+    }
+
+    auto add_pass = [&](uint8_t pm, bool ate, uint8_t atst, bool wz) constexpr noexcept {
+        if (pm == 3u && !wz) return;
+        const uint8_t ez = (!ate || atst == 1u) ? 1u : 0u;
+        plan.pass[plan.pass_count++] = FastRopPass{
+            FastRopKey{static_cast<uint8_t>(bmode), pm, ez}, ate, static_cast<uint8_t>(atst & 7u), wz};
+    };
+
+    const uint8_t rgb_only_mask = (wmask == 0u) ? 1u : ((wmask == 2u) ? 3u : wmask);
+    if (!r.ate_enabled || ate_out == AteRangeOutcome::AlwaysPass) {
+        add_pass(wmask, false, 1u, !r.zmsk);
+    } else if (ate_out == AteRangeOutcome::AlwaysFail) {
+        add_pass((r.afail == 3u) ? rgb_only_mask : wmask, false, 1u, false);
+    } else if (r.afail == 0u) {
+        add_pass(wmask, true, r.atst, !r.zmsk);
+    } else if (r.afail == 1u || rgb_only_mask == wmask) {
+        if (r.zmsk) {
+            add_pass(wmask, false, 1u, false);
+        } else {
+            add_pass(wmask, true, r.atst, true);
+            add_pass(wmask, true, invert_atst(r.atst), false);
+        }
+    } else {
+        // AFAIL=RGB_ONLY com canal Alpha gravavel (wmask==RGBA ou A)
+        add_pass(wmask, true, r.atst, !r.zmsk);
+        add_pass(rgb_only_mask, true, invert_atst(r.atst), false);
+    }
+
+    plan.supported = true;
+    return plan;
+}
+
 } // namespace ps2::gs_vk

@@ -956,6 +956,123 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             renderer.wait_idle();
             renderer.reset_hd_caches();
         }
+
+        // Cenário K: Etapa 6.2 AFAIL=FB_ONLY e RGB_ONLY no Hardware ROP (1-pass ZMSK=1, 1-pass opaco Early-Z,
+        //            2-pass misto bit-exact contra ROV, RGB_ONLY e guarda As > 0x80)
+        if (renderer.supports_dual_src_blend() && renderer.supports_fragment_interlock()) {
+            using namespace ps2::gs_vk;
+            // Textura PSMT8 16x16: metade esquerda indice 0, metade direita indice 1
+            std::vector<uint8_t> split_idx(16u * 16u, 0u);
+            for (uint32_t y = 0u; y < 16u; ++y) {
+                for (uint32_t x = 8u; x < 16u; ++x) split_idx[y * 16u + x] = 1u;
+            }
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x1400u, 2u, 0x13u, 0u, 0u, 16u, 16u, split_idx.data(), split_idx.size()));
+            // CLUT opaca (a=0x80 em todas as entradas) e CLUT mista (idx 0 = 0x80 vermelho, idx 1 = 0x40 azul)
+            std::vector<uint32_t> clut_opq(256u, 0x8000FF00u);
+            std::vector<uint32_t> clut_mix(256u, 0x800000FFu);
+            clut_mix[1] = 0x40FF0000u;
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2200u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut_opq.data(), clut_opq.size() * 4u));
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2300u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut_mix.data(), clut_mix.size() * 4u));
+            bool is_rtt_k = false;
+            const uint32_t slot_opq = renderer.resolve_texture(0x1400u, 2u, 0x13u, 0x2200u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt_k);
+            const uint32_t slot_mix = renderer.resolve_texture(0x1400u, 2u, 0x13u, 0x2300u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt_k);
+            CHECK_TRUE(!is_rtt_k && slot_opq != 0u && slot_mix != 0u);
+            CHECK_TRUE(renderer.flush_and_wait());
+
+            auto make_uv_z = [](float x, float y, float z, float u, float v, uint32_t rgba) {
+                GsVertexHighRes vert{};
+                vert.pos_xy[0] = x; vert.pos_xy[1] = y; vert.pos_z = z; vert.q = 1.0f;
+                vert.st[0] = u; vert.st[1] = v; vert.rgba = rgba; vert.fog_flags = 0x200u;
+                return vert;
+            };
+            auto run_compare = [&](const GsContextRegs& r, uint32_t slot, uint64_t expected_fast_passes) {
+                std::vector<uint32_t> c_rov, z_rov, c_fast, z_fast;
+                renderer.set_fast_rop_enabled(false);
+                CHECK_TRUE(renderer.clear_targets(0x55112233u, 500u));
+                renderer.begin_batch();
+                renderer.submit_sprite(r, make_uv_z(0, 0, 1000, 0, 0, 0x80808080u),
+                                       make_uv_z(64, 64, 1000, 16, 16, 0x80808080u), 0, 0, slot, 0u, 0u, 16u, 16u);
+                CHECK_TRUE(renderer.flush_and_wait());
+                CHECK_TRUE(renderer.readback_targets(c_rov, z_rov));
+
+                renderer.set_fast_rop_enabled(true);
+                CHECK_TRUE(renderer.clear_targets(0x55112233u, 500u));
+                const uint64_t f0 = renderer.telemetry().fast_rop_draws;
+                const uint64_t r0 = renderer.telemetry().rov_fallback_draws;
+                const uint64_t rp0 = renderer.telemetry().frame_render_passes;
+                renderer.begin_batch();
+                renderer.submit_sprite(r, make_uv_z(0, 0, 1000, 0, 0, 0x80808080u),
+                                       make_uv_z(64, 64, 1000, 16, 16, 0x80808080u), 0, 0, slot, 0u, 0u, 16u, 16u);
+                CHECK_TRUE(renderer.flush_and_wait());
+                CHECK_EQ(renderer.telemetry().fast_rop_draws - f0, expected_fast_passes);
+                CHECK_EQ(renderer.telemetry().rov_fallback_draws, r0);
+                CHECK_EQ(renderer.telemetry().frame_render_passes - rp0, 1u);
+                CHECK_TRUE(renderer.readback_targets(c_fast, z_fast));
+                // Confere ambos os lados (x=16 -> idx 0 a=0x80, x=48 -> idx 1 a=0x40) bit-exact contra ROV!
+                CHECK_EQ(c_fast[32u * 64u + 16u], c_rov[32u * 64u + 16u]);
+                CHECK_EQ(z_fast[32u * 64u + 16u], z_rov[32u * 64u + 16u]);
+                CHECK_EQ(c_fast[32u * 64u + 48u], c_rov[32u * 64u + 48u]);
+                CHECK_EQ(z_fast[32u * 64u + 48u], z_rov[32u * 64u + 48u]);
+            };
+
+            // 1) AFAIL=FB_ONLY + ZMSK=1 + textura mista -> 1 passada Early-Z, bit-exact vs ROV
+            GsContextRegs k1{};
+            k1.tme = true; k1.tfx = 1; k1.ate_enabled = true; k1.atst = 5; k1.aref = 127; k1.afail = 1; k1.zmsk = true;
+            run_compare(k1, slot_mix, 1u);
+
+            // 2) AFAIL=FB_ONLY + ZMSK=0 + textura opaca (a=0x80 >= 127) -> 1 passada Early-Z, bit-exact vs ROV
+            GsContextRegs k2 = k1; k2.zmsk = false;
+            run_compare(k2, slot_opq, 1u);
+
+            // 3) AFAIL=FB_ONLY + ZMSK=0 + textura mista -> 2 passadas no mesmo RP (Cor+Z na esq, so Cor na dir), bit-exact vs ROV
+            run_compare(k2, slot_mix, 2u);
+
+            // 4) AFAIL=RGB_ONLY + ZMSK=0 + textura mista (FBMSK=0) -> 2 passadas (preserva A=0x55 e Z=500 na dir), bit-exact vs ROV
+            GsContextRegs k4 = k2; k4.afail = 3;
+            run_compare(k4, slot_mix, 2u);
+
+            // 5) Guarda: AFAIL=FB_ONLY com ABE=1 Alpha e As > 0x80 mesmo com ATST=LEQUAL 0x80 deve ficar no ROV
+            GsContextRegs k5{};
+            k5.abe_enabled = true; k5.alpha_a = 0; k5.alpha_b = 1; k5.alpha_c = 0; k5.alpha_d = 1;
+            k5.ate_enabled = true; k5.atst = 3; k5.aref = 0x80u; k5.afail = 1;
+            const auto pl = plan_hardware_rop_fast_path(k5, 0x31u, true, 0x00u, 0xC0u);
+            CHECK_TRUE(!pl.supported);
+            // Mesmo caso com As <= 0x80 e LEQUAL 0x80 e AlwaysPass (1-pass Early-Z); com aref=0x40 e 2-pass!
+            const auto pl_ap = plan_hardware_rop_fast_path(k5, 0x31u, true, 0x00u, 0x80u);
+            CHECK_TRUE(pl_ap.supported && pl_ap.pass_count == 1u && pl_ap.pass[0].key.early_z == 1u);
+            k5.aref = 0x40u;
+            const auto pl_2p = plan_hardware_rop_fast_path(k5, 0x31u, true, 0x00u, 0x80u);
+            CHECK_TRUE(pl_2p.supported && pl_2p.pass_count == 2u);
+            // Caso 1-pass opaco com AlwaysPass tem early_z == 1
+            const auto pl_ez = plan_hardware_rop_fast_path(k2, 0x31u, true, 0x80u, 0x80u);
+            CHECK_TRUE(pl_ez.supported && pl_ez.pass_count == 1u && pl_ez.pass[0].key.early_z == 1u);
+
+            // 6) Compensa round() do ROP UNORM8 vs >> 7 (floor) do GS (C=0x40 exato em somas pares, <=1 em impares; C=8 sem vies +0.5)
+            {
+                const uint32_t cases[][4]{
+                    // {C, Cs, Cd, max_err}
+                    {64u, 100u, 100u, 0u}, {64u, 101u, 101u, 0u}, {64u, 200u, 100u, 0u}, {64u, 100u, 200u, 0u},
+                    {64u, 100u, 101u, 1u}, {64u, 101u, 100u, 1u},
+                    { 8u, 210u, 100u, 0u}, { 8u, 100u, 210u, 1u}, {48u, 200u, 100u, 0u}, {84u, 200u, 100u, 0u},
+                };
+                GsContextRegs ab{};
+                ab.abe_enabled = true; ab.alpha_a = 0; ab.alpha_b = 1; ab.alpha_c = 0; ab.alpha_d = 1;
+                ab.zmsk = true;
+                for (const auto& tc : cases) {
+                    const uint32_t c = tc[0], cs = tc[1], cd = tc[2], tol = tc[3];
+                    const int expected = ((static_cast<int>(cs) - static_cast<int>(cd)) * static_cast<int>(c) >> 7) + static_cast<int>(cd);
+                    CHECK_TRUE(renderer.clear_targets(0x80000000u | cd, 0u));
+                    renderer.begin_batch();
+                    renderer.submit_sprite(ab, make_v(0, 0, 100, (c << 24) | cs),
+                                           make_v(16, 16, 100, (c << 24) | cs), 0, 0);
+                    CHECK_TRUE(renderer.flush_and_wait());
+                    std::vector<uint32_t> cf, zf;
+                    CHECK_TRUE(renderer.readback_targets(cf, zf));
+                    const int got = static_cast<int>(cf[8u * 64u + 8u] & 0xFFu);
+                    CHECK_TRUE(std::abs(got - expected) <= static_cast<int>(tol));
+                }
+            }
+        }
     }
 
     CHECK_EQ(renderer.validation_error_count(), 0u);
