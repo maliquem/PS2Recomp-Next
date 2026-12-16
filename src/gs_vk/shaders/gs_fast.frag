@@ -153,12 +153,12 @@ void main() {
         if (sel_a == 0u && sel_b == 1u) {
             // (Cs - Cd) * (C / 128) + Cd com C <= 0x80 via SRC1_COLOR / ONE_MINUS_SRC1_COLOR.
             // O ROP UNORM8 quantiza out_color/out_blend em 8 bits e usa round() vs >> 7 (floor) do GS.
-            // Emite fb_u8 exato e subtrai bias inteiro em Cs para C em (0, 96) \ {64}, cortando vies +0.5 LSB/pass.
+            // Emite fb_u8 exato e limita k*fb_u8 <= 127 (C in 1..63) para manter Cs==Cd exato cortando vies +0.5 LSB.
             const int fb_u8 = (C * 255 + 64) >> 7;
             blend_factor = float(fb_u8) * (1.0 / 255.0);
-            if (C > 0 && C < 96 && C != 64) {
+            if (C > 0 && C < 64) {
                 const int q = 1 << findLSB(C);
-                const int k = (128 - q + C) / (C * 2);
+                const int k = min((128 - q + C) / (C * 2), 127 / max(fb_u8, 1));
                 out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
             }
         } else if (sel_a == 0u) {

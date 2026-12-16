@@ -133,9 +133,9 @@ void main() {
         if (sel_a == 0u && sel_b == 1u) {
             const int fb_u8 = (C * 255 + 64) >> 7;
             blend_factor = float(fb_u8) * (1.0 / 255.0);
-            if (C > 0 && C < 96 && C != 64) {
+            if (C > 0 && C < 64) {
                 const int q = 1 << findLSB(C);
-                const int k = (128 - q + C) / (C * 2);
+                const int k = min((128 - q + C) / (C * 2), 127 / max(fb_u8, 1));
                 out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
             }
         } else if (sel_a == 0u) {

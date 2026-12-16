@@ -3277,9 +3277,7 @@ uint32_t VkGsRenderer::resolve_texture(
         ct.last_frame      = frame_counter_;
         ct.initialized     = true;
         compute_texture_alpha_range(tbp0, tbw, psm, cbp, cpsm, csm, csa, tex_aem_ta, w, h,
-                                    ct.min_alpha, ct.max_alpha);
-        slot_min_alpha_[ct.slot] = ct.min_alpha;
-        slot_max_alpha_[ct.slot] = ct.max_alpha;
+                                    slot_min_alpha_[ct.slot], slot_max_alpha_[ct.slot]);
     };
 
     if (auto it = tex_cache_.find(key); it != tex_cache_.end()) {
@@ -3339,7 +3337,7 @@ uint32_t VkGsRenderer::resolve_texture(
 }
 
 void VkGsRenderer::submit_indexed(
-    const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
+    const GsContextRegs& regs, uint32_t first_vtx, uint32_t first_idx, uint32_t idx_count,
     uint32_t min_vertex_alpha, uint32_t max_vertex_alpha,
     float xyoff_x, float xyoff_y, uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
     uint32_t tex_w, uint32_t tex_h,
@@ -3373,6 +3371,9 @@ void VkGsRenderer::submit_indexed(
     if (plan.supported && plan.pass_count == 0u) {
         if (first_idx + idx_count == assembler_.indices.size()) {
             assembler_.indices.resize(first_idx);
+            if (first_vtx <= assembler_.vertices.size()) {
+                assembler_.vertices.resize(first_vtx);
+            }
         }
         return; // Draw provadamente no-op (ex.: ATE=NEVER com AFAIL=KEEP ou FBMSK=0xFFFFFFFF com ZMSK=1)
     }
@@ -3625,11 +3626,12 @@ void VkGsRenderer::submit_sprite(
         }
     }
     ensure_tape_ring_space(4u, 6u, 2u, 2u);
+    const uint32_t first_vtx = static_cast<uint32_t>(assembler_.vertices.size());
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_sprite(v0, v1);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
     const uint32_t va = (v1.rgba >> 24) & 0xFFu;
-    submit_indexed(regs, first_idx, idx_count, va, va,
+    submit_indexed(regs, first_vtx, first_idx, idx_count, va, va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h,
                    dptr, sptr, is_tiled, tdx, tdy, tw, th);
 }
@@ -3659,6 +3661,7 @@ void VkGsRenderer::submit_triangle(
         }
     }
     ensure_tape_ring_space(3u, 3u, 2u, 2u);
+    const uint32_t first_vtx = static_cast<uint32_t>(assembler_.vertices.size());
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_triangle(v0, v1, v2);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
@@ -3667,7 +3670,7 @@ void VkGsRenderer::submit_triangle(
     const uint32_t a2 = (v2.rgba >> 24) & 0xFFu;
     const uint32_t min_va = std::min({a0, a1, a2});
     const uint32_t max_va = std::max({a0, a1, a2});
-    submit_indexed(regs, first_idx, idx_count, min_va, max_va,
+    submit_indexed(regs, first_vtx, first_idx, idx_count, min_va, max_va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h, dptr, sptr);
 }
 

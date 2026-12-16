@@ -1047,12 +1047,14 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             const auto pl_ez = plan_hardware_rop_fast_path(k2, 0x31u, true, 0x80u, 0x80u);
             CHECK_TRUE(pl_ez.supported && pl_ez.pass_count == 1u && pl_ez.pass[0].key.early_z == 1u);
 
-            // 6) Compensa round() do ROP UNORM8 vs >> 7 (floor) do GS (C=0x40 exato em somas pares, <=1 em impares; C=8 sem vies +0.5)
+            // 6) Compensa round() do ROP UNORM8 vs >> 7 (floor) do GS (Cs==Cd exato p/ todo C; C=8 sem vies +0.5)
             {
                 const uint32_t cases[][4]{
                     // {C, Cs, Cd, max_err}
                     {64u, 100u, 100u, 0u}, {64u, 101u, 101u, 0u}, {64u, 200u, 100u, 0u}, {64u, 100u, 200u, 0u},
                     {64u, 100u, 101u, 1u}, {64u, 101u, 100u, 1u},
+                    { 1u, 100u, 100u, 0u}, { 2u, 100u, 100u, 0u}, { 8u, 100u, 100u, 0u}, {32u, 100u, 100u, 0u},
+                    {63u, 100u, 100u, 0u}, {84u, 100u, 100u, 0u}, {95u, 100u, 100u, 0u},
                     { 8u, 210u, 100u, 0u}, { 8u, 100u, 210u, 1u}, {48u, 200u, 100u, 0u}, {84u, 200u, 100u, 0u},
                 };
                 GsContextRegs ab{};
@@ -1071,6 +1073,84 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
                     const int got = static_cast<int>(cf[8u * 64u + 8u] & 0xFFu);
                     CHECK_TRUE(std::abs(got - expected) <= static_cast<int>(tol));
                 }
+            }
+
+            // 7) Isolamento bloco-a-bloco na mesma pagina de 8 KiB (0x2400..0x241F):
+            //    CLUT PSMCT32 opaca em 0x2408..0x240B nao pode ser envenenada por PSMT8/PSMT4/PSMCT16/PSMCT32 desalinhado em 0x2400..0x2402
+            {
+                CHECK_TRUE(renderer.upload_vram_swizzled(0x2408u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut_opq.data(), clut_opq.size() * 4u));
+                std::vector<uint8_t> ff256(256u, 0xFFu);
+                CHECK_TRUE(renderer.upload_vram_swizzled(0x2400u, 2u, 0x13u, 0u, 0u, 16u, 16u, ff256.data(), ff256.size()));       // bloco 0
+                CHECK_TRUE(renderer.upload_vram_swizzled(0x2400u, 2u, 0x14u, 0u, 16u, 32u, 16u, ff256.data(), ff256.size()));      // bloco 1
+                CHECK_TRUE(renderer.upload_vram_swizzled(0x2400u, 1u, 0x02u, 16u, 0u, 16u, 8u, ff256.data(), ff256.size()));       // bloco 2
+                CHECK_TRUE(renderer.upload_vram_swizzled(0x2400u, 1u, 0x00u, 1u, 0u, 4u, 2u, ff256.data(), 32u));                  // bloco 0 desalinhado
+                bool rtt_iso = false;
+                const uint32_t slot_iso = renderer.resolve_texture(0x2400u, 2u, 0x13u, 0x2408u, 0x00u, 0u, 0u, 0u, 16u, 16u, rtt_iso);
+                CHECK_TRUE(!rtt_iso && slot_iso != 0u);
+                GsContextRegs ki = k2;
+                ki.abe_enabled = true; ki.alpha_a = 0; ki.alpha_b = 1; ki.alpha_c = 0; ki.alpha_d = 1;
+                const uint64_t f0 = renderer.telemetry().fast_rop_draws;
+                const uint64_t r0 = renderer.telemetry().rov_fallback_draws;
+                renderer.begin_batch();
+                renderer.submit_sprite(ki, make_uv_z(0, 0, 900, 0, 0, 0x80808080u),
+                                       make_uv_z(16, 16, 900, 16, 16, 0x80808080u), 0, 0, slot_iso, 0u, 0u, 16u, 16u);
+                CHECK_TRUE(renderer.flush_and_wait());
+                CHECK_EQ(renderer.telemetry().fast_rop_draws - f0, 1u);
+                CHECK_EQ(renderer.telemetry().rov_fallback_draws, r0);
+            }
+
+            // 8) ABE=1 2-pass AFAIL=FB_ONLY e RGB_ONLY readback GPU vs ROV + skip 0-pass no-op
+            {
+                auto check_ab_2p = [&](uint8_t afail) {
+                    GsContextRegs ka = k2;
+                    ka.afail = afail;
+                    ka.abe_enabled = true; ka.alpha_a = 0; ka.alpha_b = 1; ka.alpha_c = 0; ka.alpha_d = 1;
+                    std::vector<uint32_t> cr, zr, cf, zf;
+                    renderer.set_fast_rop_enabled(false);
+                    CHECK_TRUE(renderer.clear_targets(0x55204060u, 500u));
+                    renderer.begin_batch();
+                    renderer.submit_sprite(ka, make_uv_z(0, 0, 1000, 0, 0, 0x80808080u),
+                                           make_uv_z(64, 64, 1000, 16, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(cr, zr));
+
+                    renderer.set_fast_rop_enabled(true);
+                    CHECK_TRUE(renderer.clear_targets(0x55204060u, 500u));
+                    const uint64_t f0 = renderer.telemetry().fast_rop_draws;
+                    renderer.begin_batch();
+                    renderer.submit_sprite(ka, make_uv_z(0, 0, 1000, 0, 0, 0x80808080u),
+                                           make_uv_z(64, 64, 1000, 16, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(cf, zf));
+                    CHECK_EQ(renderer.telemetry().fast_rop_draws - f0, 2u);
+                    CHECK_EQ(cf[32u * 64u + 16u], cr[32u * 64u + 16u]);
+                    CHECK_EQ(zf[32u * 64u + 16u], zr[32u * 64u + 16u]);
+                    CHECK_EQ(zf[32u * 64u + 48u], 500u);
+                    CHECK_EQ((cf[32u * 64u + 48u] >> 24) & 0xFFu, (cr[32u * 64u + 48u] >> 24) & 0xFFu);
+                    for (uint32_t sh = 0u; sh < 24u; sh += 8u) {
+                        const int df = static_cast<int>((cf[32u * 64u + 48u] >> sh) & 0xFFu) -
+                                       static_cast<int>((cr[32u * 64u + 48u] >> sh) & 0xFFu);
+                        CHECK_TRUE(std::abs(df) <= 1);
+                    }
+                };
+                check_ab_2p(1u); // FB_ONLY
+                check_ab_2p(3u); // RGB_ONLY
+
+                CHECK_TRUE(renderer.clear_targets(0x33112233u, 777u));
+                const uint64_t f0 = renderer.telemetry().fast_rop_draws;
+                const uint64_t r0 = renderer.telemetry().rov_fallback_draws;
+                const uint64_t rp0 = renderer.telemetry().frame_render_passes;
+                GsContextRegs kn1{}; kn1.ate_enabled = true; kn1.atst = 0; kn1.afail = 0; // NEVER + KEEP
+                GsContextRegs kn2{}; kn2.fb_mask = 0xFFFFFFFFu; kn2.zmsk = true;
+                renderer.begin_batch();
+                renderer.submit_sprite(kn1, make_v(0, 0, 999, 0x80FFFFFFu), make_v(32, 32, 999, 0x80FFFFFFu), 0, 0);
+                renderer.submit_triangle(kn2, make_v(0, 0, 999, 0x80FFFFFFu), make_v(32, 0, 999, 0x80FFFFFFu), make_v(0, 32, 999, 0x80FFFFFFu), 0, 0);
+                CHECK_TRUE(renderer.flush_and_wait());
+                CHECK_EQ(renderer.telemetry().fast_rop_draws, f0);
+                CHECK_EQ(renderer.telemetry().rov_fallback_draws, r0);
+                CHECK_EQ(renderer.telemetry().frame_render_passes, rp0);
+                std::vector<uint32_t> cn, zn;
+                CHECK_TRUE(renderer.readback_targets(cn, zn));
+                CHECK_EQ(cn[8u * 64u + 8u], 0x33112233u);
+                CHECK_EQ(zn[8u * 64u + 8u], 777u);
             }
         }
     }

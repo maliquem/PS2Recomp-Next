@@ -342,8 +342,6 @@ private:
         uint64_t        used_in_segment = 0;
         uint64_t        last_frame      = 0;
         PageMask        pages{};
-        uint8_t         min_alpha       = 0u;
-        uint8_t         max_alpha       = 255u;
         bool            initialized     = false;
     };
 
@@ -537,7 +535,7 @@ private:
     void invalidate_self_rtt_for(const FbKey& fk) noexcept {
         if (self_rtt_valid_ && self_rtt_fb_key_ == fk) invalidate_self_rtt();
     }
-    void submit_indexed(const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
+    void submit_indexed(const GsContextRegs& regs, uint32_t first_vtx, uint32_t first_idx, uint32_t idx_count,
                         uint32_t min_vertex_alpha, uint32_t max_vertex_alpha,
                         float xyoff_x, float xyoff_y,
                         uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
