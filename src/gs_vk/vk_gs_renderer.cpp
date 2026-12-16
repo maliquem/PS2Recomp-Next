@@ -908,7 +908,10 @@ bool VkGsRenderer::create_pipelines() noexcept {
     fast_frag_mod_        = load_shader_module(cfg_.shader_dir + "/gs_fast.frag.spv");
     fast_earlyz_frag_mod_ = load_shader_module(cfg_.shader_dir + "/gs_fast_earlyz.frag.spv");
     VkShaderModule rov_frag_mod = load_shader_module(cfg_.shader_dir + "/gs_interlock_rov.frag.spv");
-    if (vert_mod_ == VK_NULL_HANDLE || fast_frag_mod_ == VK_NULL_HANDLE) return false;
+    if (vert_mod_ == VK_NULL_HANDLE || fast_frag_mod_ == VK_NULL_HANDLE) {
+        if (rov_frag_mod != VK_NULL_HANDLE) vkDestroyShaderModule(device_, rov_frag_mod, nullptr);
+        return false;
+    }
     if (fast_earlyz_frag_mod_ == VK_NULL_HANDLE) fast_earlyz_frag_mod_ = fast_frag_mod_;
 
     // Pre-cria variante opaca Early-Z (as demais 31 variantes sao criadas sob demanda)
@@ -1025,6 +1028,9 @@ bool VkGsRenderer::create_pipelines() noexcept {
             }
             if (r2d_v != VK_NULL_HANDLE) vkDestroyShaderModule(device_, r2d_v, nullptr);
             if (r2d_f != VK_NULL_HANDLE) vkDestroyShaderModule(device_, r2d_f, nullptr);
+        }
+        if (interlock_supported_ && (z_d32_to_r32_pipe_ == VK_NULL_HANDLE || z_r32_to_d32_pipe_ == VK_NULL_HANDLE)) {
+            return false;
         }
     }
 
@@ -2768,8 +2774,10 @@ void VkGsRenderer::submit_indexed(
     }
 
     FastRopKey fast_key{};
+    const bool z_sync_ready = (active_zb_ != nullptr) ? (active_zb_->z_sync_set != VK_NULL_HANDLE)
+                                                      : (z_sync_set_ != VK_NULL_HANDLE);
     const bool use_fast =
-        cfg_.enable_fast_rop &&
+        cfg_.enable_fast_rop && z_sync_ready &&
         can_use_hardware_rop_fast_path(regs, active_zpsm_, dual_src_blend_supported_, src_alpha_le_128, fast_key);
     const bool needs_interlock = !use_fast && interlock_supported_;
 
@@ -2858,8 +2866,7 @@ void VkGsRenderer::submit_triangle(
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_triangle(v0, v1, v2);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
-    const uint32_t a2 = (v2.rgba >> 24) & 0xFFu;
-    const uint32_t max_va = regs.iip ? std::max({(v0.rgba >> 24) & 0xFFu, (v1.rgba >> 24) & 0xFFu, a2}) : a2;
+    const uint32_t max_va = std::max({(v0.rgba >> 24) & 0xFFu, (v1.rgba >> 24) & 0xFFu, (v2.rgba >> 24) & 0xFFu});
     submit_indexed(regs, first_idx, idx_count, max_va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h);
 }
@@ -2968,8 +2975,10 @@ bool VkGsRenderer::record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) 
             if (rov_dirty) {
                 did_z_sync = sync_z_d32_to_r32(cmd, d_img, fd_img, fd_layout, zs_set, fast_rect, rt_w, rt_h);
                 if (did_z_sync) ++transitions;
-                rov_dirty = false;
-                fast_rect.reset();
+                if (did_z_sync || fast_rect.empty() || fd_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    rov_dirty = false;
+                    fast_rect.reset();
+                }
             }
             if (!did_z_sync && fd_dirty) {
                 cmd_image_barrier2(cmd, d_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3024,7 +3033,7 @@ bool VkGsRenderer::record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) 
             }
         } else {
             const bool from_general = (c_layout == VK_IMAGE_LAYOUT_GENERAL);
-            ensure_color_layout(cmd, c_img, c_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+            ensure_color_layout(cmd, c_img, c_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true);
 
             if (fd_layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
                 const VkPipelineStageFlags2 src_st = (fd_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL)
@@ -3036,6 +3045,13 @@ bool VkGsRenderer::record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) 
                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                    fd_layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
                 fd_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            } else {
+                cmd_image_barrier2(cmd, fd_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                   VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
             }
 
             const bool do_z_restore = fd_dirty && !rov_rect.empty() &&
@@ -3092,8 +3108,10 @@ bool VkGsRenderer::record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) 
             } else if (from_general && bi > 0u) {
                 ++transitions;
             }
-            fd_dirty = false;
-            rov_rect.reset();
+            if (do_z_restore || rov_rect.empty()) {
+                fd_dirty = false;
+                rov_rect.reset();
+            }
 
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe_layout_, 0u, 1u, &bindless_set, 0u, nullptr);
             VkPipeline cur_pipe = VK_NULL_HANDLE;

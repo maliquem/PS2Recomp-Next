@@ -590,6 +590,63 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             }
             CHECK_TRUE(renderer.telemetry().fast_rop_draws > fast_before);
             CHECK_TRUE(renderer.telemetry().fast_rov_transitions >= trans_before + 2u);
+
+            // Regressao /analise 5.1: limites de can_use_hardware_rop_fast_path, 2 flushes Fast-Path, toggle e flat v0.a != v2.a
+            {
+                using namespace ps2::gs_vk;
+                FastRopKey k{};
+                GsContextRegs r{};
+                CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x31u, true, false, k) && k.early_z == 1u);
+                CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x32u, true, false, k));
+                CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x3Au, true, false, k));
+                CHECK_TRUE(!can_use_hardware_rop_fast_path(r, 0x30u, true, false, k)); // PSMZ32 -> ROV
+                r.fb_mask = 0x00FFFFFFu; CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x31u, true, false, k) && k.write_mask == 2u);
+                r.fb_mask = 0xFFFFFFFFu; CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x31u, true, false, k) && k.write_mask == 3u);
+                r.fb_mask = 0x00808080u; CHECK_TRUE(!can_use_hardware_rop_fast_path(r, 0x31u, true, false, k));
+                r.fb_mask = 0u;
+                r.abe_enabled = true; r.alpha_a = 0; r.alpha_b = 1; r.alpha_c = 1; r.alpha_d = 1;
+                CHECK_TRUE(!can_use_hardware_rop_fast_path(r, 0x31u, true, true, k)); // Ad -> ROV
+                r.alpha_c = 2; r.alpha_fix = 0x81u;
+                CHECK_TRUE(!can_use_hardware_rop_fast_path(r, 0x31u, true, true, k)); // FIX > 0x80 -> ROV
+                r.alpha_fix = 0x80u;
+                CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x31u, true, false, k));
+                r.alpha_c = 0; r.ate_enabled = true; r.atst = 3; r.aref = 0x80u; r.afail = 0; // LEQUAL 0x80 caps As
+                CHECK_TRUE(can_use_hardware_rop_fast_path(r, 0x31u, true, false, k) && k.early_z == 0u);
+                r.afail = 1; // FB_ONLY -> ROV
+                CHECK_TRUE(!can_use_hardware_rop_fast_path(r, 0x31u, true, true, k));
+
+                // 2 flushes Fast-Path consecutivos no mesmo color/depth (sem mudanca de layout)
+                CHECK_TRUE(renderer.clear_targets(0x80000000u, 0u));
+                renderer.begin_batch();
+                GsContextRegs op{};
+                renderer.submit_sprite(op, make_v(0, 0, 100, 0x80102030u), make_v(64, 64, 100, 0x80102030u), 0, 0);
+                CHECK_TRUE(renderer.flush_and_wait());
+                renderer.begin_batch();
+                renderer.submit_sprite(op, make_v(0, 0, 200, 0x80405060u), make_v(64, 64, 200, 0x80405060u), 0, 0);
+                CHECK_TRUE(renderer.flush_and_wait());
+
+                // Triangulo flat com v0.a=0xFF != v2.a=0x40 deve ir para ROV (provoking vertex Vulkan = v0)
+                const uint64_t rov_before = renderer.telemetry().rov_fallback_draws;
+                GsContextRegs flat_ab{};
+                flat_ab.iip = false; flat_ab.abe_enabled = true;
+                flat_ab.alpha_a = 0; flat_ab.alpha_b = 1; flat_ab.alpha_c = 0; flat_ab.alpha_d = 1;
+                renderer.begin_batch();
+                renderer.submit_triangle(flat_ab, make_v(0, 0, 300, 0xFF808080u),
+                                         make_v(64, 0, 300, 0x40808080u), make_v(0, 64, 300, 0x40808080u), 0, 0);
+                CHECK_TRUE(renderer.flush_and_wait());
+                CHECK_TRUE(renderer.telemetry().rov_fallback_draws > rov_before);
+
+                // Toggle PS2X_GS_FAST_ROP=0 forca ROV mesmo em opaco
+                const uint64_t f_b = renderer.telemetry().fast_rop_draws;
+                const uint64_t r_b = renderer.telemetry().rov_fallback_draws;
+                renderer.set_fast_rop_enabled(false);
+                renderer.begin_batch();
+                renderer.submit_sprite(op, make_v(0, 0, 400, 0x80111111u), make_v(64, 64, 400, 0x80111111u), 0, 0);
+                CHECK_TRUE(renderer.flush_and_wait());
+                renderer.set_fast_rop_enabled(true);
+                CHECK_EQ(renderer.telemetry().fast_rop_draws, f_b);
+                CHECK_TRUE(renderer.telemetry().rov_fallback_draws > r_b);
+            }
         }
     }
 
