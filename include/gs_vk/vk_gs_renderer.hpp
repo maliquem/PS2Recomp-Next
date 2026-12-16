@@ -186,12 +186,15 @@ public:
     };
 
     struct PreambleOp {
-        enum class Kind : uint8_t { SwizzleUpload = 0, UnswizzleTex = 1 };
+        enum class Kind : uint8_t { SwizzleUpload = 0, VramCopyLinear = 1, UnswizzleTex = 2 };
         Kind            kind          = Kind::SwizzleUpload;
         bool            dst_undefined = false;
         PageMask        write_pages{};
         PageMask        read_pages{};
         uint32_t        dbp = 0, dbw = 0, dpsm = 0, dsax = 0, dsay = 0, rrw = 0, rrh = 0, src_word_ofs = 0;
+        VkDeviceSize    src_byte_ofs  = 0;
+        VkDeviceSize    dst_byte_ofs  = 0;
+        VkDeviceSize    copy_bytes    = 0;
         VkImage         dst_img       = VK_NULL_HANDLE;
         VkDescriptorSet unswz_set     = VK_NULL_HANDLE;
         uint32_t        tbp0 = 0, tbw = 0, psm = 0, cbp = 0, cpsm = 0, csm = 0, csa = 0, tex_aem_ta = 0, w = 0, h = 0;
@@ -490,6 +493,7 @@ private:
     [[nodiscard]] bool is_texture_fresh(CachedTexture& ct) const noexcept;
     [[nodiscard]] PageMask active_rt_page_mask() const noexcept;
     void mark_pages_written(const PageMask& pages) noexcept;
+    [[nodiscard]] bool queue_vram_linear_page_copy(uint32_t sbp, uint32_t dbp, uint32_t num_pages) noexcept;
     [[nodiscard]] VkDescriptorSet get_or_create_rov_set(VkImageView color_r32ui, VkImageView depth_r32ui) noexcept;
     [[nodiscard]] VkDescriptorSet allocate_z_sync_set(VkImageView depth_r32ui, VkImageView fast_depth_view) noexcept;
     [[nodiscard]] VkPipeline get_or_create_fast_pipeline(FastRopKey key) noexcept;
@@ -553,6 +557,9 @@ public:
 
     // Sincroniza VRAM canônica de 4 MiB inteira (init / savestate load)
     [[nodiscard]] bool upload_vram_raw(const void* vram_bytes, std::size_t byte_len);
+
+    // Lê a VRAM canônica de 4 MiB de volta da GPU sob demanda (TRXDIR=1 / ReadVram / savestate save)
+    [[nodiscard]] bool download_vram_raw(void* dst_bytes, std::size_t byte_len);
 
     // Envia dados HOST->LOCAL para a VRAM canônica de 4 MiB usando gs_swizzle_upload.comp
     [[nodiscard]] bool upload_vram_swizzled(

@@ -725,6 +725,34 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             CHECK_EQ(col_h[32u * 64u + 16u], 0x800000FFu);
             CHECK_EQ(col_h[32u * 64u + 48u], 0x8000FF00u);
         }
+
+        // Cenário I: Etapa 5.3 download_vram_raw + copy_vram_local_to_local linear page-stream (com wrap 511 -> 0)
+        {
+            renderer.wait_idle();
+            renderer.reset_hd_caches();
+            std::vector<uint8_t> zeros(4u * 1024u * 1024u, 0u);
+            CHECK_TRUE(renderer.upload_vram_raw(zeros.data(), zeros.size()));
+
+            std::vector<uint32_t> src_px(64u * 64u);
+            for (uint32_t i = 0u; i < 64u * 64u; ++i) src_px[i] = 0x80000000u | (i * 0x010101u & 0x00FFFFFFu);
+            // Upload 2 paginas PSMCT32 (64x64, dbw=1) começando na pagina 511 (wrap para pagina 0)
+            CHECK_TRUE(renderer.upload_vram_swizzled(511u * 32u, 1u, 0x00u, 0u, 0u, 64u, 64u, src_px.data(), src_px.size() * 4u));
+            // Copia linear page-stream de (511, 0) para (2, 3) no mesmo segmento
+            CHECK_TRUE(renderer.copy_vram_local_to_local(511u * 32u, 1u, 0x00u, 0u, 0u, 2u * 32u, 1u, 0x00u, 0u, 0u, 64u, 64u));
+
+            std::vector<uint8_t> rb(4u * 1024u * 1024u, 0x5Au);
+            CHECK_TRUE(renderer.download_vram_raw(rb.data(), rb.size()));
+            CHECK_TRUE(std::memcmp(rb.data() + 2u * 8192u, rb.data() + 511u * 8192u, 8192u) == 0);
+            CHECK_TRUE(std::memcmp(rb.data() + 3u * 8192u, rb.data() + 0u * 8192u, 8192u) == 0);
+            CHECK_TRUE(std::memcmp(rb.data() + 4u * 8192u, zeros.data(), 8192u) == 0);
+
+            std::vector<uint32_t> dec_dst;
+            CHECK_TRUE(renderer.unswizzle_vram_to_rgba8(2u * 32u, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, 64u, 64u, dec_dst));
+            CHECK_EQ(dec_dst.size(), 64u * 64u);
+            CHECK_EQ(dec_dst[0], src_px[0]);
+            CHECK_EQ(dec_dst[32u * 64u + 17u], src_px[32u * 64u + 17u]);
+            CHECK_EQ(dec_dst[63u * 64u + 63u], src_px[63u * 64u + 63u]);
+        }
     }
 
     CHECK_EQ(renderer.validation_error_count(), 0u);
