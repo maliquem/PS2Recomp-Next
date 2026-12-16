@@ -200,6 +200,123 @@ inline VkGsRenderer::DirtyRect compute_prim_dest_rect_1x(
     return VkGsRenderer::DirtyRect{x0, y0, x1, y1};
 }
 
+inline bool triangles_guaranteed_raster_disjoint(
+    const VkGsRenderer::TwoPassTri2D& a, const VkGsRenderer::TwoPassTri2D& b, bool same_xform) noexcept
+{
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(a.x[i]) || !std::isfinite(a.y[i]) ||
+            !std::isfinite(b.x[i]) || !std::isfinite(b.y[i])) {
+            return false;
+        }
+    }
+    const float area_a = (a.x[1] - a.x[0]) * (a.y[2] - a.y[0]) - (a.y[1] - a.y[0]) * (a.x[2] - a.x[0]);
+    const float area_b = (b.x[1] - b.x[0]) * (b.y[2] - b.y[0]) - (b.y[1] - b.y[0]) * (b.x[2] - b.x[0]);
+    if (std::fabs(area_a) < 1e-3f || std::fabs(area_b) < 1e-3f) return false;
+
+    int shared = 0;
+    int a_match[3]{-1, -1, -1};
+    int b_matched[3]{0, 0, 0};
+    if (same_xform) {
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                if (a.x[i] == b.x[j] && a.y[i] == b.y[j]) {
+                    a_match[i]   = j;
+                    b_matched[j] = 1;
+                    ++shared;
+                    break;
+                }
+            }
+        }
+    }
+    if (shared == 3) return false;
+
+    if (shared == 2) {
+        int s_idx[2]{-1, -1};
+        int s_cnt = 0;
+        int ra_idx = -1, rb_idx = -1;
+        for (int i = 0; i < 3; ++i) {
+            if (a_match[i] >= 0) s_idx[s_cnt++] = i;
+            else ra_idx = i;
+            if (!b_matched[i]) rb_idx = i;
+        }
+        if (s_cnt != 2 || ra_idx < 0 || rb_idx < 0) return false;
+        const float px = a.x[s_idx[0]], py = a.y[s_idx[0]];
+        const float dx = a.x[s_idx[1]] - px;
+        const float dy = a.y[s_idx[1]] - py;
+        const float len = std::hypot(dx, dy);
+        if (len <= 1e-4f) return false;
+        const float sa = dx * (a.y[ra_idx] - py) - dy * (a.x[ra_idx] - px);
+        const float sb = dx * (b.y[rb_idx] - py) - dy * (b.x[rb_idx] - px);
+        const float margin = 0.02f * len;
+        return ((sa > 0.0f) != (sb > 0.0f)) && std::fabs(sa) >= margin && std::fabs(sb) >= margin;
+    }
+
+    if (shared == 1) {
+        int va = -1, vb = -1;
+        int oa[2]{}, ob[2]{};
+        int ca = 0, cb = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (a_match[i] >= 0) { va = i; vb = a_match[i]; }
+            else oa[ca++] = i;
+            if (!b_matched[i]) ob[cb++] = i;
+        }
+        if (va < 0 || vb < 0 || ca != 2 || cb != 2) return false;
+        const float vx = a.x[va], vy = a.y[va];
+        const float ax1 = a.x[oa[0]] - vx, ay1 = a.y[oa[0]] - vy;
+        const float ax2 = a.x[oa[1]] - vx, ay2 = a.y[oa[1]] - vy;
+        const float bx1 = b.x[ob[0]] - vx, by1 = b.y[ob[0]] - vy;
+        const float bx2 = b.x[ob[1]] - vx, by2 = b.y[ob[1]] - vy;
+        const float ex[4]{ax1, ax2, bx1, bx2};
+        const float ey[4]{ay1, ay2, by1, by2};
+        for (int k = 0; k < 4; ++k) {
+            const float len = std::hypot(ex[k], ey[k]);
+            if (len <= 1e-4f) continue;
+            const float nx = -ey[k], ny = ex[k];
+            const float margin = 0.02f * len;
+            const float da1 = (k == 0) ? 0.0f : (nx * ax1 + ny * ay1);
+            const float da2 = (k == 1) ? 0.0f : (nx * ax2 + ny * ay2);
+            const float db1 = (k == 2) ? 0.0f : (nx * bx1 + ny * by1);
+            const float db2 = (k == 3) ? 0.0f : (nx * bx2 + ny * by2);
+            const bool a_pos_b_neg = (da1 >= 0.0f && da2 >= 0.0f && (da1 >= margin || da2 >= margin) &&
+                                      db1 <= -margin && db2 <= -margin);
+            const bool a_neg_b_pos = (da1 <= 0.0f && da2 <= 0.0f && (da1 <= -margin || da2 <= -margin) &&
+                                      db1 >= margin && db2 >= margin);
+            const bool b_pos_a_neg = (db1 >= 0.0f && db2 >= 0.0f && (db1 >= margin || db2 >= margin) &&
+                                      da1 <= -margin && da2 <= -margin);
+            const bool b_neg_a_pos = (db1 <= 0.0f && db2 <= 0.0f && (db1 <= -margin || db2 <= -margin) &&
+                                      da1 >= margin && da2 >= margin);
+            if (a_pos_b_neg || a_neg_b_pos || b_pos_a_neg || b_neg_a_pos) return true;
+        }
+        return false;
+    }
+
+    auto sat_separates = [&](const VkGsRenderer::TwoPassTri2D& src) noexcept -> bool {
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            const float ox = src.x[i], oy = src.y[i];
+            const float dx = src.x[j] - ox;
+            const float dy = src.y[j] - oy;
+            const float len = std::hypot(dx, dy);
+            if (len <= 1e-4f) continue;
+            const float nx = -dy, ny = dx;
+            const float margin = 0.02f * len;
+            float min_a =  1e30f, max_a = -1e30f;
+            float min_b =  1e30f, max_b = -1e30f;
+            for (int k = 0; k < 3; ++k) {
+                const float pa = nx * (a.x[k] - ox) + ny * (a.y[k] - oy);
+                const float pb = nx * (b.x[k] - ox) + ny * (b.y[k] - oy);
+                if (pa < min_a) min_a = pa;
+                if (pa > max_a) max_a = pa;
+                if (pb < min_b) min_b = pb;
+                if (pb > max_b) max_b = pb;
+            }
+            if (max_a + margin < min_b || max_b + margin < min_a) return true;
+        }
+        return false;
+    };
+    return sat_separates(a) || sat_separates(b);
+}
+
 inline VkGsRenderer::DirtyRect compute_prim_sample_rect_1x(
     const GsVertexHighRes* verts, uint32_t count,
     const GsContextRegs& regs, uint32_t sampler_id, float upscale,
@@ -1835,7 +1952,7 @@ bool VkGsRenderer::upload_vram_swizzled(
     const VkDeviceSize half_up = upload_staging_.size / kFramesInFlight;
     const VkDeviceSize aligned_len = (static_cast<VkDeviceSize>(byte_len) + 15u) & ~VkDeviceSize(15u);
     if (aligned_len <= half_up && ensure_frame_recording()) {
-        if (!body_ops_.empty() && dma_pages.overlaps(active_rt_page_mask())) {
+        if ((!body_ops_.empty() || !pending_twopass_.empty()) && dma_pages.overlaps(active_rt_page_mask())) {
             (void)flush_segment();
         }
         if (slot.up_cursor + aligned_len > half_up) {
@@ -1940,7 +2057,8 @@ bool VkGsRenderer::copy_vram_local_to_local(
         const auto dst_range = compute_rect_range(dbp, dbw, dpsm, dsax, dsay, rrw, rrh);
         PageMask dst_pages{};
         add_range_to_pages(dst_range, dst_pages);
-        if (frames_[cur_frame_].recording && !body_ops_.empty() && dst_pages.overlaps(active_rt_page_mask())) {
+        if (frames_[cur_frame_].recording && (!body_ops_.empty() || !pending_twopass_.empty()) &&
+            dst_pages.overlaps(active_rt_page_mask())) {
             (void)flush_segment();
         }
         if (is_linear_page_stream_ct32) {
@@ -2035,6 +2153,7 @@ bool VkGsRenderer::copy_vram_local_to_local(
         }
         const uint32_t added = static_cast<uint32_t>(body_copies_.size()) - first_copy;
         if (added > 0u) {
+            flush_pending_twopass();
             // Funde copias consecutivas no mesmo par (src, dst) (ex.: 4x 64x896 do Busin 0 -> 1 vkCmdCopyImage)
             if (!body_ops_.empty() && body_ops_.back().kind == BodyOp::Kind::HdCopy &&
                 !body_ops_.back().is_blit && body_ops_.back().fb_key == src_key &&
@@ -2081,6 +2200,7 @@ bool VkGsRenderer::copy_vram_local_to_local(
     const int32_t dy1 = clamp_i32(static_cast<int32_t>(static_cast<float>(dsay + rrh) * sc), static_cast<int32_t>(dst_fb->hd_height));
     if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return true;
 
+    flush_pending_twopass();
     BodyOp op{};
     op.kind                = BodyOp::Kind::HdCopy;
     op.is_blit             = true;
@@ -2211,9 +2331,96 @@ void VkGsRenderer::clear_tape() noexcept {
     body_ops_.clear();
     body_copies_.clear();
     tape_cmds_.clear();
+    pending_twopass_.clear();
+    clear_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_dirty_1x_);
+    twopass_dirty_1x_.reset();
     last_state_idx_[0] = UINT32_MAX;
     last_state_idx_[1] = UINT32_MAX;
     ++current_segment_id_;
+}
+
+uint32_t VkGsRenderer::intern_state(const GsPrimitiveState& pst) noexcept {
+    uint32_t state_idx = UINT32_MAX;
+    if (!states_.empty() && states_.back() == pst) {
+        state_idx = static_cast<uint32_t>(states_.size() - 1u);
+    } else if (last_state_idx_[0] < states_.size() && states_[last_state_idx_[0]] == pst) {
+        state_idx = last_state_idx_[0];
+    } else if (last_state_idx_[1] < states_.size() && states_[last_state_idx_[1]] == pst) {
+        state_idx = last_state_idx_[1];
+    } else {
+        state_idx = static_cast<uint32_t>(states_.size());
+        states_.push_back(pst);
+    }
+    if (last_state_idx_[0] != state_idx) {
+        last_state_idx_[1] = last_state_idx_[0];
+        last_state_idx_[0] = state_idx;
+    }
+    return state_idx;
+}
+
+void VkGsRenderer::emit_body_draw(
+    const FbKey& fb_key, uint64_t zb_key, bool is_rov, const FastDrawState& fds, bool wz,
+    uint32_t first_idx, uint32_t idx_count, uint32_t state_idx, const uint32_t* rov_scissor) noexcept
+{
+    const bool same_bucket = !body_ops_.empty() &&
+                             body_ops_.back().kind == BodyOp::Kind::Draw &&
+                             body_ops_.back().fb_key == fb_key &&
+                             body_ops_.back().zb_key == zb_key &&
+                             body_ops_.back().interlock == is_rov &&
+                             (is_rov || body_ops_.back().fast == fds);
+    if (!same_bucket) {
+        BodyOp op{};
+        op.kind      = BodyOp::Kind::Draw;
+        op.fb_key    = fb_key;
+        op.zb_key    = zb_key;
+        op.interlock = is_rov;
+        op.writes_z  = wz;
+        op.fast      = fds;
+        op.first_cmd = static_cast<uint32_t>(tape_cmds_.size());
+        op.cmd_count = 0u;
+        body_ops_.push_back(op);
+    } else if (wz) {
+        body_ops_.back().writes_z = true;
+    }
+
+    auto& cur_op = body_ops_.back();
+    if (is_rov && wz && rov_scissor != nullptr) {
+        if (rov_scissor[0] == 0u && rov_scissor[1] == 0u) {
+            cur_op.rov_sc_full = true;
+        } else if (!cur_op.rov_sc_full) {
+            const uint32_t x0 = rov_scissor[0] & 0x7FFu;
+            const uint32_t x1 = (rov_scissor[0] >> 16) & 0x7FFu;
+            const uint32_t y0 = rov_scissor[1] & 0x7FFu;
+            const uint32_t y1 = (rov_scissor[1] >> 16) & 0x7FFu;
+            if (x0 <= x1 && y0 <= y1) {
+                cur_op.rov_sc_1x.unite(x0, y0, x1 + 1u, y1 + 1u);
+            }
+        }
+    }
+
+    if (cur_op.cmd_count > 0u && !tape_cmds_.empty() &&
+        tape_cmds_.back().firstIndex + tape_cmds_.back().indexCount == first_idx &&
+        tape_cmds_.back().firstInstance == state_idx) {
+        tape_cmds_.back().indexCount += idx_count;
+        return;
+    }
+    tape_cmds_.push_back(VkDrawIndexedIndirectCommand{idx_count, 1u, first_idx, 0, state_idx});
+    ++cur_op.cmd_count;
+}
+
+void VkGsRenderer::flush_pending_twopass() noexcept {
+    if (pending_twopass_.empty()) return;
+    for (uint8_t pi = 0u; pi < 2u; ++pi) {
+        const FastDrawState& fds = (pi == 0u) ? twopass_fds0_ : twopass_fds1_;
+        const bool           wz  = (pi == 0u) ? twopass_wz0_  : twopass_wz1_;
+        for (const auto& e : pending_twopass_) {
+            const uint32_t sidx = (pi == 0u) ? e.state_idx0 : e.state_idx1;
+            emit_body_draw(twopass_fb_key_, twopass_zb_key_, false, fds, wz, e.first_idx, e.idx_count, sidx, nullptr);
+        }
+    }
+    clear_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_dirty_1x_);
+    twopass_dirty_1x_.reset();
+    pending_twopass_.clear();
 }
 
 void VkGsRenderer::begin_batch() noexcept {
@@ -2221,7 +2428,7 @@ void VkGsRenderer::begin_batch() noexcept {
         (void)flush_segment();
         return;
     }
-    if (!body_ops_.empty()) {
+    if (!body_ops_.empty() || !pending_twopass_.empty()) {
         invalidate_self_rtt();
     }
     clear_tape();
@@ -2336,7 +2543,7 @@ void VkGsRenderer::ensure_tape_ring_space(
     const VkDeviceSize need_vb  = align16((assembler_.vertices.size() + extra_v) * sizeof(GsVertexHighRes));
     const VkDeviceSize need_ib  = align16((assembler_.indices.size() + extra_i) * sizeof(uint32_t));
     const VkDeviceSize need_st  = align16((states_.size() + extra_s) * sizeof(GsPrimitiveState));
-    const VkDeviceSize need_ind = align16((tape_cmds_.size() + extra_c) * sizeof(VkDrawIndexedIndirectCommand));
+    const VkDeviceSize need_ind = align16((tape_cmds_.size() + 2u * pending_twopass_.size() + extra_c) * sizeof(VkDrawIndexedIndirectCommand));
     if (slot.vb_cursor + need_vb > vb_half || slot.ib_cursor + need_ib > ib_half ||
         slot.st_cursor + need_st > st_half || slot.ind_cursor + need_ind > ind_half) {
         flush_and_submit_open_slot(false);
@@ -3109,6 +3316,10 @@ bool VkGsRenderer::select_framebuffer(
         zb_it = zb_cache_.emplace(zk, zb).first;
     }
 
+    if (!pending_twopass_.empty() && (fk != active_fb_key_ || zk != active_zb_key_)) {
+        flush_pending_twopass();
+    }
+
     active_fb_      = &fb_it->second;
     active_zb_      = &zb_it->second;
     active_fb_key_  = fk;
@@ -3126,6 +3337,7 @@ bool VkGsRenderer::select_framebuffer(
 bool VkGsRenderer::clear_active_framebuffer(uint32_t clear_rgba_u32) {
     if (device_ == VK_NULL_HANDLE || active_fb_ == nullptr) return false;
     if (!ensure_frame_recording()) return false;
+    flush_pending_twopass();
     BodyOp op{};
     op.kind       = BodyOp::Kind::ClearFb;
     op.fb_key     = active_fb_key_;
@@ -3227,6 +3439,9 @@ uint32_t VkGsRenderer::resolve_texture(
                         }
                     }
                     if (fb.sampled_gen != fb.write_gen || fb.cpu_needs_rtt_prep) {
+                        if (!pending_twopass_.empty() && twopass_fb_key_ == fk) {
+                            flush_pending_twopass();
+                        }
                         BodyOp op{};
                         op.kind   = BodyOp::Kind::PrepareRtt;
                         op.fb_key = fk;
@@ -3378,6 +3593,30 @@ void VkGsRenderer::submit_indexed(
         return; // Draw provadamente no-op (ex.: ATE=NEVER com AFAIL=KEEP ou FBMSK=0xFFFFFFFF com ZMSK=1)
     }
 
+    const uint32_t vtx_count = (first_vtx <= assembler_.vertices.size())
+                                   ? static_cast<uint32_t>(assembler_.vertices.size() - first_vtx)
+                                   : 0u;
+    const bool is_twopass = plan.supported && (plan.pass_count == 2u);
+    const uint32_t fb_w_1x = active_fb_ ? active_fb_->width_1x : active_fb_w_1x_;
+    const uint32_t fb_h_1x = active_fb_ ? active_fb_->height_1x : active_fb_h_1x_;
+    DirtyRect twopass_drect{};
+    if (is_twopass && fb_w_1x > 0u && fb_h_1x > 0u) {
+        twopass_drect = (dest_rect_1x != nullptr)
+                            ? *dest_rect_1x
+                            : compute_prim_dest_rect_1x(assembler_.vertices.data() + first_vtx, vtx_count, regs,
+                                                        xyoff_x, xyoff_y, recomp_tag, cfg_.widescreen_aspect,
+                                                        fb_w_1x, fb_h_1x);
+        if (twopass_drect.empty()) {
+            if (first_idx + idx_count == assembler_.indices.size()) {
+                assembler_.indices.resize(first_idx);
+                if (first_vtx <= assembler_.vertices.size()) {
+                    assembler_.vertices.resize(first_vtx);
+                }
+            }
+            return;
+        }
+    }
+
     const GsPrimitiveState st = regs.to_primitive_state(
         xyoff_x, xyoff_y, active_fb_w_1x_, active_fb_h_1x_, tex_w, tex_h, tex_id, sampler_id, recomp_tag);
     // Snapshot Self-RTT sob demanda:
@@ -3393,6 +3632,7 @@ void VkGsRenderer::submit_indexed(
         const bool same_fb = self_rtt_valid_ && (self_rtt_fb_key_ == active_fb_key_) &&
                              (self_rtt_w_ == active_fb_->hd_width) && (self_rtt_h_ == active_fb_->hd_height);
         if (!same_fb) {
+            flush_pending_twopass();
             BodyOp sop{};
             sop.kind        = BodyOp::Kind::SelfRttCopy;
             sop.fb_key      = active_fb_key_;
@@ -3428,6 +3668,7 @@ void VkGsRenderer::submit_indexed(
                                                 : DirtyRect{0u, 0u, active_fb_->width_1x, active_fb_->height_1x};
                     if (test_dirty_bits_overlap(self_rtt_dirty_bits_, self_rtt_bits_w_, self_rtt_bits_h_,
                                                 srect, self_rtt_dirty_1x_)) {
+                        flush_pending_twopass();
                         BodyOp sop{};
                         sop.kind        = BodyOp::Kind::SelfRttCopy;
                         sop.fb_key      = active_fb_key_;
@@ -3479,66 +3720,128 @@ void VkGsRenderer::submit_indexed(
     }
 
     auto emit_draw_pass = [&](bool is_rov, const FastDrawState& fds, bool wz, const GsPrimitiveState& pst) {
-        const bool same_bucket = !body_ops_.empty() &&
-                                 body_ops_.back().kind == BodyOp::Kind::Draw &&
-                                 body_ops_.back().fb_key == active_fb_key_ &&
-                                 body_ops_.back().zb_key == active_zb_key_ &&
-                                 body_ops_.back().interlock == is_rov &&
-                                 (is_rov || body_ops_.back().fast == fds);
-        if (!same_bucket) {
-            BodyOp op{};
-            op.kind      = BodyOp::Kind::Draw;
-            op.fb_key    = active_fb_key_;
-            op.zb_key    = active_zb_key_;
-            op.interlock = is_rov;
-            op.writes_z  = wz;
-            op.fast      = fds;
-            op.first_cmd = static_cast<uint32_t>(tape_cmds_.size());
-            op.cmd_count = 0u;
-            body_ops_.push_back(op);
-        } else if (wz) {
-            body_ops_.back().writes_z = true;
-        }
+        const uint32_t state_idx = intern_state(pst);
+        emit_body_draw(active_fb_key_, active_zb_key_, is_rov, fds, wz, first_idx, idx_count, state_idx,
+                       is_rov ? &regs.clamp_region[2] : nullptr);
+    };
 
-        auto& cur_op = body_ops_.back();
-        if (is_rov && wz) {
-            if (regs.clamp_region[2] == 0u && regs.clamp_region[3] == 0u) {
-                cur_op.rov_sc_full = true;
-            } else if (!cur_op.rov_sc_full) {
-                const uint32_t x0 = regs.clamp_region[2] & 0x7FFu;
-                const uint32_t x1 = (regs.clamp_region[2] >> 16) & 0x7FFu;
-                const uint32_t y0 = regs.clamp_region[3] & 0x7FFu;
-                const uint32_t y1 = (regs.clamp_region[3] >> 16) & 0x7FFu;
-                if (x0 <= x1 && y0 <= y1) {
-                    cur_op.rov_sc_1x.unite(x0, y0, x1 + 1u, y1 + 1u);
+    if (is_twopass && fb_w_1x > 0u && fb_h_1x > 0u) {
+        const bool z_never = regs.zte_enabled && (regs.ztst == 0u);
+        auto build_pass = [&](uint8_t pi, FastDrawState& out_fds, bool& out_wz, uint32_t& out_sidx) {
+            const FastRopPass& pp = plan.pass[pi];
+            out_fds               = FastDrawState{};
+            out_fds.pipe_key      = pp.key;
+            out_fds.depth_write   = pp.write_z;
+            out_fds.depth_test    = regs.zte_enabled ? true : pp.write_z;
+            out_fds.depth_op      = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
+            out_fds.scissor_x     = regs.clamp_region[2];
+            out_fds.scissor_y     = regs.clamp_region[3];
+            out_wz                = pp.write_z && !z_never;
+            GsPrimitiveState pst  = st;
+            pst.test_reg          = (pst.test_reg & ~0x0Fu) |
+                                    (pp.ate_enabled ? 1u : 0u) |
+                                    (static_cast<uint32_t>(pp.atst & 7u) << 1);
+            out_sidx              = intern_state(pst);
+        };
+        FastDrawState fds0{}, fds1{};
+        bool wz0 = false, wz1 = false;
+        uint32_t sidx0 = 0u, sidx1 = 0u;
+        build_pass(0u, fds0, wz0, sidx0);
+        build_pass(1u, fds1, wz1, sidx1);
+
+        PendingTwoPassPrim item{};
+        item.first_idx  = first_idx;
+        item.idx_count  = idx_count;
+        item.state_idx0 = sidx0;
+        item.state_idx1 = sidx1;
+        item.drect      = twopass_drect;
+
+        const float half_w = 0.5f / st.rt_inv_size[0];
+        auto xform_vtx = [&](const GsVertexHighRes& v, float& ox, float& oy) noexcept {
+            float x = v.pos_xy[0] - xyoff_x;
+            const float y = v.pos_xy[1] - xyoff_y;
+            if (recomp_tag == 2u) x = (x - half_w) * cfg_.widescreen_aspect + half_w;
+            ox = x;
+            oy = y;
+        };
+        if (vtx_count == 3u && idx_count == 3u) {
+            item.tri_count = 1u;
+            for (int k = 0; k < 3; ++k) {
+                xform_vtx(assembler_.vertices[first_vtx + static_cast<uint32_t>(k)],
+                          item.tris[0].x[k], item.tris[0].y[k]);
+            }
+        } else if (vtx_count == 4u && idx_count == 6u) {
+            item.tri_count = 2u;
+            float px[4]{}, py[4]{};
+            for (int k = 0; k < 4; ++k) {
+                xform_vtx(assembler_.vertices[first_vtx + static_cast<uint32_t>(k)], px[k], py[k]);
+            }
+            constexpr int qidx[2][3]{{0, 1, 2}, {2, 1, 3}};
+            for (int t = 0; t < 2; ++t) {
+                for (int k = 0; k < 3; ++k) {
+                    item.tris[t].x[k] = px[qidx[t][k]];
+                    item.tris[t].y[k] = py[qidx[t][k]];
                 }
             }
         }
 
-        uint32_t state_idx = UINT32_MAX;
-        if (!states_.empty() && states_.back() == pst) {
-            state_idx = static_cast<uint32_t>(states_.size() - 1u);
-        } else if (last_state_idx_[0] < states_.size() && states_[last_state_idx_[0]] == pst) {
-            state_idx = last_state_idx_[0];
-        } else if (last_state_idx_[1] < states_.size() && states_[last_state_idx_[1]] == pst) {
-            state_idx = last_state_idx_[1];
-        } else {
-            state_idx = static_cast<uint32_t>(states_.size());
-            states_.push_back(pst);
+        if (!pending_twopass_.empty()) {
+            const bool compat = (twopass_fb_key_ == active_fb_key_) &&
+                                (twopass_zb_key_ == active_zb_key_) &&
+                                (twopass_fds0_ == fds0) &&
+                                (twopass_fds1_ == fds1) &&
+                                (twopass_wz0_ == wz0) &&
+                                (twopass_wz1_ == wz1) &&
+                                (pending_twopass_.size() < kMaxPendingTwoPass);
+            if (!compat) {
+                flush_pending_twopass();
+            } else if (test_dirty_bits_overlap(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_,
+                                               twopass_drect, twopass_dirty_1x_)) {
+                bool conflict = (item.tri_count == 0u);
+                if (!conflict) {
+                    for (const auto& e : pending_twopass_) {
+                        if (!e.drect.overlaps(twopass_drect)) continue;
+                        if (e.tri_count == 0u) { conflict = true; break; }
+                        const auto& es = states_[e.state_idx0];
+                        const bool same_xform = (es.xyoffset[0] == st.xyoffset[0]) &&
+                                                (es.xyoffset[1] == st.xyoffset[1]) &&
+                                                (es.recomp_tag == st.recomp_tag);
+                        for (uint8_t i = 0u; i < e.tri_count && !conflict; ++i) {
+                            for (uint8_t j = 0u; j < item.tri_count; ++j) {
+                                if (!triangles_guaranteed_raster_disjoint(e.tris[i], item.tris[j], same_xform)) {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (conflict) break;
+                    }
+                }
+                if (conflict) {
+                    flush_pending_twopass();
+                }
+            }
         }
-        if (last_state_idx_[0] != state_idx) {
-            last_state_idx_[1] = last_state_idx_[0];
-            last_state_idx_[0] = state_idx;
+
+        if (pending_twopass_.empty()) {
+            const uint32_t need_bw = (fb_w_1x + 63u) >> 6u;
+            if (twopass_bits_w_ != need_bw || twopass_bits_h_ != fb_h_1x) {
+                reset_dirty_bits(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, fb_w_1x, fb_h_1x);
+            }
+            twopass_fb_key_ = active_fb_key_;
+            twopass_zb_key_ = active_zb_key_;
+            twopass_fds0_   = fds0;
+            twopass_fds1_   = fds1;
+            twopass_wz0_    = wz0;
+            twopass_wz1_    = wz1;
         }
-        if (cur_op.cmd_count > 0u && !tape_cmds_.empty() &&
-            tape_cmds_.back().firstIndex + tape_cmds_.back().indexCount == first_idx &&
-            tape_cmds_.back().firstInstance == state_idx) {
-            tape_cmds_.back().indexCount += idx_count;
-            return;
-        }
-        tape_cmds_.push_back(VkDrawIndexedIndirectCommand{idx_count, 1u, first_idx, 0, state_idx});
-        ++cur_op.cmd_count;
-    };
+        twopass_dirty_1x_.unite(twopass_drect);
+        mark_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_drect);
+        pending_twopass_.push_back(item);
+        return;
+    }
+
+    flush_pending_twopass();
 
     if (plan.supported) {
         const bool z_never = regs.zte_enabled && (regs.ztst == 0u);
@@ -3675,6 +3978,7 @@ void VkGsRenderer::submit_triangle(
 }
 
 bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept {
+    flush_pending_twopass();
     if (tape_empty()) return true;
 
     // 1) Bloco Compute Preamble: todos os uploads TRXDIR=0, copias VRAM lineares e unswizzles antes de qualquer RenderPass!

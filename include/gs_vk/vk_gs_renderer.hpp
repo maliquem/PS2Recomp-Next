@@ -183,6 +183,11 @@ public:
         }
     };
 
+    struct TwoPassTri2D {
+        float x[3]{};
+        float y[3]{};
+    };
+
     struct FastDrawState {
         FastRopKey pipe_key{};
         bool       depth_test  = false;
@@ -486,6 +491,18 @@ private:
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_max_alpha_{};
     uint32_t                                           last_state_idx_[2]{UINT32_MAX, UINT32_MAX};
 
+    struct PendingTwoPassPrim {
+        uint32_t     first_idx  = 0u;
+        uint32_t     idx_count  = 0u;
+        uint32_t     state_idx0 = 0u;
+        uint32_t     state_idx1 = 0u;
+        DirtyRect    drect{};
+        TwoPassTri2D tris[2]{};
+        uint8_t      tri_count  = 0u;
+    };
+
+    static constexpr std::size_t kMaxPendingTwoPass = 512u;
+
     // Estado CPU do batch/segmento atual (Command Tape: Compute Preamble + Graphics Body)
     ps2::gs::VramBlockTracker                 vram_tracker_{};
     PrimitiveAssembler                        assembler_{};
@@ -494,6 +511,17 @@ private:
     std::vector<BodyOp>                       body_ops_{};
     std::vector<VkImageCopy>                  body_copies_{};
     std::vector<VkDrawIndexedIndirectCommand> tape_cmds_{};
+    std::vector<PendingTwoPassPrim>           pending_twopass_{};
+    FbKey                                     twopass_fb_key_{UINT32_MAX, 0u, 0u};
+    uint64_t                                  twopass_zb_key_ = UINT64_MAX;
+    FastDrawState                             twopass_fds0_{};
+    FastDrawState                             twopass_fds1_{};
+    bool                                      twopass_wz0_    = false;
+    bool                                      twopass_wz1_    = false;
+    DirtyRect                                 twopass_dirty_1x_{};
+    uint32_t                                  twopass_bits_w_ = 0u;
+    uint32_t                                  twopass_bits_h_ = 0u;
+    std::vector<uint64_t>                     twopass_dirty_bits_{};
     std::vector<VkImageMemoryBarrier2>        pre_img_barriers_{};
     std::vector<VkImageMemoryBarrier2>        post_img_barriers_{};
     HlePostProcessShader*                     hle_postfx_ = nullptr;
@@ -507,8 +535,15 @@ private:
     [[nodiscard]] bool create_targets() noexcept;
     [[nodiscard]] bool create_pipelines() noexcept;
     [[nodiscard]] bool ensure_frame_recording() noexcept;
-    [[nodiscard]] bool tape_empty() const noexcept { return preamble_ops_.empty() && body_ops_.empty(); }
+    [[nodiscard]] bool tape_empty() const noexcept {
+        return preamble_ops_.empty() && body_ops_.empty() && pending_twopass_.empty();
+    }
     void clear_tape() noexcept;
+    [[nodiscard]] uint32_t intern_state(const GsPrimitiveState& pst) noexcept;
+    void emit_body_draw(const FbKey& fb_key, uint64_t zb_key, bool is_rov, const FastDrawState& fds, bool wz,
+                        uint32_t first_idx, uint32_t idx_count, uint32_t state_idx,
+                        const uint32_t* rov_scissor = nullptr) noexcept;
+    void flush_pending_twopass() noexcept;
     [[nodiscard]] bool record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
     [[nodiscard]] bool flush_segment() noexcept;
     void flush_and_submit_open_slot(bool wait_all_idle) noexcept;

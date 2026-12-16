@@ -1152,6 +1152,148 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
                 CHECK_EQ(cn[8u * 64u + 8u], 0x33112233u);
                 CHECK_EQ(zn[8u * 64u + 8u], 777u);
             }
+
+            // Cenário L: Etapa 7.1 Coalescência 2-Pass Disjunta em AFAIL=FB_ONLY (malha/grid disjunto + sobreposição)
+            {
+                GsContextRegs rl{};
+                rl.tme         = true;
+                rl.tfx         = 1;
+                rl.ate_enabled = true;
+                rl.atst        = 5;   // GEQUAL
+                rl.aref        = 127;
+                rl.afail       = 1;   // FB_ONLY
+                rl.zmsk        = false;
+                rl.zte_enabled = true;
+                rl.ztst        = 2;   // GEQUAL
+                rl.abe_enabled = true;
+                rl.alpha_a     = 0;
+                rl.alpha_b     = 1;
+                rl.alpha_c     = 0;
+                rl.alpha_d     = 1;
+
+                auto check_fb_parity = [](const std::vector<uint32_t>& cf, const std::vector<uint32_t>& zf,
+                                          const std::vector<uint32_t>& cr, const std::vector<uint32_t>& zr) {
+                    CHECK_EQ(cf.size(), cr.size());
+                    CHECK_EQ(zf.size(), zr.size());
+                    int color_err = 0, alpha_err = 0, depth_err = 0;
+                    for (std::size_t i = 0; i < cf.size(); ++i) {
+                        if (zf[i] != zr[i]) ++depth_err;
+                        if (((cf[i] >> 24) & 0xFFu) != ((cr[i] >> 24) & 0xFFu)) ++alpha_err;
+                        for (uint32_t sh = 0u; sh < 24u; sh += 8u) {
+                            const int df = static_cast<int>((cf[i] >> sh) & 0xFFu) -
+                                           static_cast<int>((cr[i] >> sh) & 0xFFu);
+                            if (std::abs(df) > 1) ++color_err;
+                        }
+                    }
+                    CHECK_EQ(depth_err, 0);
+                    CHECK_EQ(alpha_err, 0);
+                    CHECK_EQ(color_err, 0);
+                };
+
+                // L.1: Grid 8x8 de 64 sprites disjuntos (y=[0,32)) + tristrip continua de 32 triangulos (y=[32,64))
+                auto submit_l1 = [&]() {
+                    for (uint32_t gy = 0u; gy < 8u; ++gy) {
+                        for (uint32_t gx = 0u; gx < 8u; ++gx) {
+                            const float x0 = static_cast<float>(gx * 8u);
+                            const float y0 = static_cast<float>(gy * 4u);
+                            const float z  = 1000.0f + static_cast<float>(gy * 8u + gx);
+                            renderer.submit_sprite(
+                                rl,
+                                make_uv_z(x0, y0, z, 0.0f, 0.0f, 0x80808080u),
+                                make_uv_z(x0 + 8.0f, y0 + 4.0f, z, 16.0f, 16.0f, 0x80808080u),
+                                0.0f, 0.0f, slot_mix, 0u, 0u, 16u, 16u);
+                        }
+                    }
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        const float x0 = static_cast<float>(k * 4u);
+                        const float x1 = static_cast<float>((k + 1u) * 4u);
+                        const float z  = 1200.0f + static_cast<float>(k);
+                        const auto t0 = make_uv_z(x0, 32.0f, z, 0.0f,  0.0f,  0x80808080u);
+                        const auto b0 = make_uv_z(x0, 64.0f, z, 0.0f,  16.0f, 0x80808080u);
+                        const auto t1 = make_uv_z(x1, 32.0f, z, 16.0f, 0.0f,  0x80808080u);
+                        const auto b1 = make_uv_z(x1, 64.0f, z, 16.0f, 16.0f, 0x80808080u);
+                        renderer.submit_triangle(rl, t0, b0, t1, 0.0f, 0.0f, slot_mix, 0u, 0u, 16u, 16u);
+                        renderer.submit_triangle(rl, t1, b0, b1, 0.0f, 0.0f, slot_mix, 0u, 0u, 16u, 16u);
+                    }
+                };
+
+                std::vector<uint32_t> l1_cr, l1_zr, l1_cf, l1_zf;
+                renderer.set_fast_rop_enabled(false);
+                CHECK_TRUE(renderer.clear_targets(0x55203040u, 500u));
+                renderer.begin_batch();
+                submit_l1();
+                CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(l1_cr, l1_zr));
+
+                renderer.set_fast_rop_enabled(true);
+                CHECK_TRUE(renderer.clear_targets(0x55203040u, 500u));
+                const uint64_t l1_f0  = renderer.telemetry().fast_rop_draws;
+                const uint64_t l1_r0  = renderer.telemetry().rov_fallback_draws;
+                const uint64_t l1_rp0 = renderer.telemetry().frame_render_passes;
+                renderer.begin_batch();
+                submit_l1();
+                CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(l1_cf, l1_zf));
+                // 64 sprites + 32 triangulos (192 sub-passes sem coalescencia) devem colapsar em 2 draws indiretos e 1 RP!
+                CHECK_EQ(renderer.telemetry().fast_rop_draws - l1_f0, 2u);
+                CHECK_EQ(renderer.telemetry().rov_fallback_draws, l1_r0);
+                CHECK_EQ(renderer.telemetry().frame_render_passes - l1_rp0, 1u);
+                check_fb_parity(l1_cf, l1_zf, l1_cr, l1_zr);
+
+                // L.2: Sobreposicao Near-then-Far e Far-then-Near (sprites e triangulos AFAIL=FB_ONLY)
+                auto submit_l2 = [&]() {
+                    // Quadrante superior esquerdo: Sprite Near (z=2000) com borda fail ATST, depois Far (z=1000) opaco
+                    renderer.submit_sprite(rl, make_uv_z(2, 2, 2000, 0, 0, 0x80808080u),
+                                           make_uv_z(30, 30, 2000, 16, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    renderer.submit_sprite(rl, make_uv_z(2, 2, 1000, 0, 0, 0x80808080u),
+                                           make_uv_z(30, 30, 1000, 7, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    // Quadrante superior direito: Sprite Far (z=1000) depois Near (z=2000)
+                    renderer.submit_sprite(rl, make_uv_z(34, 2, 1000, 0, 0, 0x80808080u),
+                                           make_uv_z(62, 30, 1000, 16, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    renderer.submit_sprite(rl, make_uv_z(34, 2, 2000, 16, 0, 0x80808080u),
+                                           make_uv_z(62, 30, 2000, 0, 16, 0x80808080u), 0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    // Metade inferior: Triangulos sobrepostos Near-then-Far (esq) e Far-then-Near (dir)
+                    renderer.submit_triangle(rl,
+                                             make_uv_z(4, 36, 2000, 0, 0, 0x80808080u),
+                                             make_uv_z(30, 36, 2000, 16, 0, 0x80808080u),
+                                             make_uv_z(17, 62, 2000, 16, 16, 0x80808080u),
+                                             0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    renderer.submit_triangle(rl,
+                                             make_uv_z(4, 62, 1000, 0, 0, 0x80808080u),
+                                             make_uv_z(30, 62, 1000, 7, 0, 0x80808080u),
+                                             make_uv_z(17, 36, 1000, 7, 16, 0x80808080u),
+                                             0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    renderer.submit_triangle(rl,
+                                             make_uv_z(36, 36, 1000, 0, 0, 0x80808080u),
+                                             make_uv_z(62, 36, 1000, 16, 0, 0x80808080u),
+                                             make_uv_z(49, 62, 1000, 16, 16, 0x80808080u),
+                                             0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                    renderer.submit_triangle(rl,
+                                             make_uv_z(36, 62, 2000, 16, 0, 0x80808080u),
+                                             make_uv_z(62, 62, 2000, 0, 0, 0x80808080u),
+                                             make_uv_z(49, 36, 2000, 0, 16, 0x80808080u),
+                                             0, 0, slot_mix, 0u, 0u, 16u, 16u);
+                };
+
+                std::vector<uint32_t> l2_cr, l2_zr, l2_cf, l2_zf;
+                renderer.set_fast_rop_enabled(false);
+                CHECK_TRUE(renderer.clear_targets(0x55203040u, 500u));
+                renderer.begin_batch();
+                submit_l2();
+                CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(l2_cr, l2_zr));
+
+                renderer.set_fast_rop_enabled(true);
+                CHECK_TRUE(renderer.clear_targets(0x55203040u, 500u));
+                const uint64_t l2_f0  = renderer.telemetry().fast_rop_draws;
+                const uint64_t l2_r0  = renderer.telemetry().rov_fallback_draws;
+                const uint64_t l2_rp0 = renderer.telemetry().frame_render_passes;
+                renderer.begin_batch();
+                submit_l2();
+                CHECK_TRUE(renderer.flush_and_wait() && renderer.readback_targets(l2_cf, l2_zf));
+                // Cada par sobreposto deve forcar flush entre si (>= 8 draws, todos em 1 RP, 0 ROV fallback)
+                CHECK_TRUE((renderer.telemetry().fast_rop_draws - l2_f0) >= 8u);
+                CHECK_EQ(renderer.telemetry().rov_fallback_draws, l2_r0);
+                CHECK_EQ(renderer.telemetry().frame_render_passes - l2_rp0, 1u);
+                check_fb_parity(l2_cf, l2_zf, l2_cr, l2_zr);
+            }
         }
     }
 
