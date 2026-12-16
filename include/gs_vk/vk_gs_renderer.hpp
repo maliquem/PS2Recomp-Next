@@ -7,6 +7,7 @@
 #include "gs_vk/vram_page_tracker.hpp"
 
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +61,8 @@ struct VkGsTelemetry {
     uint64_t fast_rop_draws         = 0;
     uint64_t rov_fallback_draws     = 0;
     uint64_t fast_rov_transitions   = 0;
+    uint64_t frame_render_passes    = 0;
+    uint64_t frame_segments         = 0;
 };
 
 // Montador de primitivas sem Geometry Shader (expande SPRITE e TRIANGLE_FAN no CPU/buffer)
@@ -140,6 +143,22 @@ public:
         bool            is_rebar   = false;
     };
 
+    struct PageMask {
+        uint64_t w[8]{};
+        void reset() noexcept { for (auto& v : w) v = 0u; }
+        void set(uint32_t page) noexcept { const uint32_t p = page & 0x1FFu; w[p >> 6] |= (1ULL << (p & 63u)); }
+        [[nodiscard]] bool any() const noexcept {
+            return (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0u;
+        }
+        [[nodiscard]] bool overlaps(const PageMask& o) const noexcept {
+            return ((w[0] & o.w[0]) | (w[1] & o.w[1]) | (w[2] & o.w[2]) | (w[3] & o.w[3]) |
+                    (w[4] & o.w[4]) | (w[5] & o.w[5]) | (w[6] & o.w[6]) | (w[7] & o.w[7])) != 0u;
+        }
+        void unite(const PageMask& o) noexcept {
+            for (int i = 0; i < 8; ++i) w[i] |= o.w[i];
+        }
+    };
+
     struct DirtyRect {
         uint32_t x0 = UINT32_MAX;
         uint32_t y0 = UINT32_MAX;
@@ -166,16 +185,20 @@ public:
         bool operator==(const FastDrawState&) const noexcept = default;
     };
 
-    struct SubBatch {
-        bool                           interlock   = false;
-        bool                           writes_z    = false;
-        FastDrawState                  fast{};
-        DirtyRect                      rov_sc_1x{}; // [x0,y0]-[x1,y1) em 1x para ROV com !zmsk (ou full)
-        bool                           rov_sc_full = false;
-        std::vector<GsIndirectDrawCmd> cmds;
+    struct PreambleOp {
+        enum class Kind : uint8_t { SwizzleUpload = 0, VramCopyLinear = 1, UnswizzleTex = 2 };
+        Kind            kind          = Kind::SwizzleUpload;
+        bool            dst_undefined = false;
+        PageMask        write_pages{};
+        PageMask        read_pages{};
+        uint32_t        dbp = 0, dbw = 0, dpsm = 0, dsax = 0, dsay = 0, rrw = 0, rrh = 0, src_word_ofs = 0;
+        VkDeviceSize    src_byte_ofs  = 0;
+        VkDeviceSize    dst_byte_ofs  = 0;
+        VkDeviceSize    copy_bytes    = 0;
+        VkImage         dst_img       = VK_NULL_HANDLE;
+        VkDescriptorSet unswz_set     = VK_NULL_HANDLE;
+        uint32_t        tbp0 = 0, tbw = 0, psm = 0, cbp = 0, cpsm = 0, csm = 0, csa = 0, tex_aem_ta = 0, w = 0, h = 0;
     };
-
-    static constexpr uint32_t kFramesInFlight = 2u;
 
     struct FbKey {
         uint32_t fbp = 0;
@@ -192,6 +215,28 @@ public:
         }
     };
 
+    struct BodyOp {
+        enum class Kind : uint8_t { Draw = 0, ClearFb = 1, HdCopy = 2, SelfRttCopy = 3, PrepareRtt = 4 };
+        Kind          kind        = Kind::Draw;
+        bool          interlock   = false;
+        bool          writes_z    = false;
+        bool          rov_sc_full = false;
+        bool          is_blit     = false;
+        FbKey         fb_key{UINT32_MAX, 0u, 0u};
+        FbKey         dst_fb_key{UINT32_MAX, 0u, 0u};
+        uint64_t      zb_key      = UINT64_MAX;
+        FastDrawState fast{};
+        DirtyRect     rov_sc_1x{};
+        uint32_t      first_cmd   = 0u;
+        uint32_t      cmd_count   = 0u;
+        uint32_t      clear_rgba  = 0u;
+        uint32_t      copy_first  = 0u;
+        uint32_t      copy_count  = 0u;
+        VkImageBlit   blit{};
+    };
+
+    static constexpr uint32_t kFramesInFlight = 2u;
+
 private:
     struct FrameSlot {
         VkCommandPool   cmd_pool    = VK_NULL_HANDLE;
@@ -207,10 +252,12 @@ private:
         VkDeviceSize    up_cursor   = 0;
         uint64_t        frame_draws = 0;
         uint64_t        frame_cmds  = 0;
-        uint64_t        frame_fast_draws = 0;
-        uint64_t        frame_rov_draws  = 0;
-        uint64_t        frame_transitions = 0;
-        VkImage         present_img  = VK_NULL_HANDLE;
+        uint64_t        frame_fast_draws    = 0;
+        uint64_t        frame_rov_draws     = 0;
+        uint64_t        frame_transitions   = 0;
+        uint64_t        frame_render_passes = 0;
+        uint64_t        frame_segments      = 0;
+        VkImage         present_img         = VK_NULL_HANDLE;
         VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
         VkImageView     present_view = VK_NULL_HANDLE;
         uint32_t        present_w    = 0;
@@ -251,9 +298,10 @@ private:
         VkImageLayout  color_layout     = VK_IMAGE_LAYOUT_UNDEFINED;
         uint32_t       bindless_tex_id  = 0;
         bool           initialized      = false;
-        bool           rtt_valid        = false;
-        bool           dirty_for_sample = false;
-        uint64_t       last_drawn_frame = 0;
+        bool           rtt_valid          = false;
+        bool           dirty_for_sample   = false;
+        bool           cpu_needs_rtt_prep = false;
+        uint64_t       last_drawn_frame   = 0;
     };
 
     struct RovPairKey {
@@ -270,16 +318,26 @@ private:
     };
 
     struct CachedTexture {
-        VkImage         img        = VK_NULL_HANDLE;
-        VkDeviceMemory  mem        = VK_NULL_HANDLE;
-        VkImageView     view       = VK_NULL_HANDLE;
-        VkDescriptorSet unswz_set  = VK_NULL_HANDLE;
-        uint32_t        width      = 0;
-        uint32_t        height     = 0;
-        uint32_t        slot       = 0;
-        uint64_t        vram_gen   = 0;
-        uint64_t        last_frame = 0;
+        VkImage         img             = VK_NULL_HANDLE;
+        VkDeviceMemory  mem             = VK_NULL_HANDLE;
+        VkImageView     view            = VK_NULL_HANDLE;
+        VkDescriptorSet unswz_set       = VK_NULL_HANDLE;
+        uint32_t        width           = 0;
+        uint32_t        height          = 0;
+        uint32_t        slot            = 0;
+        uint64_t        content_gen     = 0;
+        uint64_t        checked_gen     = 0;
+        uint64_t        used_in_segment = 0;
+        uint64_t        last_frame      = 0;
+        PageMask        pages{};
+        bool            initialized     = false;
     };
+
+    struct CachedTextureGroup {
+        std::vector<CachedTexture> versions;
+    };
+
+    static constexpr std::size_t kMaxCachedTextures = 2560u;
 
     VkGsRendererConfig       cfg_{};
     std::string              device_name_{};
@@ -300,6 +358,9 @@ private:
     uint32_t                 cur_frame_           = 0;
     uint64_t                 frame_counter_       = 1;
     uint64_t                 vram_generation_          = 1;
+    std::array<uint64_t, 512> page_gen_{};
+    uint64_t                 current_segment_id_       = 1;
+    std::size_t              total_cached_textures_    = 0;
     bool                     interlock_supported_      = false;
     bool                     dual_src_blend_supported_ = false;
     bool                     swapchain_enabled_        = false;
@@ -334,9 +395,11 @@ private:
     std::unordered_map<FbKey, HdFramebuffer, FbKeyHash>             fb_cache_{};
     std::unordered_map<uint64_t, ZbufTarget>                        zb_cache_{};
     std::unordered_map<RovPairKey, VkDescriptorSet, RovPairKeyHash> rov_pair_cache_{};
-    std::unordered_map<BindlessTextureKey, CachedTexture, BindlessTextureKeyHash> tex_cache_{};
+    std::unordered_map<BindlessTextureKey, CachedTextureGroup, BindlessTextureKeyHash> tex_cache_{};
     HdFramebuffer*           active_fb_       = nullptr;
     ZbufTarget*              active_zb_       = nullptr;
+    FbKey                    active_fb_key_{UINT32_MAX, 0u, 0u};
+    uint64_t                 active_zb_key_   = UINT64_MAX;
     VkDescriptorSet          active_rov_set_  = VK_NULL_HANDLE;
     uint32_t                 active_fb_w_1x_  = 640u;
     uint32_t                 active_fb_h_1x_  = 448u;
@@ -397,12 +460,17 @@ private:
     std::bitset<65536>                               col_alpha_gt128_{};
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_alpha_gt128_{};
 
-    // Estado CPU do batch atual
-    ps2::gs::VramBlockTracker     vram_tracker_{};
-    PrimitiveAssembler            assembler_{};
-    std::vector<GsPrimitiveState> states_{};
-    std::vector<SubBatch>         batches_{};
-    HlePostProcessShader*         hle_postfx_ = nullptr;
+    // Estado CPU do batch/segmento atual (Command Tape: Compute Preamble + Graphics Body)
+    ps2::gs::VramBlockTracker                 vram_tracker_{};
+    PrimitiveAssembler                        assembler_{};
+    std::vector<GsPrimitiveState>             states_{};
+    std::vector<PreambleOp>                   preamble_ops_{};
+    std::vector<BodyOp>                       body_ops_{};
+    std::vector<VkImageCopy>                  body_copies_{};
+    std::vector<VkDrawIndexedIndirectCommand> tape_cmds_{};
+    std::vector<VkImageMemoryBarrier2>        pre_img_barriers_{};
+    std::vector<VkImageMemoryBarrier2>        post_img_barriers_{};
+    HlePostProcessShader*                     hle_postfx_ = nullptr;
 
     [[nodiscard]] uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const noexcept;
     [[nodiscard]] bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -413,7 +481,18 @@ private:
     [[nodiscard]] bool create_targets() noexcept;
     [[nodiscard]] bool create_pipelines() noexcept;
     [[nodiscard]] bool ensure_frame_recording() noexcept;
-    [[nodiscard]] bool record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
+    [[nodiscard]] bool tape_empty() const noexcept { return preamble_ops_.empty() && body_ops_.empty(); }
+    void clear_tape() noexcept;
+    [[nodiscard]] bool record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
+    [[nodiscard]] bool flush_segment() noexcept;
+    void flush_and_submit_open_slot(bool wait_all_idle) noexcept;
+    void ensure_tape_ring_space(std::size_t extra_v, std::size_t extra_i,
+                                std::size_t extra_s, std::size_t extra_c) noexcept;
+    [[nodiscard]] bool create_cached_texture(uint32_t w, uint32_t h, const PageMask& pages,
+                                             CachedTexture& out) noexcept;
+    [[nodiscard]] bool is_texture_fresh(CachedTexture& ct) const noexcept;
+    [[nodiscard]] PageMask active_rt_page_mask() const noexcept;
+    void mark_pages_written(const PageMask& pages) noexcept;
     [[nodiscard]] VkDescriptorSet get_or_create_rov_set(VkImageView color_r32ui, VkImageView depth_r32ui) noexcept;
     [[nodiscard]] VkDescriptorSet allocate_z_sync_set(VkImageView depth_r32ui, VkImageView fast_depth_view) noexcept;
     [[nodiscard]] VkPipeline get_or_create_fast_pipeline(FastRopKey key) noexcept;

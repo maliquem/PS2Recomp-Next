@@ -648,6 +648,50 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
                 CHECK_TRUE(renderer.telemetry().rov_fallback_draws > r_b);
             }
         }
+
+        // Cenário H: Etapa 5.2 Command Tape + Pre-Batching Compute + Versionamento de CLUT no mesmo CBP
+        {
+            renderer.reset_hd_caches();
+            CHECK_TRUE(renderer.select_framebuffer(64u * 32u, 1u, 0x00u, 0u, 64u, 64u, 0x31u));
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80000000u));
+
+            // Textura PSMT8 16x16 cheia de indice 0 em tbp0=0x1000
+            std::vector<uint8_t> idx_tex(16u * 16u, 0u);
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x1000u, 2u, 0x13u, 0u, 0u, 16u, 16u, idx_tex.data(), idx_tex.size()));
+
+            // CLUT v1 em cbp=0x2000 (vermelho 0x800000FF)
+            std::vector<uint32_t> clut1(256u, 0x800000FFu);
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2000u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut1.data(), clut1.size() * 4u));
+            bool is_rtt = false;
+            const uint32_t slot1 = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            CHECK_TRUE(!is_rtt && slot1 != 0u);
+
+            ps2::gs_vk::GsContextRegs tr{};
+            tr.tme = true; tr.tfx = 1; // DECAL
+            renderer.submit_sprite(tr, make_v(0, 0, 100, 0x80808080u), make_v(32, 64, 100, 0x80808080u), 0, 0, slot1, 0, 0, 16, 16);
+
+            // Upload em pagina disjunta (0x2800) NAO deve invalidar slot1!
+            const uint64_t hits_before = renderer.telemetry().tex_cache_hits;
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2800u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut1.data(), clut1.size() * 4u));
+            const uint32_t slot1_again = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            CHECK_EQ(slot1_again, slot1);
+            CHECK_TRUE(renderer.telemetry().tex_cache_hits > hits_before);
+
+            // Sobrescreve CLUT v2 no MESMO cbp=0x2000 (verde 0x8000FF00) mid-frame -> deve versionar para slot2 != slot1 em 1 unico RP!
+            std::vector<uint32_t> clut2(256u, 0x8000FF00u);
+            CHECK_TRUE(renderer.upload_vram_swizzled(0x2000u, 1u, 0x00u, 0u, 0u, 16u, 16u, clut2.data(), clut2.size() * 4u));
+            const uint32_t slot2 = renderer.resolve_texture(0x1000u, 2u, 0x13u, 0x2000u, 0x00u, 0u, 0u, 0u, 16u, 16u, is_rtt);
+            CHECK_TRUE(slot2 != 0u && slot2 != slot1);
+            renderer.submit_sprite(tr, make_v(32, 0, 100, 0x80808080u), make_v(64, 64, 100, 0x80808080u), 0, 0, slot2, 0, 0, 16, 16);
+
+            VkImage p_img = VK_NULL_HANDLE;
+            VkImageView p_view = VK_NULL_HANDLE;
+            uint32_t pw = 0u, ph = 0u;
+            CHECK_TRUE(renderer.prepare_present_frame(64u * 32u, 1u, 0x00u, 64u, 64u, p_img, p_view, pw, ph));
+            CHECK_EQ(renderer.telemetry().frame_segments, 1u);
+            CHECK_EQ(renderer.telemetry().frame_render_passes, 1u);
+            renderer.wait_idle();
+        }
     }
 
     CHECK_EQ(renderer.validation_error_count(), 0u);
