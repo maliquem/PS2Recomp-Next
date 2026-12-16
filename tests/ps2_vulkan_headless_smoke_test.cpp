@@ -27,12 +27,15 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -821,6 +824,50 @@ int main() {
         CHECK_TRUE(q.try_pop(a) && q.try_pop(b));
         CHECK_EQ(a, 100u);
         CHECK_EQ(b, 200u);
+
+        // Stress multi-thread de wakeup Dekker (zero lost wakeups) com rajadas 1..17
+        ps2::runtime::SpscRingQueue<uint32_t, 256u> mq;
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        constexpr uint32_t kTotal = 20000u;
+        uint64_t sum = 0u;
+        uint32_t count = 0u;
+        std::thread consumer([&] {
+            for (;;) {
+                uint32_t v = 0u;
+                while (mq.try_pop(v)) { sum += v; ++count; }
+                if (done.load(std::memory_order_acquire) && mq.empty()) break;
+                std::unique_lock<std::mutex> lk(mtx);
+                mq.set_consumer_sleeping(true);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (mq.empty() && !done.load(std::memory_order_acquire)) {
+                    cv.wait(lk, [&] { return !mq.empty() || done.load(std::memory_order_acquire); });
+                }
+                mq.set_consumer_sleeping(false);
+            }
+        });
+        auto wake = [&] {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (mq.consumer_sleeping()) { std::lock_guard<std::mutex> lk(mtx); cv.notify_one(); }
+        };
+        uint32_t next = 1u;
+        while (next <= kTotal) {
+            const uint32_t burst = std::min<uint32_t>((next % 17u) + 1u, kTotal - next + 1u);
+            for (uint32_t i = 0u; i < burst; ++i) {
+                while (!mq.try_push_staged(next)) {
+                    if (mq.publish() > 0u) wake();
+                    std::this_thread::yield();
+                }
+                ++next;
+            }
+            if (mq.publish() > 0u) wake();
+        }
+        done.store(true, std::memory_order_release);
+        wake();
+        consumer.join();
+        CHECK_EQ(count, kTotal);
+        CHECK_EQ(sum, static_cast<uint64_t>(kTotal) * (kTotal + 1u) / 2u);
     }
 
 #if PS2_HAS_VULKAN_HEADERS
