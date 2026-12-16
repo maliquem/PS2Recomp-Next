@@ -287,7 +287,7 @@ private:
     std::unordered_map<FbKey, HdFramebuffer, FbKeyHash>             fb_cache_{};
     std::unordered_map<uint64_t, ZbufTarget>                        zb_cache_{};
     std::unordered_map<RovPairKey, VkDescriptorSet, RovPairKeyHash> rov_pair_cache_{};
-    std::unordered_map<uint64_t, CachedTexture>                     tex_cache_{};
+    std::unordered_map<BindlessTextureKey, CachedTexture, BindlessTextureKeyHash> tex_cache_{};
     HdFramebuffer*           active_fb_       = nullptr;
     ZbufTarget*              active_zb_       = nullptr;
     VkDescriptorSet          active_rov_set_  = VK_NULL_HANDLE;
@@ -299,6 +299,12 @@ private:
     VkDeviceMemory           fallback_tex_mem_  = VK_NULL_HANDLE;
     VkImageView              fallback_tex_view_ = VK_NULL_HANDLE;
     uint32_t                 fallback_tex_slot_ = 0u;
+    VkImage                  self_rtt_img_    = VK_NULL_HANDLE;
+    VkDeviceMemory           self_rtt_mem_    = VK_NULL_HANDLE;
+    VkImageView              self_rtt_view_   = VK_NULL_HANDLE;
+    uint32_t                 self_rtt_slot_   = 0u;
+    uint32_t                 self_rtt_w_      = 0u;
+    uint32_t                 self_rtt_h_      = 0u;
 
     // Bindless table (Set 0) e Rov targets descriptor set (Set 1)
     VkBindlessTable          bindless_{};

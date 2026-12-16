@@ -203,9 +203,10 @@ void main() {
         uint word_idx = addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, pc.dpsm == 0x31u);
         atomicAnd(vram_u32[word_idx], 0xFF000000u);
         atomicOr(vram_u32[word_idx], rgb24);
-    } else if (pc.dpsm == 0x02u || pc.dpsm == 0x0Au) { // PSMCT16 / PSMCT16S (swizzle exato)
+    } else if (pc.dpsm == 0x02u || pc.dpsm == 0x0Au || pc.dpsm == 0x32u || pc.dpsm == 0x3Au) { // PSMCT16 / 16S / PSMZ16 / 16S
         uint px16 = read_src_u16(linear_px);
-        uint byte_addr = addr_psmct16_byte(pc.dbp, pc.dbw, dst_x, dst_y, pc.dpsm == 0x0Au);
+        bool is_s = (pc.dpsm == 0x0Au || pc.dpsm == 0x3Au);
+        uint byte_addr = addr_psmct16_byte(pc.dbp, pc.dbw, dst_x, dst_y, is_s);
         uint word_idx  = (byte_addr >> 2) & 0xFFFFFu;
         uint shift     = (byte_addr & 2u) * 8u;
         atomicAnd(vram_u32[word_idx], ~(0xFFFFu << shift));
@@ -219,6 +220,13 @@ void main() {
         uint word_idx = addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, false);
         atomicAnd(vram_u32[word_idx], 0x00FFFFFFu);
         atomicOr(vram_u32[word_idx], idx8 << 24);
+    } else if (pc.dpsm == 0x24u || pc.dpsm == 0x2Cu) { // PSMT4HL (bits 24..27) / PSMT4HH (bits 28..31)
+        uint src_byte = read_src_u8(linear_px >> 1);
+        uint nib      = (linear_px & 1u) != 0u ? ((src_byte >> 4) & 0xFu) : (src_byte & 0xFu);
+        uint word_idx = addr_psmct32_word(pc.dbp, pc.dbw, dst_x, dst_y, false);
+        uint shift    = (pc.dpsm == 0x2Cu) ? 28u : 24u;
+        atomicAnd(vram_u32[word_idx], ~(0xFu << shift));
+        atomicOr(vram_u32[word_idx], nib << shift);
     } else if (pc.dpsm == 0x14u) { // PSMT4 (4 bpp swizzle exato 128x128)
         uint src_byte = read_src_u8(linear_px >> 1);
         uint nib      = (linear_px & 1u) != 0u ? ((src_byte >> 4) & 0xFu) : (src_byte & 0xFu);

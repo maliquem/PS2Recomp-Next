@@ -69,10 +69,10 @@ private:
     VkDescriptorSet       descriptor_set_ = VK_NULL_HANDLE;
     std::array<VkSampler, kMaxSamplers> samplers_{};
     std::vector<uint32_t> free_slots_{};
-    uint32_t              next_slot_      = 0;
-    std::unordered_map<BindlessTextureKey, uint32_t, BindlessTextureKeyHash> cache_{};
+    uint32_t              next_slot_      = 1u; // Slot 0 reservado exclusivamente para fallback_tex_slot_
 
 public:
+    static constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
     [[nodiscard]] bool init(VkDevice device) noexcept {
         device_ = device;
 
@@ -192,9 +192,8 @@ public:
             layout_ = VK_NULL_HANDLE;
         }
         descriptor_set_ = VK_NULL_HANDLE;
-        cache_.clear();
         free_slots_.clear();
-        next_slot_ = 0;
+        next_slot_ = 1u;
         device_ = VK_NULL_HANDLE;
     }
 
@@ -207,17 +206,13 @@ public:
         if (next_slot_ < kMaxTextures) {
             return next_slot_++;
         }
-        return 0u;
+        return kInvalidSlot;
     }
 
     void release_texture_slot(uint32_t slot) {
-        if (slot < kMaxTextures) {
+        if (slot > 0u && slot < kMaxTextures) {
             free_slots_.push_back(slot);
         }
-    }
-
-    void clear_cache() noexcept {
-        cache_.clear();
     }
 
     void update_texture_view(uint32_t slot, VkImageView view,
@@ -236,17 +231,6 @@ public:
         write.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         write.pImageInfo      = &img_info;
         vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
-    }
-
-    [[nodiscard]] bool find_cached(const BindlessTextureKey& key, uint32_t& out_slot) const noexcept {
-        const auto it = cache_.find(key);
-        if (it == cache_.end()) return false;
-        out_slot = it->second;
-        return true;
-    }
-
-    void cache_slot(const BindlessTextureKey& key, uint32_t slot) {
-        cache_[key] = slot;
     }
 
     [[nodiscard]] VkDescriptorSetLayout layout() const noexcept { return layout_; }
