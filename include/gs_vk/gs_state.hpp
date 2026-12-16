@@ -340,4 +340,83 @@ struct GsRegisterFile {
     return false;
 }
 
+enum class FastRopBlendMode : uint8_t {
+    Opaque      = 0u, // ABE=0 (ou blend desabilitado)
+    Alpha       = 1u, // (Cs - Cd) * C + Cd, C <= 0x80 (Dual-Source SRC1_COLOR / ONE_MINUS_SRC1_COLOR)
+    Additive    = 2u, // (Cs - 0) * C + Cd, C in 0..0xFF (pre-multiplicado >> 7 em out_color)
+    Subtractive = 3u, // (0 - Cs) * C + Cd, C in 0..0xFF (pre-multiplicado em out_color, REVERSE_SUBTRACT)
+};
+
+struct FastRopKey {
+    uint8_t blend_mode = 0u; // FastRopBlendMode (0..3)
+    uint8_t write_mask = 0u; // 0=RGBA, 1=RGB, 2=A, 3=None
+    uint8_t early_z    = 0u; // 1 quando ATE==0 || ATST==ALWAYS (zero discard)
+
+    [[nodiscard]] constexpr uint32_t index() const noexcept {
+        return (static_cast<uint32_t>(blend_mode & 3u) << 3) |
+               (static_cast<uint32_t>(write_mask & 3u) << 1) |
+               static_cast<uint32_t>(early_z & 1u);
+    }
+    [[nodiscard]] constexpr bool operator==(const FastRopKey& o) const noexcept = default;
+};
+
+static constexpr uint32_t kFastRopPipelineCount = 32u;
+
+// Predicado estrito da Etapa 5.1 para roteamento Fast-Path Hardware ROP vs ROV (FragmentShaderPixelInterlockEXT).
+// Mantem requires_interlock_pipeline() inalterado para o contrato de ps2_phase5_tests.cpp.
+[[nodiscard]] constexpr bool can_use_hardware_rop_fast_path(
+    const GsContextRegs& r,
+    uint32_t zpsm,
+    bool dual_src_blend_supported,
+    bool src_alpha_le_128,
+    FastRopKey& out_key) noexcept
+{
+    if (r.date_enabled || r.pabe_enabled) return false;
+    // AFAIL != KEEP (FB_ONLY / ZB_ONLY / RGB_ONLY) exige escrita parcial de Cor/Z no ROV
+    if (r.ate_enabled && r.atst != 1u && r.afail != 0u) return false;
+
+    uint8_t wmask = 0u;
+    switch (r.fb_mask) {
+        case 0x00000000u: wmask = 0u; break; // R|G|B|A
+        case 0xFF000000u: wmask = 1u; break; // R|G|B
+        case 0x00FFFFFFu: wmask = 2u; break; // A
+        case 0xFFFFFFFFu: wmask = 3u; break; // 0
+        default:          return false;      // Mascara parcial de bits permanece no ROV
+    }
+
+    // PSMZ24 (0x31), PSMZ16 (0x32), PSMZ16S (0x3A) cabem bit-exact na mantissa de 24 bits de D32_SFLOAT
+    const uint32_t zp = zpsm & 0x3Fu;
+    if (zp != 0x31u && zp != 0x32u && zp != 0x3Au) return false;
+
+    FastRopBlendMode bmode = FastRopBlendMode::Opaque;
+    if (r.abe_enabled) {
+        if (!dual_src_blend_supported || !r.colclamp_enabled) return false;
+        if (r.alpha_c != 0u && r.alpha_c != 2u) return false; // Ad (1) ou reservado (3) -> ROV
+
+        if (r.alpha_a == 0u && r.alpha_b == 1u && r.alpha_d == 1u) {
+            if (r.alpha_c == 2u) {
+                if (r.alpha_fix > 0x80u) return false;
+            } else {
+                const bool ate_caps_alpha =
+                    r.ate_enabled &&
+                    ((r.atst == 2u && r.aref <= 0x81u) ||
+                     ((r.atst == 3u || r.atst == 4u) && r.aref <= 0x80u));
+                if (!src_alpha_le_128 && !ate_caps_alpha) return false;
+            }
+            bmode = FastRopBlendMode::Alpha;
+        } else if (r.alpha_a == 0u && r.alpha_b == 2u && r.alpha_d == 1u) {
+            bmode = FastRopBlendMode::Additive;
+        } else if (r.alpha_a == 2u && r.alpha_b == 0u && r.alpha_d == 1u) {
+            bmode = FastRopBlendMode::Subtractive;
+        } else {
+            return false;
+        }
+    }
+
+    out_key.blend_mode = static_cast<uint8_t>(bmode);
+    out_key.write_mask = wmask;
+    out_key.early_z    = (!r.ate_enabled || r.atst == 1u) ? 1u : 0u;
+    return true;
+}
+
 } // namespace ps2::gs_vk

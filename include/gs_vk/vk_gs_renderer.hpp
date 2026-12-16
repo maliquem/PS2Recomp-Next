@@ -7,6 +7,7 @@
 #include "gs_vk/vram_page_tracker.hpp"
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -40,6 +41,7 @@ struct VkGsRendererConfig {
     bool                     enable_validation        = false;
     bool                     headless                 = true;
     bool                     enable_swapchain         = false;
+    bool                     enable_fast_rop          = true;
     std::vector<std::string> host_instance_extensions{};
     std::string              shader_dir{};
 };
@@ -55,6 +57,9 @@ struct VkGsTelemetry {
     uint64_t rtt_hits               = 0;
     uint64_t tex_cache_hits         = 0;
     uint64_t tex_cache_misses       = 0;
+    uint64_t fast_rop_draws         = 0;
+    uint64_t rov_fallback_draws     = 0;
+    uint64_t fast_rov_transitions   = 0;
 };
 
 // Montador de primitivas sem Geometry Shader (expande SPRITE e TRIANGLE_FAN no CPU/buffer)
@@ -135,8 +140,38 @@ public:
         bool            is_rebar   = false;
     };
 
+    struct DirtyRect {
+        uint32_t x0 = UINT32_MAX;
+        uint32_t y0 = UINT32_MAX;
+        uint32_t x1 = 0u;
+        uint32_t y1 = 0u;
+        [[nodiscard]] bool empty() const noexcept { return x0 >= x1 || y0 >= y1; }
+        void reset() noexcept { x0 = y0 = UINT32_MAX; x1 = y1 = 0u; }
+        void unite(uint32_t ax0, uint32_t ay0, uint32_t ax1, uint32_t ay1) noexcept {
+            if (ax0 >= ax1 || ay0 >= ay1) return;
+            if (ax0 < x0) x0 = ax0;
+            if (ay0 < y0) y0 = ay0;
+            if (ax1 > x1) x1 = ax1;
+            if (ay1 > y1) y1 = ay1;
+        }
+    };
+
+    struct FastDrawState {
+        FastRopKey pipe_key{};
+        bool       depth_test  = false;
+        bool       depth_write = false;
+        uint8_t    depth_op    = 1u; // 0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER
+        uint32_t   scissor_x   = 0u;
+        uint32_t   scissor_y   = 0u;
+        bool operator==(const FastDrawState&) const noexcept = default;
+    };
+
     struct SubBatch {
-        bool                          interlock = false;
+        bool                           interlock   = false;
+        bool                           writes_z    = false;
+        FastDrawState                  fast{};
+        DirtyRect                      rov_sc_1x{}; // [x0,y0]-[x1,y1) em 1x para ROV com !zmsk (ou full)
+        bool                           rov_sc_full = false;
         std::vector<GsIndirectDrawCmd> cmds;
     };
 
@@ -172,6 +207,9 @@ private:
         VkDeviceSize    up_cursor   = 0;
         uint64_t        frame_draws = 0;
         uint64_t        frame_cmds  = 0;
+        uint64_t        frame_fast_draws = 0;
+        uint64_t        frame_rov_draws  = 0;
+        uint64_t        frame_transitions = 0;
         VkImage         present_img  = VK_NULL_HANDLE;
         VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
         VkImageView     present_view = VK_NULL_HANDLE;
@@ -181,17 +219,23 @@ private:
     };
 
     struct ZbufTarget {
-        uint32_t       zbp             = 0;
-        uint32_t       hd_width        = 0;
-        uint32_t       hd_height       = 0;
-        VkImage        depth_img       = VK_NULL_HANDLE;
-        VkDeviceMemory depth_mem       = VK_NULL_HANDLE;
-        VkImageView    depth_view_r32ui = VK_NULL_HANDLE;
-        VkImage        fast_depth_img  = VK_NULL_HANDLE;
-        VkDeviceMemory fast_depth_mem  = VK_NULL_HANDLE;
-        VkImageView    fast_depth_view = VK_NULL_HANDLE;
-        bool           initialized     = false;
-        bool           fast_depth_dirty = true;
+        uint32_t        zbp                    = 0;
+        uint32_t        hd_width               = 0;
+        uint32_t        hd_height              = 0;
+        VkImage         depth_img              = VK_NULL_HANDLE;
+        VkDeviceMemory  depth_mem              = VK_NULL_HANDLE;
+        VkImageView     depth_view_r32ui       = VK_NULL_HANDLE;
+        VkImage         fast_depth_img         = VK_NULL_HANDLE;
+        VkDeviceMemory  fast_depth_mem         = VK_NULL_HANDLE;
+        VkImageView     fast_depth_view        = VK_NULL_HANDLE;
+        VkDescriptorSet z_sync_set             = VK_NULL_HANDLE;
+        VkImageLayout   fast_depth_layout      = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool            initialized            = false;
+        bool            fast_depth_needs_clear = true;
+        bool            fast_depth_dirty       = false;
+        bool            rov_depth_dirty        = false;
+        DirtyRect       rov_dirty_rect{};
+        DirtyRect       fast_dirty_rect{};
     };
 
     struct HdFramebuffer {
@@ -204,9 +248,11 @@ private:
         VkDeviceMemory color_mem        = VK_NULL_HANDLE;
         VkImageView    color_view_unorm = VK_NULL_HANDLE;
         VkImageView    color_view_r32ui = VK_NULL_HANDLE;
+        VkImageLayout  color_layout     = VK_IMAGE_LAYOUT_UNDEFINED;
         uint32_t       bindless_tex_id  = 0;
         bool           initialized      = false;
         bool           rtt_valid        = false;
+        bool           dirty_for_sample = false;
         uint64_t       last_drawn_frame = 0;
     };
 
@@ -253,10 +299,11 @@ private:
     std::array<FrameSlot, kFramesInFlight> frames_{};
     uint32_t                 cur_frame_           = 0;
     uint64_t                 frame_counter_       = 1;
-    uint64_t                 vram_generation_     = 1;
-    bool                     interlock_supported_ = false;
-    bool                     swapchain_enabled_   = false;
-    uint32_t                 validation_errors_   = 0;
+    uint64_t                 vram_generation_          = 1;
+    bool                     interlock_supported_      = false;
+    bool                     dual_src_blend_supported_ = false;
+    bool                     swapchain_enabled_        = false;
+    uint32_t                 validation_errors_        = 0;
     VkGsTelemetry            telemetry_{};
 
     // VRAM canônica de 4 MiB + Staging upload
@@ -295,6 +342,7 @@ private:
     uint32_t                 active_fb_h_1x_  = 448u;
     uint32_t                 active_fb_hd_w_  = 640u;
     uint32_t                 active_fb_hd_h_  = 448u;
+    uint32_t                 active_zpsm_     = 0x31u;
     VkImage                  fallback_tex_img_  = VK_NULL_HANDLE;
     VkDeviceMemory           fallback_tex_mem_  = VK_NULL_HANDLE;
     VkImageView              fallback_tex_view_ = VK_NULL_HANDLE;
@@ -317,18 +365,37 @@ private:
     VkDescriptorSetLayout    unswizzle_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool         compute_pool_         = VK_NULL_HANDLE;
     VkDescriptorPool         tex_unswz_pool_       = VK_NULL_HANDLE;
-    VkDescriptorSet          upload_set_           = VK_NULL_HANDLE;
-    VkDescriptorSet          unswizzle_set_        = VK_NULL_HANDLE;
-    bool                     fast_depth_dirty_     = true;
+    VkDescriptorSet          upload_set_             = VK_NULL_HANDLE;
+    VkDescriptorSet          unswizzle_set_          = VK_NULL_HANDLE;
+    VkDescriptorSetLayout    z_sync_set_layout_      = VK_NULL_HANDLE;
+    VkDescriptorPool         z_sync_pool_            = VK_NULL_HANDLE;
+    VkDescriptorSet          z_sync_set_             = VK_NULL_HANDLE;
+    VkImageLayout            color_layout_           = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout            fast_depth_layout_      = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool                     fast_depth_needs_clear_ = true;
+    bool                     fast_depth_dirty_       = false;
+    bool                     rov_depth_dirty_        = false;
+    DirtyRect                rov_dirty_rect_{};
+    DirtyRect                fast_dirty_rect_{};
 
-    // Pipelines e layouts
+    // Pipelines e layouts (32 variantes Fast-Path criadas sob demanda + Z-sync D32<->R32)
+    VkShaderModule           vert_mod_               = VK_NULL_HANDLE;
+    VkShaderModule           fast_frag_mod_          = VK_NULL_HANDLE;
+    VkShaderModule           fast_earlyz_frag_mod_   = VK_NULL_HANDLE;
     VkPipelineLayout         gfx_pipe_layout_        = VK_NULL_HANDLE;
-    VkPipeline               fast_pipeline_          = VK_NULL_HANDLE;
+    std::array<VkPipeline, kFastRopPipelineCount> fast_pipelines_{};
     VkPipeline               interlock_pipeline_     = VK_NULL_HANDLE;
+    VkPipelineLayout         z_sync_pipe_layout_     = VK_NULL_HANDLE;
+    VkPipeline               z_d32_to_r32_pipe_      = VK_NULL_HANDLE;
+    VkPipeline               z_r32_to_d32_pipe_      = VK_NULL_HANDLE;
     VkPipelineLayout         swizzle_pipe_layout_    = VK_NULL_HANDLE;
     VkPipeline               swizzle_upload_pipe_    = VK_NULL_HANDLE;
     VkPipelineLayout         unswizzle_pipe_layout_  = VK_NULL_HANDLE;
     VkPipeline               unswizzle_clut_pipe_    = VK_NULL_HANDLE;
+
+    // Rastreio conservador de alpha > 0x80 por coluna de 64 B (65536 colunas = 8 KiB) e por slot bindless
+    std::bitset<65536>                               col_alpha_gt128_{};
+    std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_alpha_gt128_{};
 
     // Estado CPU do batch atual
     ps2::gs::VramBlockTracker     vram_tracker_{};
@@ -348,6 +415,22 @@ private:
     [[nodiscard]] bool ensure_frame_recording() noexcept;
     [[nodiscard]] bool record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
     [[nodiscard]] VkDescriptorSet get_or_create_rov_set(VkImageView color_r32ui, VkImageView depth_r32ui) noexcept;
+    [[nodiscard]] VkDescriptorSet allocate_z_sync_set(VkImageView depth_r32ui, VkImageView fast_depth_view) noexcept;
+    [[nodiscard]] VkPipeline get_or_create_fast_pipeline(FastRopKey key) noexcept;
+    bool sync_z_d32_to_r32(VkCommandBuffer cmd, VkImage depth_img, VkImage fast_depth_img,
+                           VkImageLayout& fast_depth_layout, VkDescriptorSet z_sync_set,
+                           const DirtyRect& rect, uint32_t rt_w, uint32_t rt_h) noexcept;
+    void submit_indexed(const GsContextRegs& regs, uint32_t first_idx, uint32_t idx_count,
+                        uint32_t max_vertex_alpha, float xyoff_x, float xyoff_y,
+                        uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
+                        uint32_t tex_w, uint32_t tex_h);
+    [[nodiscard]] bool texture_may_have_alpha_gt128(uint32_t tbp0, uint32_t tbw, uint32_t psm,
+                                                    uint32_t cbp, uint32_t cpsm, uint32_t csm,
+                                                    uint32_t csa, uint32_t tex_aem_ta,
+                                                    uint32_t w, uint32_t h) const noexcept;
+    void update_alpha_gt128_on_upload(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+                                      uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                      const void* src_bytes, std::size_t byte_len) noexcept;
     [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
     void destroy_hd_caches(bool destroy_present = true) noexcept;
     void destroy_tex_cache() noexcept;
@@ -364,6 +447,9 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] bool supports_fragment_interlock() const noexcept { return interlock_supported_; }
+    [[nodiscard]] bool supports_dual_src_blend() const noexcept { return dual_src_blend_supported_; }
+    [[nodiscard]] bool fast_rop_enabled() const noexcept { return cfg_.enable_fast_rop; }
+    void set_fast_rop_enabled(bool enabled) noexcept { cfg_.enable_fast_rop = enabled; }
     [[nodiscard]] bool swapchain_enabled() const noexcept { return swapchain_enabled_; }
     [[nodiscard]] uint32_t validation_error_count() const noexcept { return validation_errors_; }
     void increment_validation_error() noexcept { ++validation_errors_; }
@@ -414,7 +500,7 @@ public:
     // Runtime contínuo: cache multi-FB HD por (FBP, FBW, PSM) + resolução RTT 6x HD / textura VRAM
     [[nodiscard]] bool select_framebuffer(
         uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t zbp,
-        uint32_t width_1x, uint32_t height_1x);
+        uint32_t width_1x, uint32_t height_1x, uint32_t zpsm = 0x31u);
     [[nodiscard]] bool clear_active_framebuffer(uint32_t clear_rgba_u32);
     [[nodiscard]] uint32_t resolve_texture(
         uint32_t tbp0, uint32_t tbw, uint32_t psm,

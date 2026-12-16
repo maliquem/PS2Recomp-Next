@@ -142,7 +142,11 @@ set(PS2_CANONICAL_SHADERS
     "src/gs_vk/shaders/gs_unswizzle_clut.comp"
     "src/gs_vk/shaders/gs_uber.vert"
     "src/gs_vk/shaders/gs_fast.frag"
+    "src/gs_vk/shaders/gs_fast_earlyz.frag"
     "src/gs_vk/shaders/gs_interlock_rov.frag"
+    "src/gs_vk/shaders/gs_z_d32_to_r32.comp"
+    "src/gs_vk/shaders/gs_z_r32_to_d32.vert"
+    "src/gs_vk/shaders/gs_z_r32_to_d32.frag"
 )
 
 set(_PS2_COMPILED_SPV_FILES "")

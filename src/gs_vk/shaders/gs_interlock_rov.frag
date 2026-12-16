@@ -198,7 +198,8 @@ void main() {
     }
 
     const ivec2 px_coord = ivec2(gl_FragCoord.xy);
-    const uint  z_src    = uint(clamp(v_depth_f32 + 0.5, 0.0, 4294967295.0));
+    // Usa round() em vez de floor(x+0.5): acima de 2^23 (ULP=1), odd+0.5f arredondaria para cima em IEEE-754!
+    const uint  z_src    = uint(clamp(round(v_depth_f32), 0.0, 4294967295.0));
 
     // ================= REGIÃO CRÍTICA POR PIXEL (ROV / INTERLOCK) =================
     beginInvocationInterlockARB();

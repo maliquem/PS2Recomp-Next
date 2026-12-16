@@ -57,7 +57,8 @@ void main() {
     }
 
     vec2 ndc_xy = (fb_px * st.rt_inv_size) * 2.0 - 1.0;
-    float norm_z = clamp(in_pos_z * (1.0 / 4294967295.0), 0.0, 1.0);
+    // PSMZ24/16/16S ([0..16777215]) cabem bit-exact na mantissa de 24 bits de D32_SFLOAT via exp2(-24.0)
+    float norm_z = clamp(in_pos_z * (1.0 / 16777216.0), 0.0, 1.0);
 
     gl_Position = vec4(ndc_xy, norm_z, 1.0);
 

@@ -1,0 +1,22 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Sincroniza regiao dirty de D32_SFLOAT (Fast-Path) -> R32_UINT (ROV) em transicao Fast->ROV ou readback.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) writeonly uniform uimage2D u_DepthR32;
+layout(set = 0, binding = 1) uniform texture2D u_FastDepth;
+
+layout(push_constant, scalar) uniform ZSyncPC {
+    uvec4 rect; // x0, y0, width, height
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.rect.z || gid.y >= pc.rect.w) return;
+    ivec2 px = ivec2(pc.rect.xy + gid);
+    float d = texelFetch(u_FastDepth, px, 0).r;
+    uint z = uint(clamp(round(d * 16777216.0), 0.0, 16777215.0));
+    imageStore(u_DepthR32, px, uvec4(z, 0u, 0u, 0u));
+}

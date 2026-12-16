@@ -516,6 +516,81 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             trk.record_draw({}, {}, rt_range);
             CHECK_TRUE(!trk.check_draw_hazard(tex_clamp, {}, rt_range));
         }
+
+        // Cenário G: Etapa 5.1 Fast-Path Hardware ROP (Dual-Source Blend + D32_SFLOAT <-> R32_UINT Z-sync + FBMSK)
+        if (renderer.supports_dual_src_blend()) {
+            const uint64_t fast_before = renderer.telemetry().fast_rop_draws;
+            const uint64_t trans_before = renderer.telemetry().fast_rov_transitions;
+            CHECK_TRUE(renderer.clear_targets(0x00000000u, 0u));
+            renderer.begin_batch();
+
+            // 1) Fast-Path opaco (Z=12345678 < 2^24, bit-exact em D32_SFLOAT exp2(-24), FBA=1)
+            ps2::gs_vk::GsContextRegs base{};
+            base.fba_enabled = true;
+            renderer.submit_sprite(base, make_v(0.0f, 0.0f, 12345678.0f, 0x20646464u),
+                                   make_v(64.0f, 64.0f, 12345678.0f, 0x20646464u), 0.0f, 0.0f);
+
+            // 2) Fast-Path Dual-Source Alpha padrao (A=0,B=1,C=As=0x40,D=1) com FBMSK=0xFF000000 (preserva alpha 0xA0)
+            //    Cs=200, Cd=100, C=64 -> 150
+            ps2::gs_vk::GsContextRegs alpha_std{};
+            alpha_std.abe_enabled = true;
+            alpha_std.alpha_a = 0; alpha_std.alpha_b = 1; alpha_std.alpha_c = 0; alpha_std.alpha_d = 1;
+            alpha_std.fb_mask = 0xFF000000u;
+            alpha_std.zmsk = true;
+            renderer.submit_sprite(alpha_std, make_v(0.0f, 0.0f, 12345678.0f, 0x40C8C8C8u),
+                                   make_v(64.0f, 64.0f, 12345678.0f, 0x40C8C8C8u), 0.0f, 0.0f);
+
+            // 3) Fast-Path Aditivo com C=0xFF (overbright 1.992x): Cs=100, C=255 -> (25500>>7)=199; 150+199=349->255
+            ps2::gs_vk::GsContextRegs add_ob{};
+            add_ob.abe_enabled = true;
+            add_ob.alpha_a = 0; add_ob.alpha_b = 2; add_ob.alpha_c = 2; add_ob.alpha_d = 1; add_ob.alpha_fix = 0xFFu;
+            add_ob.fb_mask = 0xFF000000u;
+            add_ob.zmsk = true;
+            renderer.submit_sprite(add_ob, make_v(0.0f, 0.0f, 12345678.0f, 0x80000064u),
+                                   make_v(64.0f, 64.0f, 12345678.0f, 0x80000064u), 0.0f, 0.0f);
+
+            // 4) Fast-Path Subtrativo com C=0xFF: Cs=50, (-12750>>7)=-100; G=150-100=50
+            ps2::gs_vk::GsContextRegs sub_ob{};
+            sub_ob.abe_enabled = true;
+            sub_ob.alpha_a = 2; sub_ob.alpha_b = 0; sub_ob.alpha_c = 2; sub_ob.alpha_d = 1; sub_ob.alpha_fix = 0xFFu;
+            sub_ob.fb_mask = 0xFF000000u;
+            sub_ob.zmsk = true;
+            renderer.submit_sprite(sub_ob, make_v(0.0f, 0.0f, 12345678.0f, 0x80003200u),
+                                   make_v(64.0f, 64.0f, 12345678.0f, 0x80003200u), 0.0f, 0.0f);
+
+            // 5) Transicao real Fast->ROV (DATE=1, DATM=1): testa Z=12345677 (1 unidade menor -> rejeitado!)
+            ps2::gs_vk::GsContextRegs rov_date{};
+            rov_date.date_enabled = true;
+            rov_date.datm = 1;
+            renderer.submit_sprite(rov_date, make_v(0.0f, 0.0f, 12345677.0f, 0x80FFFFFFu),
+                                   make_v(64.0f, 64.0f, 12345677.0f, 0x80FFFFFFu), 0.0f, 0.0f);
+
+            // 6) ROV AFAIL=ZB_ONLY grava Z=15000000 sem alterar cor
+            ps2::gs_vk::GsContextRegs rov_zb{};
+            rov_zb.ate_enabled = true;
+            rov_zb.atst = 0; // NEVER
+            rov_zb.afail = 2; // ZB_ONLY
+            renderer.submit_sprite(rov_zb, make_v(0.0f, 0.0f, 15000000.0f, 0x80FFFFFFu),
+                                   make_v(64.0f, 64.0f, 15000000.0f, 0x80FFFFFFu), 0.0f, 0.0f);
+
+            // 7) Transicao real ROV->Fast: Z=14999999 (< 15000000 -> bloqueado pelo Z restaurado de R32->D32!)
+            renderer.submit_sprite(base, make_v(0.0f, 0.0f, 14999999.0f, 0x80112233u),
+                                   make_v(64.0f, 64.0f, 14999999.0f, 0x80112233u), 0.0f, 0.0f);
+
+            CHECK_TRUE(renderer.flush_and_wait());
+            std::vector<uint32_t> col_g, dep_g;
+            CHECK_TRUE(renderer.readback_targets(col_g, dep_g));
+            if (!col_g.empty()) {
+                const uint32_t px = col_g[32u * 64u + 32u];
+                CHECK_EQ(px & 0xFFu, 255u);        // R: 150 + 199 clamped
+                CHECK_EQ((px >> 8) & 0xFFu, 50u);  // G: 150 - 100 exact
+                CHECK_EQ((px >> 16) & 0xFFu, 150u);// B: 150
+                CHECK_EQ((px >> 24) & 0xFFu, 0xA0u);// A: 0x20 | 0x80 (preservado por FBMSK)
+                CHECK_EQ(dep_g[32u * 64u + 32u], 15000000u);
+            }
+            CHECK_TRUE(renderer.telemetry().fast_rop_draws > fast_before);
+            CHECK_TRUE(renderer.telemetry().fast_rov_transitions >= trans_before + 2u);
+        }
     }
 
     CHECK_EQ(renderer.validation_error_count(), 0u);
