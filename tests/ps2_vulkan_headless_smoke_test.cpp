@@ -1294,6 +1294,236 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
                 CHECK_EQ(renderer.telemetry().frame_render_passes - l2_rp0, 1u);
                 check_fb_parity(l2_cf, l2_zf, l2_cr, l2_zr);
             }
+
+            // Cenário M: Etapa 8.1 Poda Lossless na Command Tape (M.1: 4 quadros FBP_A/FBP_B com tiras 64px + 2-pass + HdCopy + Self-RTT; M.2: cross-FB)
+            {
+                auto readback_present_img = [&](VkImage img, uint32_t w, uint32_t h) -> std::vector<uint32_t> {
+                    renderer.wait_idle();
+                    VkDevice dev = renderer.vk_device();
+                    VkPhysicalDevice pdev = renderer.vk_physical_device();
+                    const VkDeviceSize bsz = static_cast<VkDeviceSize>(w) * h * 4u;
+                    VkBuffer sb = VK_NULL_HANDLE;
+                    VkDeviceMemory sm = VK_NULL_HANDLE;
+                    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+                    CHECK_TRUE(vkCreateBuffer(dev, &bci, nullptr, &sb) == VK_SUCCESS);
+                    VkMemoryRequirements mr{};
+                    vkGetBufferMemoryRequirements(dev, sb, &mr);
+                    VkPhysicalDeviceMemoryProperties mp{};
+                    vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+                    uint32_t mi = 0u;
+                    for (; mi < mp.memoryTypeCount; ++mi) {
+                        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                        if ((mr.memoryTypeBits & (1u << mi)) && (mp.memoryTypes[mi].propertyFlags & want) == want) break;
+                    }
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mi};
+                    CHECK_TRUE(vkAllocateMemory(dev, &mai, nullptr, &sm) == VK_SUCCESS);
+                    CHECK_TRUE(vkBindBufferMemory(dev, sb, sm, 0) == VK_SUCCESS);
+                    VkCommandPool cp = VK_NULL_HANDLE;
+                    VkCommandBuffer cb = VK_NULL_HANDLE;
+                    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, renderer.vk_queue_family()};
+                    CHECK_TRUE(vkCreateCommandPool(dev, &cpci, nullptr, &cp) == VK_SUCCESS);
+                    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
+                    CHECK_TRUE(vkAllocateCommandBuffers(dev, &cbai, &cb) == VK_SUCCESS);
+                    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                    vkBeginCommandBuffer(cb, &cbbi);
+                    VkBufferImageCopy bic{};
+                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                    bic.imageExtent      = {w, h, 1u};
+                    vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1u, &bic);
+                    vkEndCommandBuffer(cb);
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1u, &cb, 0, nullptr};
+                    {
+                        std::scoped_lock lk(renderer.queue_mutex());
+                        CHECK_TRUE(vkQueueSubmit(renderer.vk_queue(), 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+                        CHECK_TRUE(vkQueueWaitIdle(renderer.vk_queue()) == VK_SUCCESS);
+                    }
+                    std::vector<uint32_t> out(static_cast<std::size_t>(w) * h, 0u);
+                    void* mapped = nullptr;
+                    vkMapMemory(dev, sm, 0, bsz, 0, &mapped);
+                    std::memcpy(out.data(), mapped, static_cast<std::size_t>(bsz));
+                    vkUnmapMemory(dev, sm);
+                    vkDestroyCommandPool(dev, cp, nullptr);
+                    vkDestroyBuffer(dev, sb, nullptr);
+                    vkFreeMemory(dev, sm, nullptr);
+                    return out;
+                };
+
+                // M.1: 4 quadros alternando FBP_A e FBP_B (tiras verticais 64px + 2-pass AFAIL=FB_ONLY + HdCopy + Self-RTT)
+                constexpr uint32_t kFbpA   = 0u;
+                constexpr uint32_t kFbpB   = 32u * 32u;
+                constexpr uint32_t kFbpTmp = 64u * 32u;
+                constexpr uint32_t kZbpM   = 96u * 32u;
+                constexpr uint32_t kWm = 256u, kHm = 64u, kFbwM = 4u;
+
+                GsContextRegs clr_r{};
+                clr_r.tme         = false;
+                clr_r.abe_enabled = false;
+                clr_r.fb_mask     = 0u;
+                clr_r.zte_enabled = true;
+                clr_r.ztst        = 1u; // ALWAYS
+                clr_r.zmsk        = false;
+                clr_r.clamp_region[2] = 0u | ((kWm - 1u) << 16);
+                clr_r.clamp_region[3] = 0u | ((kHm - 1u) << 16);
+
+                GsContextRegs geom_r{};
+                geom_r.tme             = true;
+                geom_r.tfx             = 1; // DECAL
+                geom_r.ate_enabled     = true;
+                geom_r.atst            = 5; // GEQUAL
+                geom_r.aref            = 127;
+                geom_r.afail           = 1; // FB_ONLY (ativa Fast ROP 2-pass)
+                geom_r.zte_enabled     = true;
+                geom_r.ztst            = 2; // GEQUAL
+                geom_r.zmsk            = false;
+                geom_r.abe_enabled     = true;
+                geom_r.alpha_a         = 0;
+                geom_r.alpha_b         = 1;
+                geom_r.alpha_c         = 0;
+                geom_r.alpha_d         = 1;
+                geom_r.clamp_region[2] = clr_r.clamp_region[2];
+                geom_r.clamp_region[3] = clr_r.clamp_region[3];
+
+                GsContextRegs post_r{};
+                post_r.tme         = true;
+                post_r.tfx         = 0; // MODULATE
+                post_r.abe_enabled = true;
+                post_r.alpha_a     = 0;
+                post_r.alpha_b     = 1;
+                post_r.alpha_c     = 2; // FIX
+                post_r.alpha_d     = 1;
+                post_r.alpha_fix   = 0x40u;
+                post_r.zte_enabled = false;
+                post_r.zmsk        = true;
+                post_r.clamp_region[2] = clr_r.clamp_region[2];
+                post_r.clamp_region[3] = clr_r.clamp_region[3];
+
+                auto submit_m1_frame = [&](uint32_t fbp, uint32_t fid) {
+                    CHECK_TRUE(renderer.select_framebuffer(fbp, kFbwM, 0x00u, kZbpM, kWm, kHm, 0x31u));
+                    // 4 tiras verticais de 64px (padrao libgraph cobrindo 100% de 256x64) limpando cor + Z
+                    const uint32_t bg = 0x80000000u | ((fid * 45u) & 0xFFu) |
+                                        (((fid * 30u + 20u) & 0xFFu) << 8) | (((fid * 50u + 10u) & 0xFFu) << 16);
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const float x0 = static_cast<float>(s * 64u);
+                        renderer.submit_sprite(clr_r, make_v(x0, 0.0f, 100.0f, bg),
+                                               make_v(x0 + 64.0f, static_cast<float>(kHm), 100.0f, bg), 0.0f, 0.0f);
+                    }
+                    // Geometria 3D 2-pass AFAIL=FB_ONLY dependente de fid
+                    bool mix_rtt = false;
+                    const uint32_t m_slot = renderer.resolve_texture(0x1400u, 2u, 0x13u, 0x2300u, 0x00u, 0u, 0u, 0u, 16u, 16u, mix_rtt);
+                    CHECK_TRUE(!mix_rtt && m_slot != 0u);
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const float gx = static_cast<float>(16u + k * 56u + fid * 4u);
+                        const float z  = 500.0f + static_cast<float>(fid * 100u + k * 10u);
+                        renderer.submit_sprite(geom_r,
+                                               make_uv_z(gx, 8.0f, z, 0.0f, 0.0f, 0x80808080u),
+                                               make_uv_z(gx + 32.0f, 52.0f, z, 16.0f, 16.0f, 0x80808080u),
+                                               0.0f, 0.0f, m_slot, 0u, 0u, 16u, 16u);
+                    }
+                    // HdCopy linear stream fbp -> kFbpTmp (8 paginas 64x32 = 256x64) + amostra kFbpTmp em fbp
+                    bool handled_hd = false;
+                    CHECK_TRUE(renderer.copy_vram_local_to_local(fbp, 1u, 0x00u, 0u, 0u,
+                                                                 kFbpTmp, 1u, 0x00u, 0u, 0u,
+                                                                 64u, 8u * 32u, &handled_hd));
+                    CHECK_TRUE(handled_hd);
+                    bool tmp_rtt = false;
+                    const uint32_t tmp_slot = renderer.resolve_texture(kFbpTmp, kFbwM, 0x00u, 0u, 0u, 0u, 0u, 0u, kWm, kHm, tmp_rtt);
+                    CHECK_TRUE(tmp_rtt && tmp_slot != 0u);
+                    renderer.submit_sprite(post_r,
+                                           make_uv_z(0.0f, 0.0f, 200.0f, 2.0f, 2.0f, 0x80808080u),
+                                           make_uv_z(static_cast<float>(kWm), static_cast<float>(kHm), 200.0f,
+                                                     static_cast<float>(kWm) - 2.0f, static_cast<float>(kHm) - 2.0f, 0x80808080u),
+                                           0.0f, 0.0f, tmp_slot, 0u, 0u, kWm, kHm);
+                    // Self-RTT intra-quadro em fbp
+                    bool self_rtt = false;
+                    const uint32_t srtt_slot = renderer.resolve_texture(fbp, kFbwM, 0x00u, 0u, 0u, 0u, 0u, 0u, kWm, kHm, self_rtt);
+                    CHECK_TRUE(self_rtt && srtt_slot != 0u);
+                    renderer.submit_sprite(post_r,
+                                           make_uv_z(4.0f, 4.0f, 200.0f, 0.0f, 0.0f, 0x80808080u),
+                                           make_uv_z(static_cast<float>(kWm) - 4.0f, static_cast<float>(kHm) - 4.0f, 200.0f,
+                                                     static_cast<float>(kWm) - 8.0f, static_cast<float>(kHm) - 8.0f, 0x80808080u),
+                                           0.0f, 0.0f, srtt_slot, 0u, 0u, kWm, kHm);
+                };
+
+                // Referencia: submete quadro a quadro
+                renderer.reset_hd_caches();
+                VkImage p_img = VK_NULL_HANDLE;
+                VkImageView p_view = VK_NULL_HANDLE;
+                uint32_t pw = 0u, ph = 0u;
+                uint64_t ref_rp = 0u, ref_cmds = 0u;
+                const uint32_t seq_fbps[4]{kFbpA, kFbpB, kFbpA, kFbpB};
+                for (uint32_t fi = 0u; fi < 4u; ++fi) {
+                    submit_m1_frame(seq_fbps[fi], fi + 1u);
+                    CHECK_TRUE(renderer.prepare_present_frame(seq_fbps[fi], kFbwM, 0x00u, kWm, kHm, p_img, p_view, pw, ph));
+                    ref_rp   += renderer.telemetry().frame_render_passes;
+                    ref_cmds += renderer.telemetry().frame_indirect_cmds;
+                }
+                const auto ref_b = readback_present_img(p_img, pw, ph);
+                CHECK_TRUE(renderer.prepare_present_frame(kFbpA, kFbwM, 0x00u, kWm, kHm, p_img, p_view, pw, ph));
+                const auto ref_a = readback_present_img(p_img, pw, ph);
+
+                // Segmento unico com os 4 quadros acumulados: quadros 1 e 2 devem ser 100% podados!
+                renderer.reset_hd_caches();
+                for (uint32_t fi = 0u; fi < 4u; ++fi) {
+                    submit_m1_frame(seq_fbps[fi], fi + 1u);
+                }
+                CHECK_TRUE(renderer.prepare_present_frame(kFbpB, kFbwM, 0x00u, kWm, kHm, p_img, p_view, pw, ph));
+                const uint64_t pruned_rp   = renderer.telemetry().frame_render_passes;
+                const uint64_t pruned_cmds = renderer.telemetry().frame_indirect_cmds;
+                const uint64_t pruned_hd   = renderer.telemetry().frame_hd_copies;
+                const uint64_t pruned_srtt = renderer.telemetry().frame_self_rtt_copies;
+                CHECK_TRUE(pruned_rp * 2u <= ref_rp + 1u);
+                CHECK_TRUE(pruned_cmds * 2u <= ref_cmds + 1u);
+                CHECK_TRUE(pruned_hd <= 2u);
+                CHECK_TRUE(pruned_srtt <= 2u);
+                const auto pruned_b = readback_present_img(p_img, pw, ph);
+                CHECK_TRUE(renderer.prepare_present_frame(kFbpA, kFbwM, 0x00u, kWm, kHm, p_img, p_view, pw, ph));
+                const auto pruned_a = readback_present_img(p_img, pw, ph);
+                CHECK_TRUE(pruned_a == ref_a);
+                CHECK_TRUE(pruned_b == ref_b);
+
+                // M.2: Alvo offscreen FBP_OFF desenhado no Q1, amostrado por FBP_A vivo no Q2 e sobrescrito no Q3 NAO pode perder Q1!
+                renderer.reset_hd_caches();
+                constexpr uint32_t kFbpOff = 128u * 32u;
+                constexpr uint32_t kW2 = 64u, kH2 = 64u;
+                GsContextRegs copy_r{};
+                copy_r.tme = true; copy_r.tfx = 1; // DECAL
+                copy_r.zte_enabled = false; copy_r.zmsk = true;
+                copy_r.clamp_region[2] = 0u | ((kW2 - 1u) << 16);
+                copy_r.clamp_region[3] = 0u | ((kH2 - 1u) << 16);
+                GsContextRegs solid_r{};
+                solid_r.zte_enabled = false; solid_r.zmsk = true;
+                solid_r.clamp_region[2] = copy_r.clamp_region[2];
+                solid_r.clamp_region[3] = copy_r.clamp_region[3];
+
+                // Q1: desenha magenta + retangulo verde em kFbpOff
+                CHECK_TRUE(renderer.select_framebuffer(kFbpOff, 1u, 0x00u, kZbpM, kW2, kH2, 0x31u));
+                CHECK_TRUE(renderer.clear_active_framebuffer(0x80FF00FFu));
+                renderer.submit_sprite(solid_r, make_v(16.0f, 16.0f, 100.0f, 0x8000FF00u),
+                                       make_v(48.0f, 48.0f, 100.0f, 0x8000FF00u), 0.0f, 0.0f);
+                // Q2: kFbpA amostra kFbpOff
+                CHECK_TRUE(renderer.select_framebuffer(kFbpA, 1u, 0x00u, kZbpM, kW2, kH2, 0x31u));
+                CHECK_TRUE(renderer.clear_active_framebuffer(0x80000000u));
+                bool off_rtt = false;
+                const uint32_t off_slot = renderer.resolve_texture(kFbpOff, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW2, kH2, off_rtt);
+                CHECK_TRUE(off_rtt && off_slot != 0u);
+                renderer.submit_sprite(copy_r,
+                                       make_uv_z(0.0f, 0.0f, 100.0f, 0.0f, 0.0f, 0x80808080u),
+                                       make_uv_z(static_cast<float>(kW2), static_cast<float>(kH2), 100.0f,
+                                                 static_cast<float>(kW2), static_cast<float>(kH2), 0x80808080u),
+                                       0.0f, 0.0f, off_slot, 0u, 0u, kW2, kH2);
+                // Q3: kFbpOff e limpo/sobrescrito com ciano
+                CHECK_TRUE(renderer.select_framebuffer(kFbpOff, 1u, 0x00u, kZbpM, kW2, kH2, 0x31u));
+                CHECK_TRUE(renderer.clear_active_framebuffer(0x80FFFF00u));
+
+                CHECK_TRUE(renderer.prepare_present_frame(kFbpA, 1u, 0x00u, kW2, kH2, p_img, p_view, pw, ph));
+                const auto m2_a = readback_present_img(p_img, pw, ph);
+                CHECK_TRUE(renderer.prepare_present_frame(kFbpOff, 1u, 0x00u, kW2, kH2, p_img, p_view, pw, ph));
+                const auto m2_off = readback_present_img(p_img, pw, ph);
+                CHECK_EQ(m2_a[4u * kW2 + 4u], 0x80FF00FFu);   // Q1 magenta preservado em FBP_A
+                CHECK_EQ(m2_a[32u * kW2 + 32u], 0x8000FF00u); // Q1 verde preservado em FBP_A
+                CHECK_EQ(m2_off[32u * kW2 + 32u], 0x80FFFF00u); // Q3 ciano no FBP_OFF final
+            }
         }
     }
 

@@ -183,6 +183,52 @@ public:
         }
     };
 
+    // Cobertura opaca 1x em tiles 16x16 (ate 1024x1024 = 64x64 tiles) para poda lossless na Command Tape
+    struct TileMask {
+        uint64_t rows[64]{};
+        void reset() noexcept { for (auto& r : rows) r = 0ULL; }
+        [[nodiscard]] bool any() const noexcept {
+            uint64_t acc = 0ULL;
+            for (uint64_t r : rows) acc |= r;
+            return acc != 0ULL;
+        }
+        void set_full(uint32_t w_1x, uint32_t h_1x) noexcept {
+            reset();
+            const uint32_t tx = std::min((w_1x + 15u) >> 4u, 64u);
+            const uint32_t ty = std::min((h_1x + 15u) >> 4u, 64u);
+            const uint64_t m  = (tx >= 64u) ? ~0ULL : ((1ULL << tx) - 1ULL);
+            for (uint32_t y = 0u; y < ty; ++y) rows[y] = m;
+        }
+        void mark_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t w_1x, uint32_t h_1x) noexcept {
+            if (w_1x == 0u || h_1x == 0u || w_1x > 1024u || h_1x > 1024u || x0 >= x1 || y0 >= y1) return;
+            const uint32_t tx_cnt = (w_1x + 15u) >> 4u;
+            const uint32_t ty_cnt = (h_1x + 15u) >> 4u;
+            const uint32_t tx0    = (x0 + 15u) >> 4u;
+            const uint32_t tx1    = (x1 >= w_1x) ? tx_cnt : (x1 >> 4u);
+            const uint32_t ty0    = (y0 + 15u) >> 4u;
+            const uint32_t ty1    = (y1 >= h_1x) ? ty_cnt : (y1 >> 4u);
+            if (tx0 >= tx1 || ty0 >= ty1) return;
+            const uint64_t rm = ((tx1 - tx0) >= 64u) ? ~0ULL : (((1ULL << (tx1 - tx0)) - 1ULL) << tx0);
+            for (uint32_t ty = ty0; ty < ty1; ++ty) rows[ty] |= rm;
+        }
+        void clear_mask(const TileMask& kill) noexcept {
+            for (int i = 0; i < 64; ++i) rows[i] &= ~kill.rows[i];
+        }
+    };
+
+    struct DrawAccessInfo {
+        bool             writes_color    = true;
+        bool             reads_dst_color = false;
+        bool             reads_dst_z     = false;
+        bool             reads_self_rtt  = false;
+        bool             is_pure_kill    = false;
+        uint32_t         rtt_src_fbp     = UINT32_MAX;
+        const DirtyRect* color_kill_1x   = nullptr;
+        const DirtyRect* z_kill_1x       = nullptr;
+        uint32_t         fb_w_1x         = 0u;
+        uint32_t         fb_h_1x         = 0u;
+    };
+
     struct TwoPassTri2D {
         float x[3]{};
         float y[3]{};
@@ -230,21 +276,30 @@ public:
 
     struct BodyOp {
         enum class Kind : uint8_t { Draw = 0, ClearFb = 1, HdCopy = 2, SelfRttCopy = 3, PrepareRtt = 4 };
-        Kind          kind        = Kind::Draw;
-        bool          interlock   = false;
-        bool          writes_z    = false;
-        bool          rov_sc_full = false;
-        bool          is_blit     = false;
+        Kind          kind            = Kind::Draw;
+        bool          interlock       = false;
+        bool          writes_color    = true;
+        bool          writes_z        = false;
+        bool          reads_dst_color = false;
+        bool          reads_dst_z     = false;
+        bool          reads_self_rtt  = false;
+        bool          is_pure_kill    = false;
+        bool          rov_sc_full     = false;
+        bool          is_blit         = false;
         FbKey         fb_key{UINT32_MAX, 0u, 0u};
         FbKey         dst_fb_key{UINT32_MAX, 0u, 0u};
-        uint64_t      zb_key      = UINT64_MAX;
+        uint64_t      zb_key          = UINT64_MAX;
         FastDrawState fast{};
         DirtyRect     rov_sc_1x{};
-        uint32_t      first_cmd   = 0u;
-        uint32_t      cmd_count   = 0u;
-        uint32_t      clear_rgba  = 0u;
-        uint32_t      copy_first  = 0u;
-        uint32_t      copy_count  = 0u;
+        uint32_t      first_cmd       = 0u;
+        uint32_t      cmd_count       = 0u;
+        uint32_t      clear_rgba      = 0u;
+        uint32_t      copy_first      = 0u;
+        uint32_t      copy_count      = 0u;
+        uint32_t      color_kill_idx  = UINT32_MAX;
+        uint32_t      z_kill_idx      = UINT32_MAX;
+        uint32_t      rtt_read_first  = 0u;
+        uint32_t      rtt_read_count  = 0u;
         VkImageBlit   blit{};
     };
 
@@ -422,6 +477,7 @@ private:
     uint32_t                 active_fb_h_1x_  = 448u;
     uint32_t                 active_fb_hd_w_  = 640u;
     uint32_t                 active_fb_hd_h_  = 448u;
+    uint32_t                 active_fb_psm_   = 0x00u;
     uint32_t                 active_zpsm_     = 0x31u;
     VkImage                  fallback_tex_img_  = VK_NULL_HANDLE;
     VkDeviceMemory           fallback_tex_mem_  = VK_NULL_HANDLE;
@@ -489,16 +545,19 @@ private:
     std::array<uint8_t, 65536>                         col_max_alpha_{};
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_min_alpha_{};
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_max_alpha_{};
+    std::array<uint32_t, VkBindlessTable::kMaxTextures> slot_rtt_fbp_{};
     uint32_t                                           last_state_idx_[2]{UINT32_MAX, UINT32_MAX};
 
     struct PendingTwoPassPrim {
-        uint32_t     first_idx  = 0u;
-        uint32_t     idx_count  = 0u;
-        uint32_t     state_idx0 = 0u;
-        uint32_t     state_idx1 = 0u;
+        uint32_t     first_idx      = 0u;
+        uint32_t     idx_count      = 0u;
+        uint32_t     state_idx0     = 0u;
+        uint32_t     state_idx1     = 0u;
+        uint32_t     rtt_src_fbp    = UINT32_MAX;
+        bool         reads_self_rtt = false;
         DirtyRect    drect{};
         TwoPassTri2D tris[2]{};
-        uint8_t      tri_count  = 0u;
+        uint8_t      tri_count      = 0u;
     };
 
     static constexpr std::size_t kMaxPendingTwoPass = 512u;
@@ -510,14 +569,18 @@ private:
     std::vector<PreambleOp>                   preamble_ops_{};
     std::vector<BodyOp>                       body_ops_{};
     std::vector<VkImageCopy>                  body_copies_{};
+    std::vector<TileMask>                     body_kill_masks_{};
+    std::vector<uint32_t>                     body_rtt_reads_{};
     std::vector<VkDrawIndexedIndirectCommand> tape_cmds_{};
     std::vector<PendingTwoPassPrim>           pending_twopass_{};
     FbKey                                     twopass_fb_key_{UINT32_MAX, 0u, 0u};
-    uint64_t                                  twopass_zb_key_ = UINT64_MAX;
+    uint64_t                                  twopass_zb_key_          = UINT64_MAX;
     FastDrawState                             twopass_fds0_{};
     FastDrawState                             twopass_fds1_{};
-    bool                                      twopass_wz0_    = false;
-    bool                                      twopass_wz1_    = false;
+    bool                                      twopass_wz0_             = false;
+    bool                                      twopass_wz1_             = false;
+    bool                                      twopass_reads_dst_color_ = false;
+    bool                                      twopass_reads_dst_z_     = false;
     DirtyRect                                 twopass_dirty_1x_{};
     uint32_t                                  twopass_bits_w_ = 0u;
     uint32_t                                  twopass_bits_h_ = 0u;
@@ -542,8 +605,10 @@ private:
     [[nodiscard]] uint32_t intern_state(const GsPrimitiveState& pst) noexcept;
     void emit_body_draw(const FbKey& fb_key, uint64_t zb_key, bool is_rov, const FastDrawState& fds, bool wz,
                         uint32_t first_idx, uint32_t idx_count, uint32_t state_idx,
-                        const uint32_t* rov_scissor = nullptr) noexcept;
+                        const uint32_t* rov_scissor,
+                        const DrawAccessInfo& access) noexcept;
     void flush_pending_twopass() noexcept;
+    void prune_overwritten_body_ops() noexcept;
     [[nodiscard]] bool record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
     [[nodiscard]] bool flush_segment() noexcept;
     void flush_and_submit_open_slot(bool wait_all_idle) noexcept;
@@ -578,7 +643,9 @@ private:
                         const DirtyRect* dest_rect_1x = nullptr,
                         const DirtyRect* sample_rect_1x = nullptr,
                         bool is_tiled_sprite = false, float tile_dx = 0.0f, float tile_dy = 0.0f,
-                        float tile_w = 0.0f, float tile_h = 0.0f);
+                        float tile_w = 0.0f, float tile_h = 0.0f,
+                        const DirtyRect* kill_color_1x = nullptr,
+                        const DirtyRect* kill_z_1x = nullptr);
     void compute_texture_alpha_range(uint32_t tbp0, uint32_t tbw, uint32_t psm,
                                      uint32_t cbp, uint32_t cpsm, uint32_t csm,
                                      uint32_t csa, uint32_t tex_aem_ta,

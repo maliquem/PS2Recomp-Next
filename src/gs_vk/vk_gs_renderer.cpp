@@ -987,6 +987,8 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
     active_fb_h_1x_ = cfg_.fb_height;
     active_fb_hd_w_ = cfg_.fb_width;
     active_fb_hd_h_ = cfg_.fb_height;
+    active_fb_psm_  = 0x00u;
+    slot_rtt_fbp_.fill(UINT32_MAX);
 
     if (!bindless_.init(device_) || !create_targets() || !create_pipelines()) {
         shutdown();
@@ -1466,6 +1468,8 @@ void VkGsRenderer::destroy_hd_caches(bool destroy_present) noexcept {
     active_fb_h_1x_ = cfg_.fb_height;
     active_fb_hd_w_ = cfg_.fb_width;
     active_fb_hd_h_ = cfg_.fb_height;
+    active_fb_psm_  = 0x00u;
+    slot_rtt_fbp_.fill(UINT32_MAX);
 }
 
 void VkGsRenderer::destroy_tex_cache() noexcept {
@@ -2129,6 +2133,7 @@ bool VkGsRenderer::copy_vram_local_to_local(
         const uint32_t p_end     = std::min(src_start_page + num_pages, max_pages);
 
         const uint32_t first_copy = static_cast<uint32_t>(body_copies_.size());
+        TileMask copy_kill{};
         uint32_t p = src_start_page;
         while (p < p_end) {
             const uint32_t row  = p / pages_x;
@@ -2148,6 +2153,10 @@ bool VkGsRenderer::copy_vram_local_to_local(
                 cp.dstOffset      = {static_cast<int32_t>(x0), static_cast<int32_t>(y0), 0};
                 cp.extent         = {x1 - x0, y1 - y0, 1u};
                 body_copies_.push_back(cp);
+                copy_kill.mark_rect(col0 * 64u, row * 32u,
+                                    std::min(col1 * 64u, dst_fb->width_1x),
+                                    std::min((row + 1u) * 32u, dst_fb->height_1x),
+                                    dst_fb->width_1x, dst_fb->height_1x);
             }
             p = row_end_p;
         }
@@ -2160,6 +2169,15 @@ bool VkGsRenderer::copy_vram_local_to_local(
                 body_ops_.back().dst_fb_key == dst_key &&
                 body_ops_.back().copy_first + body_ops_.back().copy_count == first_copy) {
                 body_ops_.back().copy_count += added;
+                if (copy_kill.any()) {
+                    if (body_ops_.back().color_kill_idx == UINT32_MAX) {
+                        body_ops_.back().color_kill_idx = static_cast<uint32_t>(body_kill_masks_.size());
+                        body_kill_masks_.push_back(copy_kill);
+                    } else {
+                        auto& dst_m = body_kill_masks_[body_ops_.back().color_kill_idx];
+                        for (int mi = 0; mi < 64; ++mi) dst_m.rows[mi] |= copy_kill.rows[mi];
+                    }
+                }
             } else {
                 BodyOp op{};
                 op.kind       = BodyOp::Kind::HdCopy;
@@ -2167,6 +2185,10 @@ bool VkGsRenderer::copy_vram_local_to_local(
                 op.dst_fb_key = dst_key;
                 op.copy_first = first_copy;
                 op.copy_count = added;
+                if (copy_kill.any()) {
+                    op.color_kill_idx = static_cast<uint32_t>(body_kill_masks_.size());
+                    body_kill_masks_.push_back(copy_kill);
+                }
                 body_ops_.push_back(op);
             }
             if (src_fb != dst_fb) src_fb->cpu_needs_rtt_prep = true;
@@ -2212,6 +2234,17 @@ bool VkGsRenderer::copy_vram_local_to_local(
     op.blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
     op.blit.dstOffsets[0]  = {dx0, dy0, 0};
     op.blit.dstOffsets[1]  = {dx1, dy1, 1};
+    {
+        TileMask blit_kill{};
+        blit_kill.mark_rect(dsax, dsay,
+                            std::min(dsax + rrw, dst_fb->width_1x),
+                            std::min(dsay + rrh, dst_fb->height_1x),
+                            dst_fb->width_1x, dst_fb->height_1x);
+        if (blit_kill.any()) {
+            op.color_kill_idx = static_cast<uint32_t>(body_kill_masks_.size());
+            body_kill_masks_.push_back(blit_kill);
+        }
+    }
     body_ops_.push_back(op);
     if (src_fb != dst_fb) src_fb->cpu_needs_rtt_prep = true;
     ++dst_fb->write_gen;
@@ -2330,6 +2363,8 @@ void VkGsRenderer::clear_tape() noexcept {
     preamble_ops_.clear();
     body_ops_.clear();
     body_copies_.clear();
+    body_kill_masks_.clear();
+    body_rtt_reads_.clear();
     tape_cmds_.clear();
     pending_twopass_.clear();
     clear_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_dirty_1x_);
@@ -2360,30 +2395,77 @@ uint32_t VkGsRenderer::intern_state(const GsPrimitiveState& pst) noexcept {
 
 void VkGsRenderer::emit_body_draw(
     const FbKey& fb_key, uint64_t zb_key, bool is_rov, const FastDrawState& fds, bool wz,
-    uint32_t first_idx, uint32_t idx_count, uint32_t state_idx, const uint32_t* rov_scissor) noexcept
+    uint32_t first_idx, uint32_t idx_count, uint32_t state_idx, const uint32_t* rov_scissor,
+    const DrawAccessInfo& access) noexcept
 {
     const bool same_bucket = !body_ops_.empty() &&
                              body_ops_.back().kind == BodyOp::Kind::Draw &&
                              body_ops_.back().fb_key == fb_key &&
                              body_ops_.back().zb_key == zb_key &&
                              body_ops_.back().interlock == is_rov &&
+                             body_ops_.back().is_pure_kill == access.is_pure_kill &&
                              (is_rov || body_ops_.back().fast == fds);
     if (!same_bucket) {
         BodyOp op{};
-        op.kind      = BodyOp::Kind::Draw;
-        op.fb_key    = fb_key;
-        op.zb_key    = zb_key;
-        op.interlock = is_rov;
-        op.writes_z  = wz;
-        op.fast      = fds;
-        op.first_cmd = static_cast<uint32_t>(tape_cmds_.size());
-        op.cmd_count = 0u;
+        op.kind            = BodyOp::Kind::Draw;
+        op.fb_key          = fb_key;
+        op.zb_key          = zb_key;
+        op.interlock       = is_rov;
+        op.writes_color    = access.writes_color;
+        op.writes_z        = wz;
+        op.reads_dst_color = access.reads_dst_color;
+        op.reads_dst_z     = access.reads_dst_z;
+        op.reads_self_rtt  = access.reads_self_rtt;
+        op.is_pure_kill    = access.is_pure_kill;
+        op.fast            = fds;
+        op.first_cmd       = static_cast<uint32_t>(tape_cmds_.size());
+        op.cmd_count       = 0u;
+        op.rtt_read_first  = static_cast<uint32_t>(body_rtt_reads_.size());
+        op.rtt_read_count  = 0u;
         body_ops_.push_back(op);
-    } else if (wz) {
-        body_ops_.back().writes_z = true;
+    } else {
+        auto& prev = body_ops_.back();
+        if (access.writes_color)    prev.writes_color    = true;
+        if (wz)                     prev.writes_z        = true;
+        if (access.reads_dst_color) prev.reads_dst_color = true;
+        if (access.reads_dst_z)     prev.reads_dst_z     = true;
+        if (access.reads_self_rtt)  prev.reads_self_rtt  = true;
     }
 
     auto& cur_op = body_ops_.back();
+    if (access.rtt_src_fbp != UINT32_MAX) {
+        bool found = false;
+        for (uint32_t r = 0u; r < cur_op.rtt_read_count; ++r) {
+            if (body_rtt_reads_[cur_op.rtt_read_first + r] == access.rtt_src_fbp) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            body_rtt_reads_.push_back(access.rtt_src_fbp);
+            ++cur_op.rtt_read_count;
+        }
+    }
+    if (access.color_kill_1x != nullptr && !access.color_kill_1x->empty()) {
+        if (cur_op.color_kill_idx == UINT32_MAX) {
+            cur_op.color_kill_idx = static_cast<uint32_t>(body_kill_masks_.size());
+            body_kill_masks_.push_back(TileMask{});
+        }
+        body_kill_masks_[cur_op.color_kill_idx].mark_rect(
+            access.color_kill_1x->x0, access.color_kill_1x->y0,
+            access.color_kill_1x->x1, access.color_kill_1x->y1,
+            access.fb_w_1x, access.fb_h_1x);
+    }
+    if (access.z_kill_1x != nullptr && !access.z_kill_1x->empty()) {
+        if (cur_op.z_kill_idx == UINT32_MAX) {
+            cur_op.z_kill_idx = static_cast<uint32_t>(body_kill_masks_.size());
+            body_kill_masks_.push_back(TileMask{});
+        }
+        body_kill_masks_[cur_op.z_kill_idx].mark_rect(
+            access.z_kill_1x->x0, access.z_kill_1x->y0,
+            access.z_kill_1x->x1, access.z_kill_1x->y1,
+            access.fb_w_1x, access.fb_h_1x);
+    }
     if (is_rov && wz && rov_scissor != nullptr) {
         if (rov_scissor[0] == 0u && rov_scissor[1] == 0u) {
             cur_op.rov_sc_full = true;
@@ -2413,14 +2495,197 @@ void VkGsRenderer::flush_pending_twopass() noexcept {
     for (uint8_t pi = 0u; pi < 2u; ++pi) {
         const FastDrawState& fds = (pi == 0u) ? twopass_fds0_ : twopass_fds1_;
         const bool           wz  = (pi == 0u) ? twopass_wz0_  : twopass_wz1_;
+        const bool           wc  = (fds.pipe_key.write_mask != 3u);
         for (const auto& e : pending_twopass_) {
             const uint32_t sidx = (pi == 0u) ? e.state_idx0 : e.state_idx1;
-            emit_body_draw(twopass_fb_key_, twopass_zb_key_, false, fds, wz, e.first_idx, e.idx_count, sidx, nullptr);
+            DrawAccessInfo acc{};
+            acc.writes_color    = wc;
+            acc.reads_dst_color = twopass_reads_dst_color_;
+            acc.reads_dst_z     = twopass_reads_dst_z_;
+            acc.reads_self_rtt  = e.reads_self_rtt;
+            acc.rtt_src_fbp     = e.rtt_src_fbp;
+            acc.is_pure_kill    = false;
+            emit_body_draw(twopass_fb_key_, twopass_zb_key_, false, fds, wz, e.first_idx, e.idx_count, sidx, nullptr, acc);
         }
     }
     clear_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_dirty_1x_);
     twopass_dirty_1x_.reset();
     pending_twopass_.clear();
+}
+
+void VkGsRenderer::prune_overwritten_body_ops() noexcept {
+    if (body_ops_.size() <= 1u) return;
+
+    std::unordered_map<FbKey, TileMask, FbKeyHash>               color_live;
+    std::unordered_map<FbKey, bool, FbKeyHash>                   rtt_prep_live;
+    std::unordered_map<uint64_t, TileMask>                       z_live;
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>>  z_dims;
+
+    auto fb_dims = [&](const FbKey& fk) noexcept -> std::pair<uint32_t, uint32_t> {
+        if (fk.fbp != UINT32_MAX) {
+            if (auto it = fb_cache_.find(fk); it != fb_cache_.end()) {
+                return {it->second.width_1x, it->second.height_1x};
+            }
+        }
+        return {cfg_.fb_width, cfg_.fb_height};
+    };
+
+    auto ensure_fb_state = [&](const FbKey& fk) -> TileMask& {
+        auto it = color_live.find(fk);
+        if (it == color_live.end()) {
+            const auto [w, h] = fb_dims(fk);
+            TileMask m{};
+            if (w > 0u && h > 0u && w <= 1024u && h <= 1024u) m.set_full(w, h);
+            else m.rows[0] = 1ULL;
+            it = color_live.emplace(fk, m).first;
+            bool need_prep = false;
+            if (fk.fbp != UINT32_MAX) {
+                if (auto fit = fb_cache_.find(fk); fit != fb_cache_.end()) {
+                    need_prep = !fit->second.cpu_needs_rtt_prep;
+                }
+            }
+            rtt_prep_live.emplace(fk, need_prep);
+        }
+        return it->second;
+    };
+
+    auto ensure_z_state = [&](uint64_t zk, const FbKey& fk) -> TileMask& {
+        auto it = z_live.find(zk);
+        if (it == z_live.end()) {
+            const auto [w, h] = fb_dims(fk);
+            TileMask m{};
+            if (w > 0u && h > 0u && w <= 1024u && h <= 1024u) m.set_full(w, h);
+            else m.rows[0] = 1ULL;
+            z_dims.emplace(zk, std::pair<uint32_t, uint32_t>{w, h});
+            it = z_live.emplace(zk, m).first;
+        }
+        return it->second;
+    };
+
+    auto revive_fb_full = [&](const FbKey& fk) {
+        auto& mask = ensure_fb_state(fk);
+        const auto [w, h] = fb_dims(fk);
+        if (w > 0u && h > 0u && w <= 1024u && h <= 1024u) mask.set_full(w, h);
+        else mask.rows[0] = 1ULL;
+    };
+
+    auto revive_z_full = [&](uint64_t zk, const FbKey& fk) {
+        auto& mask = ensure_z_state(zk, fk);
+        auto dit = z_dims.find(zk);
+        const auto [w, h] = (dit != z_dims.end()) ? dit->second : fb_dims(fk);
+        if (w > 0u && h > 0u && w <= 1024u && h <= 1024u) mask.set_full(w, h);
+        else mask.rows[0] = 1ULL;
+    };
+
+    bool  self_rtt_live    = self_rtt_valid_;
+    FbKey self_rtt_live_fb = self_rtt_valid_ ? self_rtt_fb_key_ : FbKey{UINT32_MAX, 0u, 0u};
+
+    std::vector<uint8_t> keep(body_ops_.size(), 0u);
+    std::size_t live_count = 0u;
+
+    for (std::size_t idx = body_ops_.size(); idx-- > 0u; ) {
+        const BodyOp& op = body_ops_[idx];
+        if (op.kind == BodyOp::Kind::ClearFb) {
+            auto& cl = ensure_fb_state(op.fb_key);
+            if (!cl.any()) continue;
+            keep[idx] = 1u;
+            ++live_count;
+            cl.reset();
+            rtt_prep_live[op.fb_key] = false;
+            continue;
+        }
+        if (op.kind == BodyOp::Kind::PrepareRtt) {
+            (void)ensure_fb_state(op.fb_key);
+            if (!rtt_prep_live[op.fb_key]) continue;
+            keep[idx] = 1u;
+            ++live_count;
+            rtt_prep_live[op.fb_key] = false;
+            continue;
+        }
+        if (op.kind == BodyOp::Kind::SelfRttCopy) {
+            if (!self_rtt_live || !(self_rtt_live_fb == op.fb_key)) continue;
+            keep[idx] = 1u;
+            ++live_count;
+            revive_fb_full(op.fb_key);
+            const auto [fw, fh] = fb_dims(op.fb_key);
+            const bool covers_all = op.rov_sc_full ||
+                                    (fw > 0u && fh > 0u &&
+                                     op.rov_sc_1x.x0 == 0u && op.rov_sc_1x.y0 == 0u &&
+                                     op.rov_sc_1x.x1 >= fw && op.rov_sc_1x.y1 >= fh);
+            if (covers_all) {
+                self_rtt_live = false;
+            }
+            continue;
+        }
+        if (op.kind == BodyOp::Kind::HdCopy) {
+            auto& dl = ensure_fb_state(op.dst_fb_key);
+            if (!dl.any()) continue;
+            keep[idx] = 1u;
+            ++live_count;
+            if (op.color_kill_idx < body_kill_masks_.size()) {
+                dl.clear_mask(body_kill_masks_[op.color_kill_idx]);
+            }
+            if (!dl.any()) {
+                rtt_prep_live[op.dst_fb_key] = false;
+            }
+            revive_fb_full(op.fb_key);
+            continue;
+        }
+
+        // BodyOp::Kind::Draw
+        if (op.cmd_count == 0u) continue;
+        auto& cl = ensure_fb_state(op.fb_key);
+        auto& zl = ensure_z_state(op.zb_key, op.fb_key);
+        const bool color_needed = op.writes_color && cl.any();
+        const bool z_needed     = op.writes_z && zl.any();
+        if (!color_needed && !z_needed) continue;
+
+        keep[idx] = 1u;
+        ++live_count;
+
+        if (op.color_kill_idx < body_kill_masks_.size()) {
+            cl.clear_mask(body_kill_masks_[op.color_kill_idx]);
+        }
+        if (op.z_kill_idx < body_kill_masks_.size()) {
+            zl.clear_mask(body_kill_masks_[op.z_kill_idx]);
+        }
+        if (op.reads_dst_color) {
+            revive_fb_full(op.fb_key);
+        }
+        if (op.reads_dst_z) {
+            revive_z_full(op.zb_key, op.fb_key);
+        }
+        if (op.reads_self_rtt) {
+            self_rtt_live    = true;
+            self_rtt_live_fb = op.fb_key;
+        }
+        for (uint32_t r = 0u; r < op.rtt_read_count; ++r) {
+            const FbKey src_fk{body_rtt_reads_[op.rtt_read_first + r], 0u, 0u};
+            revive_fb_full(src_fk);
+            rtt_prep_live[src_fk] = true;
+        }
+    }
+
+    if (live_count == body_ops_.size()) return;
+
+    std::vector<BodyOp> kept_ops;
+    kept_ops.reserve(live_count);
+    std::vector<VkDrawIndexedIndirectCommand> kept_cmds;
+    kept_cmds.reserve(tape_cmds_.size());
+    for (std::size_t i = 0u; i < body_ops_.size(); ++i) {
+        if (!keep[i]) continue;
+        BodyOp op = body_ops_[i];
+        if (op.kind == BodyOp::Kind::Draw && op.cmd_count > 0u) {
+            const uint32_t new_first = static_cast<uint32_t>(kept_cmds.size());
+            kept_cmds.insert(kept_cmds.end(),
+                             tape_cmds_.begin() + static_cast<std::ptrdiff_t>(op.first_cmd),
+                             tape_cmds_.begin() + static_cast<std::ptrdiff_t>(op.first_cmd + op.cmd_count));
+            op.first_cmd = new_first;
+        }
+        kept_ops.push_back(op);
+    }
+    body_ops_.swap(kept_ops);
+    tape_cmds_.swap(kept_cmds);
 }
 
 void VkGsRenderer::begin_batch() noexcept {
@@ -3084,8 +3349,8 @@ bool VkGsRenderer::select_framebuffer(
     uint32_t width_1x, uint32_t height_1x, uint32_t zpsm)
 {
     if (device_ == VK_NULL_HANDLE) return false;
-    (void)psm;
-    active_zpsm_ = zpsm;
+    active_fb_psm_ = psm & 0x3Fu;
+    active_zpsm_   = zpsm;
     const uint32_t req_w1 = std::clamp(width_1x > 0u ? width_1x : (fbw > 0u ? fbw * 64u : 512u), 64u, 1024u);
     const uint32_t req_h1 = std::clamp(height_1x > 0u ? height_1x : 448u, 64u, 1024u);
     const float sc        = std::max(cfg_.upscale_factor, 1.0f);
@@ -3166,6 +3431,9 @@ bool VkGsRenderer::select_framebuffer(
             return false;
         }
         bindless_.update_texture_view(fb.bindless_tex_id, fb.color_view_unorm, VK_IMAGE_LAYOUT_GENERAL);
+        if (fb.bindless_tex_id < slot_rtt_fbp_.size()) {
+            slot_rtt_fbp_[fb.bindless_tex_id] = fk.fbp;
+        }
 
         // Inicializa a imagem HD em GENERAL limpa (0,0,0,0) e preserva conteúdo anterior se cresceu
         cmd_image_barrier2(slot.cmd_buf, fb.color_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3207,7 +3475,12 @@ bool VkGsRenderer::select_framebuffer(
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1u, &timeline_sem_, &grow_val};
             vkWaitSemaphores(device_, &wi, UINT64_MAX);
             slot.pending_val = 0;
-            if (old_fb.bindless_tex_id != 0u) bindless_.release_texture_slot(old_fb.bindless_tex_id);
+            if (old_fb.bindless_tex_id != 0u) {
+                if (old_fb.bindless_tex_id < slot_rtt_fbp_.size()) {
+                    slot_rtt_fbp_[old_fb.bindless_tex_id] = UINT32_MAX;
+                }
+                bindless_.release_texture_slot(old_fb.bindless_tex_id);
+            }
             for (auto rit = rov_pair_cache_.begin(); rit != rov_pair_cache_.end(); ) {
                 if (rit->first.color_view == reinterpret_cast<uint64_t>(old_fb.color_view_r32ui)) {
                     if (rov_pool_ != VK_NULL_HANDLE && rit->second != VK_NULL_HANDLE)
@@ -3557,7 +3830,8 @@ void VkGsRenderer::submit_indexed(
     float xyoff_x, float xyoff_y, uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
     uint32_t tex_w, uint32_t tex_h,
     const DirtyRect* dest_rect_1x, const DirtyRect* sample_rect_1x,
-    bool is_tiled_sprite, float tile_dx, float tile_dy, float tile_w, float tile_h)
+    bool is_tiled_sprite, float tile_dx, float tile_dy, float tile_w, float tile_h,
+    const DirtyRect* kill_color_1x, const DirtyRect* kill_z_1x)
 {
     uint32_t c_min = min_vertex_alpha;
     uint32_t c_max = max_vertex_alpha;
@@ -3719,10 +3993,30 @@ void VkGsRenderer::submit_indexed(
         }
     }
 
-    auto emit_draw_pass = [&](bool is_rov, const FastDrawState& fds, bool wz, const GsPrimitiveState& pst) {
+    const uint32_t rtt_src_fbp = (regs.tme && !is_self_rtt && tex_id < slot_rtt_fbp_.size())
+                                     ? slot_rtt_fbp_[tex_id]
+                                     : UINT32_MAX;
+    const bool reads_dst_color = regs.abe_enabled || regs.date_enabled || regs.pabe_enabled;
+    const bool reads_dst_z     = regs.zte_enabled && (regs.ztst != 1u);
+    const bool is_pure_kill    = (kill_color_1x != nullptr || kill_z_1x != nullptr) &&
+                                 !reads_dst_color && !reads_dst_z && !is_self_rtt &&
+                                 (rtt_src_fbp == UINT32_MAX);
+
+    auto emit_draw_pass = [&](bool is_rov, const FastDrawState& fds, bool wz, const GsPrimitiveState& pst, bool wc) {
         const uint32_t state_idx = intern_state(pst);
+        DrawAccessInfo acc{};
+        acc.writes_color    = wc;
+        acc.reads_dst_color = reads_dst_color;
+        acc.reads_dst_z     = reads_dst_z;
+        acc.reads_self_rtt  = is_self_rtt;
+        acc.is_pure_kill    = is_pure_kill;
+        acc.rtt_src_fbp     = rtt_src_fbp;
+        acc.color_kill_1x   = wc ? kill_color_1x : nullptr;
+        acc.z_kill_1x       = wz ? kill_z_1x : nullptr;
+        acc.fb_w_1x         = fb_w_1x;
+        acc.fb_h_1x         = fb_h_1x;
         emit_body_draw(active_fb_key_, active_zb_key_, is_rov, fds, wz, first_idx, idx_count, state_idx,
-                       is_rov ? &regs.clamp_region[2] : nullptr);
+                       is_rov ? &regs.clamp_region[2] : nullptr, acc);
     };
 
     if (is_twopass && fb_w_1x > 0u && fb_h_1x > 0u) {
@@ -3750,11 +4044,13 @@ void VkGsRenderer::submit_indexed(
         build_pass(1u, fds1, wz1, sidx1);
 
         PendingTwoPassPrim item{};
-        item.first_idx  = first_idx;
-        item.idx_count  = idx_count;
-        item.state_idx0 = sidx0;
-        item.state_idx1 = sidx1;
-        item.drect      = twopass_drect;
+        item.first_idx      = first_idx;
+        item.idx_count      = idx_count;
+        item.state_idx0     = sidx0;
+        item.state_idx1     = sidx1;
+        item.rtt_src_fbp    = rtt_src_fbp;
+        item.reads_self_rtt = is_self_rtt;
+        item.drect          = twopass_drect;
 
         const float half_w = 0.5f / st.rt_inv_size[0];
         auto xform_vtx = [&](const GsVertexHighRes& v, float& ox, float& oy) noexcept {
@@ -3792,6 +4088,8 @@ void VkGsRenderer::submit_indexed(
                                 (twopass_fds1_ == fds1) &&
                                 (twopass_wz0_ == wz0) &&
                                 (twopass_wz1_ == wz1) &&
+                                (twopass_reads_dst_color_ == reads_dst_color) &&
+                                (twopass_reads_dst_z_ == reads_dst_z) &&
                                 (pending_twopass_.size() < kMaxPendingTwoPass);
             if (!compat) {
                 flush_pending_twopass();
@@ -3832,8 +4130,10 @@ void VkGsRenderer::submit_indexed(
             twopass_zb_key_ = active_zb_key_;
             twopass_fds0_   = fds0;
             twopass_fds1_   = fds1;
-            twopass_wz0_    = wz0;
-            twopass_wz1_    = wz1;
+            twopass_wz0_             = wz0;
+            twopass_wz1_             = wz1;
+            twopass_reads_dst_color_ = reads_dst_color;
+            twopass_reads_dst_z_     = reads_dst_z;
         }
         twopass_dirty_1x_.unite(twopass_drect);
         mark_dirty_bits_rect(twopass_dirty_bits_, twopass_bits_w_, twopass_bits_h_, twopass_drect);
@@ -3859,7 +4159,7 @@ void VkGsRenderer::submit_indexed(
             pst.test_reg = (pst.test_reg & ~0x0Fu) |
                            (pp.ate_enabled ? 1u : 0u) |
                            (static_cast<uint32_t>(pp.atst & 7u) << 1);
-            emit_draw_pass(false, fds, pp.write_z && !z_never, pst);
+            emit_draw_pass(false, fds, pp.write_z && !z_never, pst, pp.key.write_mask != 3u);
         }
         return;
     }
@@ -3874,7 +4174,7 @@ void VkGsRenderer::submit_indexed(
     }
     const bool writes_z = !regs.zmsk && !(regs.ate_enabled && regs.atst == 0u && regs.afail != 2u) &&
                           !(regs.zte_enabled && regs.ztst == 0u);
-    emit_draw_pass(needs_interlock, fds, writes_z, st);
+    emit_draw_pass(needs_interlock, fds, writes_z, st, regs.fb_mask != 0xFFFFFFFFu);
 }
 
 void VkGsRenderer::submit_sprite(
@@ -3934,9 +4234,64 @@ void VkGsRenderer::submit_sprite(
     assembler_.append_sprite(v0, v1);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
     const uint32_t va = (v1.rgba >> 24) & 0xFFu;
+    DirtyRect kill_rect_1x{};
+    bool can_kill_color = false;
+    bool can_kill_z     = false;
+    const uint32_t fb_w_1x = active_fb_ ? active_fb_->width_1x : cfg_.fb_width;
+    const uint32_t fb_h_1x = active_fb_ ? active_fb_->height_1x : cfg_.fb_height;
+    if (!regs.tme && !regs.date_enabled && recomp_tag != 2u &&
+        fb_w_1x > 0u && fb_h_1x > 0u && fb_w_1x <= 1024u && fb_h_1x <= 1024u &&
+        (!regs.zte_enabled || regs.ztst == 1u)) {
+        const float x0f = std::min(v0.pos_xy[0], v1.pos_xy[0]) - xyoff_x;
+        const float x1f = std::max(v0.pos_xy[0], v1.pos_xy[0]) - xyoff_x;
+        const float y0f = std::min(v0.pos_xy[1], v1.pos_xy[1]) - xyoff_y;
+        const float y1f = std::max(v0.pos_xy[1], v1.pos_xy[1]) - xyoff_y;
+        if (std::isfinite(x0f) && std::isfinite(x1f) && std::isfinite(y0f) && std::isfinite(y1f) &&
+            x1f > x0f && y1f > y0f) {
+            const float ffw = static_cast<float>(fb_w_1x);
+            const float ffh = static_cast<float>(fb_h_1x);
+            uint32_t ix0 = static_cast<uint32_t>(std::clamp(std::ceil(x0f), 0.0f, ffw));
+            uint32_t iy0 = static_cast<uint32_t>(std::clamp(std::ceil(y0f), 0.0f, ffh));
+            uint32_t ix1 = static_cast<uint32_t>(std::clamp(std::floor(x1f), 0.0f, ffw));
+            uint32_t iy1 = static_cast<uint32_t>(std::clamp(std::floor(y1f), 0.0f, ffh));
+            if (regs.clamp_region[2] != 0u || regs.clamp_region[3] != 0u) {
+                const uint32_t sx0 = regs.clamp_region[2] & 0x7FFu;
+                const uint32_t sx1 = (regs.clamp_region[2] >> 16) & 0x7FFu;
+                const uint32_t sy0 = regs.clamp_region[3] & 0x7FFu;
+                const uint32_t sy1 = (regs.clamp_region[3] >> 16) & 0x7FFu;
+                if (sx0 <= sx1 && sy0 <= sy1) {
+                    ix0 = std::max(ix0, sx0);
+                    iy0 = std::max(iy0, sy0);
+                    ix1 = std::min(ix1, sx1 + 1u);
+                    iy1 = std::min(iy1, sy1 + 1u);
+                } else {
+                    ix0 = ix1 = 0u;
+                }
+            }
+            if (ix0 < ix1 && iy0 < iy1) {
+                const uint8_t va8 = static_cast<uint8_t>(va);
+                const bool ate_always_pass = !regs.ate_enabled ||
+                                             (eval_ate_range(regs.atst, regs.aref, va8, va8) == AteRangeOutcome::AlwaysPass);
+                const bool full_color_mask = (regs.fb_mask == 0u) ||
+                                             (regs.fb_mask == 0xFF000000u && active_fb_psm_ == 0x01u);
+                if (!regs.abe_enabled && !regs.pabe_enabled && full_color_mask &&
+                    (ate_always_pass || regs.afail == 1u)) {
+                    can_kill_color = true;
+                }
+                if (!regs.zmsk && (ate_always_pass || regs.afail == 2u)) {
+                    can_kill_z = true;
+                }
+                if (can_kill_color || can_kill_z) {
+                    kill_rect_1x = DirtyRect{ix0, iy0, ix1, iy1};
+                }
+            }
+        }
+    }
     submit_indexed(regs, first_vtx, first_idx, idx_count, va, va,
                    xyoff_x, xyoff_y, tex_id, sampler_id, recomp_tag, tex_w, tex_h,
-                   dptr, sptr, is_tiled, tdx, tdy, tw, th);
+                   dptr, sptr, is_tiled, tdx, tdy, tw, th,
+                   can_kill_color ? &kill_rect_1x : nullptr,
+                   can_kill_z ? &kill_rect_1x : nullptr);
 }
 
 void VkGsRenderer::submit_triangle(
@@ -3980,6 +4335,7 @@ void VkGsRenderer::submit_triangle(
 bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept {
     flush_pending_twopass();
     if (tape_empty()) return true;
+    prune_overwritten_body_ops();
 
     // 1) Bloco Compute Preamble: todos os uploads TRXDIR=0, copias VRAM lineares e unswizzles antes de qualquer RenderPass!
     if (!preamble_ops_.empty()) {
