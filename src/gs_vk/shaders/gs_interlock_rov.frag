@@ -84,7 +84,7 @@ void main() {
     const GsPrimitiveState st = pc.state_buf.states[v_state_idx];
 
     if (st.clamp_region.z != 0u || st.clamp_region.w != 0u) {
-        uvec2 px = uvec2(gl_FragCoord.xy);
+        uvec2 px = uvec2(gl_FragCoord.xy / max(pc.upscale_factor, 1.0));
         uint x0 = st.clamp_region.z & 0x7FFu;
         uint x1 = (st.clamp_region.z >> 16) & 0x7FFu;
         uint y0 = st.clamp_region.w & 0x7FFu;

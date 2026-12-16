@@ -57,7 +57,7 @@ void main() {
     }
 
     vec2 ndc_xy = (fb_px * st.rt_inv_size) * 2.0 - 1.0;
-    float norm_z = clamp(in_pos_z * (1.0 / 16777215.0), 0.0, 1.0);
+    float norm_z = clamp(in_pos_z * (1.0 / 4294967295.0), 0.0, 1.0);
 
     gl_Position = vec4(ndc_xy, norm_z, 1.0);
 

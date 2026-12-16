@@ -103,9 +103,9 @@ vec2 apply_gs_clamp(vec2 uv, uvec4 clamp_reg, vec2 tex_inv_size) {
 void main() {
     const GsPrimitiveState st = pc.state_buf.states[v_state_idx];
 
-    // Scissor GS opcional via clamp_region[2..3]
+    // Scissor GS opcional via clamp_region[2..3] (em coordenadas 1x GS -> divide por upscale_factor)
     if (st.clamp_region.z != 0u || st.clamp_region.w != 0u) {
-        uvec2 px = uvec2(gl_FragCoord.xy);
+        uvec2 px = uvec2(gl_FragCoord.xy / max(pc.upscale_factor, 1.0));
         uint x0 = st.clamp_region.z & 0x7FFu;
         uint x1 = (st.clamp_region.z >> 16) & 0x7FFu;
         uint y0 = st.clamp_region.w & 0x7FFu;

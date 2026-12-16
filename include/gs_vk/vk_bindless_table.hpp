@@ -210,11 +210,22 @@ public:
         return 0u;
     }
 
-    void update_texture_view(uint32_t slot, VkImageView view) noexcept {
+    void release_texture_slot(uint32_t slot) {
+        if (slot < kMaxTextures) {
+            free_slots_.push_back(slot);
+        }
+    }
+
+    void clear_cache() noexcept {
+        cache_.clear();
+    }
+
+    void update_texture_view(uint32_t slot, VkImageView view,
+                             VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) noexcept {
         if (device_ == VK_NULL_HANDLE || slot >= kMaxTextures) return;
         VkDescriptorImageInfo img_info{};
         img_info.imageView   = view;
-        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        img_info.imageLayout = layout;
 
         VkWriteDescriptorSet write{};
         write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

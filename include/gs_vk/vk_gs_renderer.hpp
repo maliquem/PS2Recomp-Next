@@ -9,7 +9,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ps2::gs_vk {
@@ -31,13 +33,28 @@ struct GsIndirectDrawCmd {
 };
 
 struct VkGsRendererConfig {
-    uint32_t    fb_width              = 640u;
-    uint32_t    fb_height             = 448u;
-    float       upscale_factor        = 1.0f;
-    float       widescreen_aspect     = 1.0f;
-    bool        enable_validation     = false;
-    bool        headless              = true;
-    std::string shader_dir{};
+    uint32_t                 fb_width                 = 640u;
+    uint32_t                 fb_height                = 448u;
+    float                    upscale_factor           = 1.0f;
+    float                    widescreen_aspect        = 1.0f;
+    bool                     enable_validation        = false;
+    bool                     headless                 = true;
+    bool                     enable_swapchain         = false;
+    std::vector<std::string> host_instance_extensions{};
+    std::string              shader_dir{};
+};
+
+struct VkGsTelemetry {
+    double   rov_gpu_ms             = 0.0;
+    double   semaphore_wait_ms      = 0.0;
+    double   upload_buffer_mb       = 0.0;
+    double   uber_batch_coalescence = 1.0;
+    uint64_t frame_draws            = 0;
+    uint64_t frame_indirect_cmds    = 0;
+    uint64_t total_frames           = 0;
+    uint64_t rtt_hits               = 0;
+    uint64_t tex_cache_hits         = 0;
+    uint64_t tex_cache_misses       = 0;
 };
 
 // Montador de primitivas sem Geometry Shader (expande SPRITE e TRIANGLE_FAN no CPU/buffer)
@@ -123,21 +140,124 @@ public:
         std::vector<GsIndirectDrawCmd> cmds;
     };
 
+    static constexpr uint32_t kFramesInFlight = 2u;
+
+    struct FbKey {
+        uint32_t fbp = 0;
+        uint32_t fbw = 0;
+        uint32_t psm = 0;
+        bool operator==(const FbKey& o) const noexcept {
+            return fbp == o.fbp && fbw == o.fbw && psm == o.psm;
+        }
+    };
+    struct FbKeyHash {
+        std::size_t operator()(const FbKey& k) const noexcept {
+            return static_cast<std::size_t>(k.fbp) ^ (static_cast<std::size_t>(k.fbw) << 14) ^
+                   (static_cast<std::size_t>(k.psm) << 22);
+        }
+    };
+
 private:
+    struct FrameSlot {
+        VkCommandPool   cmd_pool    = VK_NULL_HANDLE;
+        VkCommandBuffer cmd_buf     = VK_NULL_HANDLE;
+        VkQueryPool     ts_pool     = VK_NULL_HANDLE;
+        uint64_t        pending_val = 0;
+        bool            ts_valid    = false;
+        bool            recording   = false;
+        VkDeviceSize    vb_cursor   = 0;
+        VkDeviceSize    ib_cursor   = 0;
+        VkDeviceSize    st_cursor   = 0;
+        VkDeviceSize    ind_cursor  = 0;
+        VkDeviceSize    up_cursor   = 0;
+        uint64_t        frame_draws = 0;
+        uint64_t        frame_cmds  = 0;
+        VkImage         present_img  = VK_NULL_HANDLE;
+        VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
+        VkImageView     present_view = VK_NULL_HANDLE;
+        uint32_t        present_w    = 0;
+        uint32_t        present_h    = 0;
+        bool            present_init = false;
+    };
+
+    struct ZbufTarget {
+        uint32_t       zbp             = 0;
+        uint32_t       hd_width        = 0;
+        uint32_t       hd_height       = 0;
+        VkImage        depth_img       = VK_NULL_HANDLE;
+        VkDeviceMemory depth_mem       = VK_NULL_HANDLE;
+        VkImageView    depth_view_r32ui = VK_NULL_HANDLE;
+        VkImage        fast_depth_img  = VK_NULL_HANDLE;
+        VkDeviceMemory fast_depth_mem  = VK_NULL_HANDLE;
+        VkImageView    fast_depth_view = VK_NULL_HANDLE;
+        bool           initialized     = false;
+        bool           fast_depth_dirty = true;
+    };
+
+    struct HdFramebuffer {
+        FbKey          key{};
+        uint32_t       width_1x         = 0;
+        uint32_t       height_1x        = 0;
+        uint32_t       hd_width         = 0;
+        uint32_t       hd_height        = 0;
+        VkImage        color_img        = VK_NULL_HANDLE;
+        VkDeviceMemory color_mem        = VK_NULL_HANDLE;
+        VkImageView    color_view_unorm = VK_NULL_HANDLE;
+        VkImageView    color_view_r32ui = VK_NULL_HANDLE;
+        uint32_t       bindless_tex_id  = 0;
+        bool           initialized      = false;
+        bool           rtt_valid        = false;
+        uint64_t       last_drawn_frame = 0;
+    };
+
+    struct RovPairKey {
+        uint64_t color_view = 0;
+        uint64_t depth_view = 0;
+        bool operator==(const RovPairKey& o) const noexcept {
+            return color_view == o.color_view && depth_view == o.depth_view;
+        }
+    };
+    struct RovPairKeyHash {
+        std::size_t operator()(const RovPairKey& k) const noexcept {
+            return static_cast<std::size_t>(k.color_view ^ (k.depth_view * 0x9E3779B97F4A7C15ULL));
+        }
+    };
+
+    struct CachedTexture {
+        VkImage         img        = VK_NULL_HANDLE;
+        VkDeviceMemory  mem        = VK_NULL_HANDLE;
+        VkImageView     view       = VK_NULL_HANDLE;
+        VkDescriptorSet unswz_set  = VK_NULL_HANDLE;
+        uint32_t        width      = 0;
+        uint32_t        height     = 0;
+        uint32_t        slot       = 0;
+        uint64_t        vram_gen   = 0;
+        uint64_t        last_frame = 0;
+    };
+
     VkGsRendererConfig       cfg_{};
+    std::string              device_name_{};
+    float                    timestamp_period_ns_ = 1.0f;
     VkInstance               instance_       = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT debug_msg_      = VK_NULL_HANDLE;
     VkPhysicalDevice         phys_dev_       = VK_NULL_HANDLE;
     VkDevice                 device_         = VK_NULL_HANDLE;
     uint32_t                 queue_family_   = 0;
     VkQueue                  queue_          = VK_NULL_HANDLE;
+    std::mutex               queue_mutex_{};
     VkCommandPool            cmd_pool_       = VK_NULL_HANDLE;
     VkCommandBuffer          cmd_buf_        = VK_NULL_HANDLE;
     VkSemaphore              timeline_sem_   = VK_NULL_HANDLE;
     uint64_t                 timeline_val_   = 0;
 
+    std::array<FrameSlot, kFramesInFlight> frames_{};
+    uint32_t                 cur_frame_           = 0;
+    uint64_t                 frame_counter_       = 1;
+    uint64_t                 vram_generation_     = 1;
     bool                     interlock_supported_ = false;
+    bool                     swapchain_enabled_   = false;
     uint32_t                 validation_errors_   = 0;
+    VkGsTelemetry            telemetry_{};
 
     // VRAM canônica de 4 MiB + Staging upload
     RingBuffer               vram_ssbo_{};
@@ -149,7 +269,7 @@ private:
     RingBuffer               state_bda_ring_{};
     RingBuffer               indirect_ring_{};
 
-    // Framebuffer alvo compartilhado (Color Attachment + r32ui Storage Image para Interlock!)
+    // Framebuffer alvo padrão (usado pelos testes headless/Fase 5)
     VkImage                  color_img_       = VK_NULL_HANDLE;
     VkDeviceMemory           color_mem_       = VK_NULL_HANDLE;
     VkImageView              color_view_unorm_ = VK_NULL_HANDLE;
@@ -163,6 +283,23 @@ private:
     VkDeviceMemory           fast_depth_mem_  = VK_NULL_HANDLE;
     VkImageView              fast_depth_view_ = VK_NULL_HANDLE;
 
+    // Multi-Framebuffer HD cache + shared Z-buffer cache + Texture cache
+    std::unordered_map<FbKey, HdFramebuffer, FbKeyHash>             fb_cache_{};
+    std::unordered_map<uint64_t, ZbufTarget>                        zb_cache_{};
+    std::unordered_map<RovPairKey, VkDescriptorSet, RovPairKeyHash> rov_pair_cache_{};
+    std::unordered_map<uint64_t, CachedTexture>                     tex_cache_{};
+    HdFramebuffer*           active_fb_       = nullptr;
+    ZbufTarget*              active_zb_       = nullptr;
+    VkDescriptorSet          active_rov_set_  = VK_NULL_HANDLE;
+    uint32_t                 active_fb_w_1x_  = 640u;
+    uint32_t                 active_fb_h_1x_  = 448u;
+    uint32_t                 active_fb_hd_w_  = 640u;
+    uint32_t                 active_fb_hd_h_  = 448u;
+    VkImage                  fallback_tex_img_  = VK_NULL_HANDLE;
+    VkDeviceMemory           fallback_tex_mem_  = VK_NULL_HANDLE;
+    VkImageView              fallback_tex_view_ = VK_NULL_HANDLE;
+    uint32_t                 fallback_tex_slot_ = 0u;
+
     // Bindless table (Set 0) e Rov targets descriptor set (Set 1)
     VkBindlessTable          bindless_{};
     VkDescriptorSetLayout    rov_set_layout_  = VK_NULL_HANDLE;
@@ -173,6 +310,7 @@ private:
     VkDescriptorSetLayout    compute_set_layout_   = VK_NULL_HANDLE;
     VkDescriptorSetLayout    unswizzle_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool         compute_pool_         = VK_NULL_HANDLE;
+    VkDescriptorPool         tex_unswz_pool_       = VK_NULL_HANDLE;
     VkDescriptorSet          upload_set_           = VK_NULL_HANDLE;
     VkDescriptorSet          unswizzle_set_        = VK_NULL_HANDLE;
     bool                     fast_depth_dirty_     = true;
@@ -201,6 +339,12 @@ private:
     [[nodiscard]] VkShaderModule load_shader_module(const std::string& path) const noexcept;
     [[nodiscard]] bool create_targets() noexcept;
     [[nodiscard]] bool create_pipelines() noexcept;
+    [[nodiscard]] bool ensure_frame_recording() noexcept;
+    [[nodiscard]] bool record_current_batches(VkCommandBuffer cmd, FrameSlot* slot) noexcept;
+    [[nodiscard]] VkDescriptorSet get_or_create_rov_set(VkImageView color_r32ui, VkImageView depth_r32ui) noexcept;
+    [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
+    void destroy_hd_caches(bool destroy_present = true) noexcept;
+    void destroy_tex_cache() noexcept;
 
 public:
     VkGsRenderer() = default;
@@ -214,8 +358,24 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] bool supports_fragment_interlock() const noexcept { return interlock_supported_; }
+    [[nodiscard]] bool swapchain_enabled() const noexcept { return swapchain_enabled_; }
     [[nodiscard]] uint32_t validation_error_count() const noexcept { return validation_errors_; }
     void increment_validation_error() noexcept { ++validation_errors_; }
+
+    // Handles Vulkan para integração zero-copy com swapchain/presenter do host
+    [[nodiscard]] VkInstance       vk_instance() const noexcept { return instance_; }
+    [[nodiscard]] VkPhysicalDevice vk_physical_device() const noexcept { return phys_dev_; }
+    [[nodiscard]] VkDevice         vk_device() const noexcept { return device_; }
+    [[nodiscard]] VkQueue          vk_queue() const noexcept { return queue_; }
+    [[nodiscard]] uint32_t         vk_queue_family() const noexcept { return queue_family_; }
+    [[nodiscard]] std::mutex&      queue_mutex() noexcept { return queue_mutex_; }
+    [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
+    [[nodiscard]] const VkGsTelemetry& telemetry() const noexcept { return telemetry_; }
+    [[nodiscard]] float            upscale_factor() const noexcept { return cfg_.upscale_factor; }
+
+    void set_upscale_factor(float factor) noexcept;
+    void reset_hd_caches() noexcept;
+    void wait_idle() noexcept;
 
     void set_hle_postfx_handler(HlePostProcessShader* handler) noexcept { hle_postfx_ = handler; }
     [[nodiscard]] bool dispatch_hle_postfx(const ps2::gif::HlePostProcessDesc& desc) noexcept;
@@ -223,11 +383,20 @@ public:
     // Inicializa u_ColorFB e u_DepthZB com valores exatos (para início de frame ou teste determinístico)
     [[nodiscard]] bool clear_targets(uint32_t clear_rgba_u32, uint32_t clear_depth_u32);
 
+    // Sincroniza VRAM canônica de 4 MiB inteira (init / savestate load)
+    [[nodiscard]] bool upload_vram_raw(const void* vram_bytes, std::size_t byte_len);
+
     // Envia dados HOST->LOCAL para a VRAM canônica de 4 MiB usando gs_swizzle_upload.comp
     [[nodiscard]] bool upload_vram_swizzled(
         uint32_t dbp, uint32_t dbw, uint32_t dpsm,
         uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
         const void* src_bytes, std::size_t byte_len);
+
+    // TRXDIR == 2 (Local->Local): copia/blit HD entre framebuffers ativos e atualiza geração de VRAM
+    [[nodiscard]] bool copy_vram_local_to_local(
+        uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t ssax, uint32_t ssay,
+        uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t dsax, uint32_t dsay,
+        uint32_t rrw, uint32_t rrh);
 
     // Decodifica textura da VRAM canônica + CLUT CSM1/CSM2 usando gs_unswizzle_clut.comp
     [[nodiscard]] bool unswizzle_vram_to_rgba8(
@@ -236,14 +405,35 @@ public:
         uint32_t tex_aem_ta, uint32_t width, uint32_t height,
         std::vector<uint32_t>& out_rgba_u32);
 
+    // Runtime contínuo: cache multi-FB HD por (FBP, FBW, PSM) + resolução RTT 6x HD / textura VRAM
+    [[nodiscard]] bool select_framebuffer(
+        uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t zbp,
+        uint32_t width_1x, uint32_t height_1x);
+    [[nodiscard]] bool clear_active_framebuffer(uint32_t clear_rgba_u32);
+    [[nodiscard]] uint32_t resolve_texture(
+        uint32_t tbp0, uint32_t tbw, uint32_t psm,
+        uint32_t cbp, uint32_t cpsm, uint32_t csm, uint32_t csa,
+        uint32_t tex_aem_ta, uint32_t width, uint32_t height,
+        bool& out_is_rtt,
+        uint32_t* out_rtt_off_x = nullptr, uint32_t* out_rtt_off_y = nullptr,
+        uint32_t* out_rtt_w = nullptr, uint32_t* out_rtt_h = nullptr);
+
     // Submete primitiva (expansão SPRITE / TRIANGLE) selecionando automaticamente Fast-Path vs Interlock
     void begin_batch() noexcept;
     void submit_sprite(const GsContextRegs& regs, const GsVertexHighRes& v0, const GsVertexHighRes& v1,
                        float xyoff_x, float xyoff_y, uint32_t tex_id = 0u, uint32_t sampler_id = 0u,
-                       uint32_t recomp_tag = 0u);
+                       uint32_t recomp_tag = 0u, uint32_t tex_w = 1u, uint32_t tex_h = 1u);
     void submit_triangle(const GsContextRegs& regs, const GsVertexHighRes& v0, const GsVertexHighRes& v1,
                          const GsVertexHighRes& v2, float xyoff_x, float xyoff_y,
-                         uint32_t tex_id = 0u, uint32_t sampler_id = 0u, uint32_t recomp_tag = 0u);
+                         uint32_t tex_id = 0u, uint32_t sampler_id = 0u, uint32_t recomp_tag = 0u,
+                         uint32_t tex_w = 1u, uint32_t tex_h = 1u);
+
+    // Ring-buffer de 2 frames-in-flight com Timeline Semaphore (sem vkQueueWaitIdle por frame!)
+    [[nodiscard]] bool prepare_present_frame(
+        uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
+        uint32_t disp_w_1x, uint32_t disp_h_1x,
+        VkImage& out_img, VkImageView& out_view,
+        uint32_t& out_w, uint32_t& out_h);
 
     // Grava CommandBuffer Vulkan 1.3 (Dynamic Rendering + BDA + Multi-Draw Indirect) e aguarda Timeline Semaphore
     [[nodiscard]] bool flush_and_wait();
