@@ -752,6 +752,22 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
             CHECK_EQ(dec_dst[0], src_px[0]);
             CHECK_EQ(dec_dst[32u * 64u + 17u], src_px[32u * 64u + 17u]);
             CHECK_EQ(dec_dst[63u * 64u + 63u], src_px[63u * 64u + 63u]);
+
+            // upload_vram_pages atualiza apenas pagina 5 sem corromper pagina 2 nem invalidar textura disjunta
+            bool is_rtt_i = false;
+            (void)renderer.resolve_texture(2u * 32u, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, 64u, 32u, is_rtt_i);
+            const uint64_t hits_i = renderer.telemetry().tex_cache_hits;
+            std::vector<uint8_t> staged(4u * 1024u * 1024u, 0xAAu);
+            std::memset(staged.data() + 5u * 8192u, 0x3Cu, 8192u);
+            ps2::gs_vk::VkGsRenderer::PageMask pm5{};
+            pm5.set(5u);
+            CHECK_TRUE(renderer.upload_vram_pages(staged.data(), staged.size(), pm5));
+            (void)renderer.resolve_texture(2u * 32u, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, 64u, 32u, is_rtt_i);
+            CHECK_TRUE(renderer.telemetry().tex_cache_hits > hits_i);
+            std::vector<uint8_t> rb2(4u * 1024u * 1024u, 0u);
+            CHECK_TRUE(renderer.download_vram_raw(rb2.data(), rb2.size()));
+            CHECK_EQ(rb2[5u * 8192u], 0x3Cu);
+            CHECK_TRUE(std::memcmp(rb2.data() + 2u * 8192u, rb.data() + 2u * 8192u, 8192u) == 0);
         }
     }
 

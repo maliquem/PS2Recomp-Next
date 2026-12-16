@@ -558,6 +558,9 @@ public:
     // Sincroniza VRAM canônica de 4 MiB inteira (init / savestate load)
     [[nodiscard]] bool upload_vram_raw(const void* vram_bytes, std::size_t byte_len);
 
+    // Sincroniza apenas as páginas marcadas em `pages` de volta para `vram_ssbo_` (sem invalidar o resto do cache)
+    [[nodiscard]] bool upload_vram_pages(const void* vram_bytes, std::size_t byte_len, const PageMask& pages);
+
     // Lê a VRAM canônica de 4 MiB de volta da GPU sob demanda (TRXDIR=1 / ReadVram / savestate save)
     [[nodiscard]] bool download_vram_raw(void* dst_bytes, std::size_t byte_len);
 
@@ -571,7 +574,7 @@ public:
     [[nodiscard]] bool copy_vram_local_to_local(
         uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t ssax, uint32_t ssay,
         uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t dsax, uint32_t dsay,
-        uint32_t rrw, uint32_t rrh);
+        uint32_t rrw, uint32_t rrh, bool* out_handled_hd = nullptr);
 
     // Decodifica textura da VRAM canônica + CLUT CSM1/CSM2 usando gs_unswizzle_clut.comp
     [[nodiscard]] bool unswizzle_vram_to_rgba8(

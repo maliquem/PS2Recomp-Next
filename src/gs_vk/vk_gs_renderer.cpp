@@ -1454,6 +1454,73 @@ bool VkGsRenderer::upload_vram_raw(const void* vram_bytes, std::size_t byte_len)
     return true;
 }
 
+bool VkGsRenderer::upload_vram_pages(const void* vram_bytes, std::size_t byte_len, const PageMask& pages) {
+    if (device_ == VK_NULL_HANDLE || vram_bytes == nullptr || byte_len == 0u) return false;
+    if (!pages.any()) return true;
+    const std::size_t max_len = std::min<std::size_t>(
+        byte_len, std::min<std::size_t>(static_cast<std::size_t>(vram_ssbo_.size), static_cast<std::size_t>(upload_staging_.size)));
+    if (frames_[cur_frame_].recording) {
+        flush_and_submit_open_slot(true);
+    } else {
+        wait_idle();
+    }
+
+    const auto* src = static_cast<const uint8_t*>(vram_bytes);
+    auto* dst = static_cast<uint8_t*>(upload_staging_.mapped);
+    std::vector<VkBufferCopy> copies;
+    copies.reserve(16u);
+    uint32_t p = 0u;
+    auto has_page = [&](uint32_t idx) noexcept { return ((pages.w[idx >> 6u] >> (idx & 63u)) & 1ull) != 0ull; };
+    while (p < 512u) {
+        if (!has_page(p)) { ++p; continue; }
+        const uint32_t start = p;
+        while (p < 512u && has_page(p)) ++p;
+        const std::size_t ofs = static_cast<std::size_t>(start) * 8192u;
+        if (ofs >= max_len) break;
+        const std::size_t len = std::min<std::size_t>(static_cast<std::size_t>(p - start) * 8192u, max_len - ofs);
+        std::memcpy(dst + ofs, src + ofs, len);
+        copies.push_back(VkBufferCopy{ofs, ofs, len});
+        const std::size_t c0 = ofs / 64u;
+        const std::size_t cn = len / 64u;
+        for (std::size_t c = c0; c < c0 + cn; ++c) {
+            const uint8_t* col = src + c * 64u;
+            bool gt = false;
+            for (std::size_t i = 0u; i < 16u; ++i) {
+                if (col[i * 4u + 3u] > 0x80u) { gt = true; break; }
+            }
+            col_alpha_gt128_.set(c, gt);
+        }
+    }
+    if (copies.empty()) return true;
+
+    vkResetCommandBuffer(cmd_buf_, 0);
+    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    vkBeginCommandBuffer(cmd_buf_, &cbi);
+    vkCmdCopyBuffer(cmd_buf_, upload_staging_.buffer, vram_ssbo_.buffer, static_cast<uint32_t>(copies.size()), copies.data());
+    VkMemoryBarrier2 mb{};
+    mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask  = VK_PIPELINE_STAGE_2_COPY_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1u, &mb, 0u, nullptr, 0u, nullptr};
+    vkCmdPipelineBarrier2(cmd_buf_, &dep);
+    vkEndCommandBuffer(cmd_buf_);
+
+    const uint64_t signal_val = ++timeline_val_;
+    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd_buf_, 0};
+    VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timeline_sem_, signal_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1u, &cbsi, 1u, &ssi};
+    {
+        std::scoped_lock lk(queue_mutex_);
+        if (vkQueueSubmit2(queue_, 1u, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    }
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1u, &timeline_sem_, &signal_val};
+    if (vkWaitSemaphores(device_, &wi, UINT64_MAX) != VK_SUCCESS) return false;
+    mark_pages_written(pages);
+    return true;
+}
+
 bool VkGsRenderer::download_vram_raw(void* dst_bytes, std::size_t byte_len) {
     if (device_ == VK_NULL_HANDLE || dst_bytes == nullptr || byte_len == 0u) return false;
     const std::size_t max_len = std::min<std::size_t>(
@@ -1631,8 +1698,9 @@ bool VkGsRenderer::upload_vram_swizzled(
 bool VkGsRenderer::copy_vram_local_to_local(
     uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t ssax, uint32_t ssay,
     uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t dsax, uint32_t dsay,
-    uint32_t rrw, uint32_t rrh)
+    uint32_t rrw, uint32_t rrh, bool* out_handled_hd)
 {
+    if (out_handled_hd != nullptr) *out_handled_hd = false;
     if (device_ == VK_NULL_HANDLE || rrw == 0u || rrh == 0u) return true;
 
     const bool is_linear_page_stream_ct32 = [&]() noexcept -> bool {
@@ -1786,6 +1854,7 @@ bool VkGsRenderer::copy_vram_local_to_local(
         }
         dst_fb->rtt_valid        = true;
         dst_fb->last_drawn_frame = frame_counter_;
+        if (out_handled_hd != nullptr) *out_handled_hd = true;
         return true;
     }
 
@@ -1818,6 +1887,7 @@ bool VkGsRenderer::copy_vram_local_to_local(
     dst_fb->cpu_needs_rtt_prep = false;
     dst_fb->rtt_valid          = true;
     dst_fb->last_drawn_frame   = frame_counter_;
+    if (out_handled_hd != nullptr) *out_handled_hd = true;
     return true;
 }
 
