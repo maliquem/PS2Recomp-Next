@@ -33,6 +33,8 @@ struct alignas(16) GsPrimitiveState {
     uint32_t fb_mask;
     uint32_t fog_color_rgb;
     uint32_t recomp_tag;
+    uint32_t _pad0 = 0u;
+    uint32_t _pad1 = 0u;
 
     [[nodiscard]] bool operator==(const GsPrimitiveState& o) const noexcept {
         return std::memcmp(this, &o, sizeof(GsPrimitiveState)) == 0;

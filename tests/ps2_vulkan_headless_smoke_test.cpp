@@ -921,6 +921,38 @@ void test_vulkan_headless_compute_swizzle_and_rov_interlock() {
                                    make_uv(24.0f, 8.0f, 16.5f, 8.5f, 0x80808080u), 0.0f, 0.0f, cslot, 0u, 0u, kW, kH);
             CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
             CHECK_EQ(renderer.telemetry().frame_self_rtt_copies, 2u);
+
+            // 6) Regressao /analise 6.1: Z-only Fast-Path (fb_mask=0xFFFFFFFF) antes de sample cross-FB (0 validation errors),
+            //    CLAMP_TO_EDGE em u >= fb_w (borda fb_w-1 suja dispara copia), e STQ Self-RTT
+            CHECK_TRUE(renderer.select_framebuffer(kBgFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            ps2::gs_vk::GsContextRegs zonly{};
+            zonly.fb_mask = 0xFFFFFFFFu;
+            renderer.submit_sprite(zonly, make_v(0.0f, 0.0f, 300.0f, 0x80FFFFFFu), make_v(16.0f, 16.0f, 300.0f, 0x80FFFFFFu), 0.0f, 0.0f);
+            CHECK_TRUE(renderer.select_framebuffer(kUiFbp, 1u, 0x00u, 0u, kW, kH, 0x31u));
+            const uint32_t bg_slot = renderer.resolve_texture(kBgFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+            renderer.submit_sprite(rtt_r, make_uv(0.0f, 0.0f, 0.0f, 0.0f, 0x80808080u),
+                                   make_uv(16.0f, 16.0f, 16.0f, 16.0f, 0x80808080u), 0.0f, 0.0f, bg_slot, 0u, 0u, kW, kH);
+            CHECK_TRUE(renderer.clear_active_framebuffer(0x80102030u));
+            const uint32_t eslot = renderer.resolve_texture(kUiFbp, 1u, 0x00u, 0u, 0u, 0u, 0u, 0u, kW, kH, is_rtt);
+            renderer.submit_sprite(rtt_r, make_uv(0.0f, 0.0f, 0.0f, 0.0f, 0x80808080u),
+                                   make_uv(4.0f, 4.0f, 4.0f, 4.0f, 0x80808080u), 0.0f, 0.0f, eslot, 0u, 0u, kW, kH);
+            renderer.submit_sprite(solid, make_v(static_cast<float>(kW - 1u), 0.0f, 200.0f, 0x800000FFu),
+                                   make_v(static_cast<float>(kW), 8.0f, 200.0f, 0x800000FFu), 0.0f, 0.0f);
+            // u = kW + 10 (>= fb_w) com CLAMP_TO_EDGE -> amostra borda kW-1 -> deve disparar 2a copia!
+            renderer.submit_sprite(rtt_r, make_uv(16.0f, 0.0f, static_cast<float>(kW + 10u), 0.5f, 0x80808080u),
+                                   make_uv(20.0f, 4.0f, static_cast<float>(kW + 14u), 4.5f, 0x80808080u), 0.0f, 0.0f, eslot, 0u, 0u, kW, kH);
+            // STQ (UseUV=0) lendo [0, 0.25] com triangulo gigante (sem UB de overflow float->int32)
+            auto make_stq = [](float x, float y, float s, float t, float q) {
+                ps2::gs_vk::GsVertexHighRes v{};
+                v.pos_xy[0] = x; v.pos_xy[1] = y; v.pos_z = 200.0f; v.q = q;
+                v.st[0] = s; v.st[1] = t; v.rgba = 0x80808080u; v.fog_flags = 0u;
+                return v;
+            };
+            renderer.submit_triangle(rtt_r, make_stq(32.0f, 32.0f, 0.0f, 0.0f, 1.0f),
+                                     make_stq(1e20f, 32.0f, 0.0625f, 0.0f, 1.0f),
+                                     make_stq(32.0f, 48.0f, 0.0f, 0.0625f, 1e-20f), 0.0f, 0.0f, eslot, 0u, 0u, kW, kH);
+            CHECK_TRUE(renderer.prepare_present_frame(kUiFbp, 1u, 0x00u, kW, kH, p_img, p_view, pw, ph));
+            CHECK_TRUE(renderer.telemetry().frame_self_rtt_copies >= 2u);
             renderer.wait_idle();
             renderer.reset_hd_caches();
         }

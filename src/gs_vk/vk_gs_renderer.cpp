@@ -165,12 +165,12 @@ inline VkGsRenderer::DirtyRect compute_prim_dest_rect_1x(
         if (y < min_y) min_y = y;
         if (y > max_y) max_y = y;
     }
-    const int32_t ix0 = std::clamp(static_cast<int32_t>(std::floor(min_x)), 0, static_cast<int32_t>(fb_w));
-    const int32_t iy0 = std::clamp(static_cast<int32_t>(std::floor(min_y)), 0, static_cast<int32_t>(fb_h));
-    const int32_t ix1 = std::clamp(static_cast<int32_t>(std::ceil(max_x)), 0, static_cast<int32_t>(fb_w));
-    const int32_t iy1 = std::clamp(static_cast<int32_t>(std::ceil(max_y)), 0, static_cast<int32_t>(fb_h));
-    uint32_t x0 = static_cast<uint32_t>(ix0), y0 = static_cast<uint32_t>(iy0);
-    uint32_t x1 = static_cast<uint32_t>(ix1), y1 = static_cast<uint32_t>(iy1);
+    const float ffw = static_cast<float>(fb_w);
+    const float ffh = static_cast<float>(fb_h);
+    uint32_t x0 = static_cast<uint32_t>(std::clamp(std::floor(min_x), 0.0f, ffw));
+    uint32_t y0 = static_cast<uint32_t>(std::clamp(std::floor(min_y), 0.0f, ffh));
+    uint32_t x1 = static_cast<uint32_t>(std::clamp(std::ceil(max_x), 0.0f, ffw));
+    uint32_t y1 = static_cast<uint32_t>(std::clamp(std::ceil(max_y), 0.0f, ffh));
     if (regs.clamp_region[2] != 0u || regs.clamp_region[3] != 0u) {
         const uint32_t sx0 = regs.clamp_region[2] & 0x7FFu;
         const uint32_t sx1 = (regs.clamp_region[2] >> 16) & 0x7FFu;
@@ -207,8 +207,8 @@ inline VkGsRenderer::DirtyRect compute_prim_sample_rect_1x(
             if (q > 0.0f) has_pos_q = true;
             else has_neg_q = true;
             const float inv_q = 1.0f / q;
-            u = verts[i].st[0] * inv_q * static_cast<float>(tex_w);
-            v = verts[i].st[1] * inv_q * static_cast<float>(tex_h);
+            u = verts[i].st[0] * inv_q * static_cast<float>(fb_w);
+            v = verts[i].st[1] * inv_q * static_cast<float>(fb_h);
         }
         if (!std::isfinite(u) || !std::isfinite(v)) return full;
         if (u < min_u) min_u = u;
@@ -218,10 +218,8 @@ inline VkGsRenderer::DirtyRect compute_prim_sample_rect_1x(
     }
     if (has_pos_q && has_neg_q) return full;
 
-    const float pad = ((sampler_id & 1u) != 0u) ? (0.5f / std::max(upscale, 1.0f)) : 0.0f;
-    min_u -= pad; max_u += pad;
-    min_v -= pad; max_v += pad;
-
+    const float ffw = static_cast<float>(fb_w);
+    const float ffh = static_cast<float>(fb_h);
     const bool repeat_sampler = (sampler_id & 2u) != 0u;
     const uint32_t wms = regs.clamp_region[0] & 3u;
     const uint32_t wmt = (regs.clamp_region[0] >> 2) & 3u;
@@ -232,7 +230,7 @@ inline VkGsRenderer::DirtyRect compute_prim_sample_rect_1x(
         min_u = std::clamp(min_u, lo, hi);
         max_u = std::clamp(max_u, lo, hi);
     } else if (wms == 3u || (wms == 0u && repeat_sampler && (min_u < 0.0f || max_u > static_cast<float>(tex_w)))) {
-        min_u = 0.0f; max_u = static_cast<float>(fb_w);
+        min_u = 0.0f; max_u = ffw;
     }
     if (wmt == 2u) {
         float lo = static_cast<float>(regs.clamp_region[1] & 0x3FFu);
@@ -241,17 +239,22 @@ inline VkGsRenderer::DirtyRect compute_prim_sample_rect_1x(
         min_v = std::clamp(min_v, lo, hi);
         max_v = std::clamp(max_v, lo, hi);
     } else if (wmt == 3u || (wmt == 0u && repeat_sampler && (min_v < 0.0f || max_v > static_cast<float>(tex_h)))) {
-        min_v = 0.0f; max_v = static_cast<float>(fb_h);
+        min_v = 0.0f; max_v = ffh;
     }
 
-    const int32_t ix0 = std::clamp(static_cast<int32_t>(std::floor(min_u)), 0, static_cast<int32_t>(fb_w));
-    const int32_t iy0 = std::clamp(static_cast<int32_t>(std::floor(min_v)), 0, static_cast<int32_t>(fb_h));
-    int32_t ix1 = std::clamp(static_cast<int32_t>(std::ceil(max_u)), 0, static_cast<int32_t>(fb_w));
-    int32_t iy1 = std::clamp(static_cast<int32_t>(std::ceil(max_v)), 0, static_cast<int32_t>(fb_h));
-    if (ix1 == ix0 && ix0 < static_cast<int32_t>(fb_w)) ++ix1;
-    if (iy1 == iy0 && iy0 < static_cast<int32_t>(fb_h)) ++iy1;
-    return VkGsRenderer::DirtyRect{static_cast<uint32_t>(ix0), static_cast<uint32_t>(iy0),
-                                   static_cast<uint32_t>(ix1), static_cast<uint32_t>(iy1)};
+    // Pad bilinear aplicado APOS REGION_CLAMP (shaders aplicam apply_gs_clamp antes de texture())
+    const float pad = ((sampler_id & 1u) != 0u) ? (0.5f / std::max(upscale, 1.0f)) : 0.0f;
+    min_u -= pad; max_u += pad;
+    min_v -= pad; max_v += pad;
+
+    uint32_t ix0 = static_cast<uint32_t>(std::clamp(std::floor(min_u), 0.0f, ffw));
+    uint32_t iy0 = static_cast<uint32_t>(std::clamp(std::floor(min_v), 0.0f, ffh));
+    uint32_t ix1 = static_cast<uint32_t>(std::clamp(std::ceil(max_u), 0.0f, ffw));
+    uint32_t iy1 = static_cast<uint32_t>(std::clamp(std::ceil(max_v), 0.0f, ffh));
+    // CLAMP_TO_EDGE: UV >= fb_w (ou fb_h) ainda amostra a borda fb_w-1 (ou fb_h-1)
+    if (ix0 >= fb_w) { ix0 = fb_w - 1u; ix1 = fb_w; } else if (ix1 <= ix0) { ix1 = ix0 + 1u; }
+    if (iy0 >= fb_h) { iy0 = fb_h - 1u; iy1 = fb_h; } else if (iy1 <= iy0) { iy1 = iy0 + 1u; }
+    return VkGsRenderer::DirtyRect{ix0, iy0, ix1, iy1};
 }
 
 inline VkGsRenderer::PageMask compute_texture_pages(
@@ -3229,9 +3232,6 @@ void VkGsRenderer::submit_indexed(
     const DirtyRect* dest_rect_1x, const DirtyRect* sample_rect_1x,
     bool is_tiled_sprite, float tile_dx, float tile_dy, float tile_w, float tile_h)
 {
-    if (dest_rect_1x != nullptr && dest_rect_1x->empty()) {
-        return; // Primitiva totalmente fora de SCISSOR/FB: nao dispara SelfRttCopy nem quebra passe em tiles
-    }
     const GsPrimitiveState st = regs.to_primitive_state(
         xyoff_x, xyoff_y, active_fb_w_1x_, active_fb_h_1x_, tex_w, tex_h, tex_id, sampler_id, recomp_tag);
     // Snapshot Self-RTT sob demanda:
@@ -3346,20 +3346,23 @@ void VkGsRenderer::submit_indexed(
     }
 
     const bool writes_z = !regs.zmsk && !(regs.ate_enabled && regs.atst == 0u && regs.afail != 2u);
-    if (active_fb_ != nullptr && regs.fb_mask != 0xFFFFFFFFu) {
-        const DirtyRect drect = (dest_rect_1x != nullptr)
-                                    ? *dest_rect_1x
-                                    : DirtyRect{0u, 0u, active_fb_->width_1x, active_fb_->height_1x};
-        if (!drect.empty()) {
-            ++active_fb_->write_gen;
-            active_fb_->cpu_needs_rtt_prep = true;
-            if (self_rtt_valid_ && self_rtt_fb_key_ == active_fb_key_) {
-                if (drect.x0 == 0u && drect.y0 == 0u &&
-                    drect.x1 >= active_fb_->width_1x && drect.y1 >= active_fb_->height_1x) {
-                    invalidate_self_rtt();
-                } else {
-                    self_rtt_dirty_1x_.unite(drect);
-                    mark_dirty_bits_rect(self_rtt_dirty_bits_, self_rtt_bits_w_, self_rtt_bits_h_, drect);
+    if (active_fb_ != nullptr) {
+        // Draw Fast-Path Z-only (fb_mask == 0xFFFFFFFF) ainda transiciona color_layout -> COLOR_ATTACHMENT_OPTIMAL
+        active_fb_->cpu_needs_rtt_prep = true;
+        if (regs.fb_mask != 0xFFFFFFFFu) {
+            const DirtyRect drect = (dest_rect_1x != nullptr)
+                                        ? *dest_rect_1x
+                                        : DirtyRect{0u, 0u, active_fb_->width_1x, active_fb_->height_1x};
+            if (!drect.empty()) {
+                ++active_fb_->write_gen;
+                if (self_rtt_valid_ && self_rtt_fb_key_ == active_fb_key_) {
+                    if (drect.x0 == 0u && drect.y0 == 0u &&
+                        drect.x1 >= active_fb_->width_1x && drect.y1 >= active_fb_->height_1x) {
+                        invalidate_self_rtt();
+                    } else {
+                        self_rtt_dirty_1x_.unite(drect);
+                        mark_dirty_bits_rect(self_rtt_dirty_bits_, self_rtt_bits_w_, self_rtt_bits_h_, drect);
+                    }
                 }
             }
         }
@@ -3424,7 +3427,6 @@ void VkGsRenderer::submit_sprite(
     float xyoff_x, float xyoff_y, uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
     uint32_t tex_w, uint32_t tex_h)
 {
-    ensure_tape_ring_space(4u, 6u, 1u, 1u);
     DirtyRect drect{}, srect{};
     const DirtyRect* dptr = nullptr;
     const DirtyRect* sptr = nullptr;
@@ -3447,10 +3449,12 @@ void VkGsRenderer::submit_sprite(
                 const bool uv1 = ((v1.fog_flags >> 9) & 1u) != 0u;
                 const float dx0 = v0.pos_xy[0] - xyoff_x, dy0 = v0.pos_xy[1] - xyoff_y;
                 const float dx1 = v1.pos_xy[0] - xyoff_x, dy1 = v1.pos_xy[1] - xyoff_y;
-                const float u0 = uv0 ? (v0.st[0] - 0.5f) : (v0.st[0] * static_cast<float>(tex_w));
-                const float u1 = uv1 ? (v1.st[0] - 0.5f) : (v1.st[0] * static_cast<float>(tex_w));
-                const float w0 = uv0 ? (v0.st[1] - 0.5f) : (v0.st[1] * static_cast<float>(tex_h));
-                const float w1 = uv1 ? (v1.st[1] - 0.5f) : (v1.st[1] * static_cast<float>(tex_h));
+                const float ffw = static_cast<float>(active_fb_->width_1x);
+                const float ffh = static_cast<float>(active_fb_->height_1x);
+                const float u0 = uv0 ? (v0.st[0] - 0.5f) : (v0.st[0] * ffw);
+                const float u1 = uv1 ? (v1.st[0] - 0.5f) : (v1.st[0] * ffw);
+                const float w0 = uv0 ? (v0.st[1] - 0.5f) : (v0.st[1] * ffh);
+                const float w1 = uv1 ? (v1.st[1] - 0.5f) : (v1.st[1] * ffh);
                 if (uv0 == uv1 && (uv0 || (v0.q == 1.0f && v1.q == 1.0f)) &&
                     recomp_tag != 2u &&
                     std::isfinite(dx0) && std::isfinite(dx1) && std::isfinite(u0) && std::isfinite(u1) &&
@@ -3469,6 +3473,7 @@ void VkGsRenderer::submit_sprite(
             }
         }
     }
+    ensure_tape_ring_space(4u, 6u, 1u, 1u);
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_sprite(v0, v1);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
@@ -3482,7 +3487,6 @@ void VkGsRenderer::submit_triangle(
     float xyoff_x, float xyoff_y, uint32_t tex_id, uint32_t sampler_id, uint32_t recomp_tag,
     uint32_t tex_w, uint32_t tex_h)
 {
-    ensure_tape_ring_space(3u, 3u, 1u, 1u);
     DirtyRect drect{}, srect{};
     const DirtyRect* dptr = nullptr;
     const DirtyRect* sptr = nullptr;
@@ -3502,6 +3506,7 @@ void VkGsRenderer::submit_triangle(
             }
         }
     }
+    ensure_tape_ring_space(3u, 3u, 1u, 1u);
     const uint32_t first_idx = static_cast<uint32_t>(assembler_.indices.size());
     assembler_.append_triangle(v0, v1, v2);
     const uint32_t idx_count = static_cast<uint32_t>(assembler_.indices.size()) - first_idx;
