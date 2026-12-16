@@ -19,17 +19,20 @@ class SpscRingQueue {
 
     alignas(64) std::atomic<std::size_t> head_{0};
     alignas(64) std::size_t cached_tail_{0};
+    std::size_t staged_head_{0};
 
     alignas(64) std::atomic<std::size_t> tail_{0};
     alignas(64) std::size_t cached_head_{0};
+
+    alignas(64) std::atomic<bool> consumer_sleeping_{false};
 
     alignas(64) T slots_[CapacityPow2]{};
 
 public:
     static constexpr std::size_t capacity() noexcept { return CapacityPow2; }
 
-    [[nodiscard]] bool try_push(const T& item) noexcept {
-        const std::size_t h = head_.load(std::memory_order_relaxed);
+    [[nodiscard]] bool try_push_staged(const T& item) noexcept {
+        const std::size_t h = staged_head_;
         if (h - cached_tail_ == CapacityPow2) {
             cached_tail_ = tail_.load(std::memory_order_acquire);
             if (h - cached_tail_ == CapacityPow2) {
@@ -37,7 +40,36 @@ public:
             }
         }
         slots_[h & kMask] = item;
-        head_.store(h + 1, std::memory_order_release);
+        staged_head_ = h + 1;
+        return true;
+    }
+
+    std::size_t publish() noexcept {
+        const std::size_t h = head_.load(std::memory_order_relaxed);
+        const std::size_t n = staged_head_ - h;
+        if (n > 0u) {
+            head_.store(staged_head_, std::memory_order_release);
+        }
+        return n;
+    }
+
+    [[nodiscard]] std::size_t pending_staged() const noexcept {
+        return staged_head_ - head_.load(std::memory_order_relaxed);
+    }
+
+    void set_consumer_sleeping(bool sleeping) noexcept {
+        consumer_sleeping_.store(sleeping, std::memory_order_seq_cst);
+    }
+
+    [[nodiscard]] bool consumer_sleeping() const noexcept {
+        return consumer_sleeping_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool try_push(const T& item) noexcept {
+        if (!try_push_staged(item)) {
+            return false;
+        }
+        head_.store(staged_head_, std::memory_order_release);
         return true;
     }
 

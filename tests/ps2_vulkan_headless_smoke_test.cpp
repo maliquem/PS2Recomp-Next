@@ -791,6 +791,38 @@ int main() {
     std::printf("[ RUN      ] Integration.GifArbitratorAndIopAsyncService\n");
     test_gif_arbitrator_and_iop_async_service();
 
+    std::printf("[ RUN      ] Integration.SpscRingQueueBatchPublishAndSleepFlag\n");
+    {
+        ps2::runtime::SpscRingQueue<uint32_t, 8u> q;
+        CHECK_TRUE(!q.consumer_sleeping());
+        q.set_consumer_sleeping(true);
+        CHECK_TRUE(q.consumer_sleeping());
+        q.set_consumer_sleeping(false);
+        CHECK_TRUE(!q.consumer_sleeping());
+        for (uint32_t i = 1u; i <= 8u; ++i) CHECK_TRUE(q.try_push_staged(i));
+        CHECK_TRUE(!q.try_push_staged(9u));
+        CHECK_TRUE(q.empty());
+        CHECK_EQ(q.pending_staged(), 8u);
+        CHECK_EQ(q.publish(), 8u);
+        CHECK_EQ(q.pending_staged(), 0u);
+        CHECK_EQ(q.size_approx(), 8u);
+        CHECK_EQ(q.publish(), 0u);
+        for (uint32_t i = 1u; i <= 8u; ++i) {
+            uint32_t out = 0u;
+            CHECK_TRUE(q.try_pop(out));
+            CHECK_EQ(out, i);
+        }
+        CHECK_TRUE(q.empty());
+        // Mistura try_push_staged + try_push publica ambos em ordem FIFO
+        CHECK_TRUE(q.try_push_staged(100u));
+        CHECK_TRUE(q.try_push(200u));
+        CHECK_EQ(q.size_approx(), 2u);
+        uint32_t a = 0u, b = 0u;
+        CHECK_TRUE(q.try_pop(a) && q.try_pop(b));
+        CHECK_EQ(a, 100u);
+        CHECK_EQ(b, 200u);
+    }
+
 #if PS2_HAS_VULKAN_HEADERS
     std::printf("[ RUN      ] VulkanHeadless.ComputeSwizzleClutAndRovInterlockOracle\n");
     test_vulkan_headless_compute_swizzle_and_rov_interlock();
