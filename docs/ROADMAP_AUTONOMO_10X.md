@@ -114,7 +114,7 @@ flowchart LR
 | **Fase 2** *(Concluída)* | **FastMem 4 GiB & Kernel EE de Micro-Fibras** | `FastMemArena` 4 GiB (`VirtualAlloc2` + `MapViewOfFile3`, 10 views + VEH MMIO x86-64/VEX), `MicroFiber` x86-64 (`~11–12,5 ns/switch`), `FlatFnTable` `O(1)` 2 níveis, `EeKernel` Sony completo (`Threads`, `Semas`, `EventFlags`, `Timers`, `INTC`/`DMAC`, `Alarms` auto-reagendáveis, `VBlank`, Syscalls) e SaveStates `PS2S` (`LZ4` AVX2 + `XXH3-64`, `33,6 MB -> 130 KB` em `6,7 ms`). | **8/8 suítes CTest verdes (`2,06s`, `0` warnings `-Werror`, replay determinístico bit-exato)**. | `neon-xhigh` + `neon-high` |
 | **Fase 3** *(Concluída)* | **IOP Híbrido Real + SPU2 AVX2 Completo** | `deflate_codec` (RFC 1951/1950), `IopCore` (20 libs Sony HLE `O(1)`), `IrxLoader`/`IOPRP`, `R3000aMiniJit` x86-64 (cache de 6 GPRs + SMC `O(1)`), `CdvdVfs` (`.ISO`/`.BIN`/`.CHD` v5 + Overlay VFS), `McServHle` (ECC Hamming `528 B` + Folder Card), `PadManHle` (seq-lock DMA `32 B`), `Spu2Avx2` (48 vozes SoA AVX2, PS-ADPCM, ADSR/PMON/Noise, Reverb IIR + tap Float32 `48 kHz`), `IopSubsystem` e `PS2S` v1.1 (`IOPM`+`SPU2`). | **10/10 suítes CTest verdes (`3,65s`, `0` warnings `-Werror`, Mini-JIT `35,46x`, SPU2 48v+Reverb `0,137 ms/f`, Thread 3 combinada `0,087 ms/f`)**. | `neon-high` / `neon-xhigh` |
 | **Fase 4** *(Concluída)* | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `R5900Decoder` + `R5900RefInterpreter` (MIPS III/R5900, MMI 128-bit, COP1 não-IEEE 754, VU0 Macro), `ElfAnalyzer` sem Ghidra (4 passadas: CFG + VSA jump tables + banco SDK/Syscall Sony), `r5900_runtime_ops`, `SsaLifterEmitter` (promoção escalar 64-bit, dobramento estático MMIO `0` VEH, sharding C++20 + `FlatFnTable`), CLI `ps2_next_recomp` e `Vu1MicroJit` dinâmico com invalidação SMC. | **12/12 suítes CTest verdes (`19,71s`, `0` warnings `-Werror`, paridade bit-exata via DLL `clang++ -shared -Werror`, `0` traps VEH MMIO, `SLPM_620.98`: `14.438` funcs / `976` jump tables em `0,63s`, `SLPM_653.78`: `16.981` funcs / `1.726` jump tables em `0,98s`, `< 2,0s` cada)**. | `neon-high` / `neon-xhigh` |
-| **Fase 5** | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | Janela SDL3 + Swapchain Vulkan 1.3 VRR, áudio WASAPI/SDL3 low-latency, FMV `MPEG2/PSS`, HD Texture Pack `BC7`/`xxh3-64`, Widescreen Semântico, HDR10/scRGB, Smooth Motion e `--qa-dump`. | App standalone abrindo janela/áudio e passando 100% em `agy-vision` (`VIS_*` e `AUD_*`). | `neon-xhigh` + `hydrogen-high` |
+| **Fase 5** *(Concluída)* | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | `AudioSink` (SPSC `48 kHz` Float32, soft-knee limiter, SDL3/WASAPI/Null), `PssDemuxer` + `Mpeg2IpuDecoder` AVX2, `QaDumper` (`RQABUF01` + BLAKE3 + WAV) & `BenchHarness`, `VkFrameGraph` (3 compute shaders SPIR-V: Smooth Motion ME+Warp, HDR10 ST.2084 PQ / scRGB, UI `4:3` semântico), `VkWindowHost`/`VkSwapchainPresenter` (Win32 `--hidden-window` sem roubo de foco + SDL3 dinâmico + VRR/HDR) e executável `ps2_next_host`. | **14/14 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation, `agy-vision check-dump` 100% `passed: true` em SDR `4:3` 2x, HDR `scRGB`+Smooth Motion `16:9` 2x e `HDR10`+`.PSS` FMV)**. | `neon-xhigh` + `hydrogen-high` |
 | **Fase 6** | **`ps2_port_sdk` Universal** | `HookRegistry`, `NativeMenuKit` (6 abas GS sem RmlUi), `PcInputKit`, `PromptIcons`, `CursorKit` e `L10nOverlayKit` (`.jsonl` `GameTranslation` + VWF HD) em `include/sdk/`. | Exemplo/teste plugando menu de 6 abas e mouse PC em `<= 80` linhas de callbacks. | `hydrogen-high` |
 | **Fase 7** | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo. | Paridade visual/áudio total no `agy-vision` + `< 3,0 ms/f` (Busin 1 6x) e `< 5,0 ms/f` (Busin 0 B1F/Town 6x) no `PerformanceHelper`. | `neon-high` + `helium-medium` |
 
@@ -424,3 +424,140 @@ public:
 | **`ps2_r5900_vu0_lifter_tests`** *(Suíte #12 — Parte 4B)* | **1. `SsaLifterParityVsInterpreter`** | Paridade bit-a-bit entre código C++20 emitido pelo `SsaLifterEmitter` (com promoção escalar 64-bit vs `__m128i` e registro em lote `FlatFnTable`) e `R5900RefInterpreter` em R5900, MMI, COP1 e VU0 Macro. |
 | **`ps2_r5900_vu0_lifter_tests`** | **2. `StaticMmioFoldingAndSharding`** | Dobramento estático de acessos `0x1000xxxx`/`0x1200xxxx` sem traps VEH, emissão multi-shard `< 1,5 s` e validação da CLI `ps2_next_recomp`. |
 | **`ps2_r5900_vu0_lifter_tests`** | **3. `Vu1MicroJitDynamicFallback`** | Execução de microcódigo VLIW VU0/VU1 modificado em runtime com paridade contra o compilador AOT estático sob `ScopedPs2Mxcsr` e despacho correto de `XGKICK`. |
+
+---
+
+## 9. Especificação Técnica Detalhada da Fase 5 — Host PC Moderno, Pipeline HD/HDR, Smooth Motion & `--qa-dump`
+
+### 9.1 Mapa Completo de Arquivos e Orçamentos
+
+| Parte | Arquivo(s) | Responsabilidade Principal | Orçamento / Meta |
+| :--- | :--- | :--- | :--- |
+| **5A** | `include/host/audio_sink.hpp`<br>`src/host/audio_sink.cpp` | `AudioSink`: ring SPSC estéreo Float32 `48 kHz` (`16384` frames), fade cosseno elevado `64` frames (início/fim/underrun), limitador true-peak soft-knee (`> 0.85f`, teto `0.96f`), tap pré-limitador QA, probe dinâmico `SDL3.dll`, WASAPI *event-driven* + `avrt.dll` (`Pro Audio`) e fallback `Null`. | Latência WASAPI `<= 10 ms`, `0` cliques (`AUD_CLICK_POP`), true-peak `< 1.0` (`AUD_TRUE_PEAK_CLIP`), `0` alocação no callback. |
+| **5A** | `include/host/pss_ipu_decoder.hpp`<br>`src/host/pss_ipu_decoder.cpp` | `PssDemuxer` (PS2 `.PSS` Program Stream: Pack `0xBA`, Video PES `0xE0..0xEF` + PTS `90 kHz`, Private Stream 1 `0xBD` PCM `0xA0..0xAF` e Sony PS-ADPCM `0x20..0x3F` / `SShd`+`SSbd` -> `48 kHz` Float32) e `Mpeg2IpuDecoder` (ISO/IEC 13818-2 I/P-frames + IPU `IDEC`, VLC B.1..B.15, IDCT `8x8` AVX2, MC half-pel, CSC BT.601 AVX2). | Zero dependência FFmpeg; PSNR `>= 32 dB` em quadros I/P; IDCT+CSC AVX2 `< 0,4 ms/frame` em `640x480`. |
+| **5A** | `include/host/qa_dump.hpp`<br>`src/host/qa_dump.cpp` | BLAKE3 oficial em C++20 (`blake3_hash_bytes`/`blake3_hash_file`), `RqaBufHeader` (`RQABUF01`, `64 B`), `QaDumper` (`.rqabuf`, `audio.wav` Float32 `48 kHz`, `manifest.json` schema `1`), `HostCliOptions` (`parse_host_cli`) e `BenchHarness` (`--bench-vblanks` P50/P95/P99 JSON/CSV). | Hash exato vs vetores oficiais BLAKE3; 100% conforme `agy-vision` (`VIS_*`, `AUD_*`). |
+| **5A** | `tests/ps2_host_audio_fmv_qa_tests.cpp` | Suíte CTest #13: vetores BLAKE3 + CLI + BenchHarness; AudioSink SPSC/limiter/fade/backends; demux + decodificação MPEG-2 I/P + PS-ADPCM `.PSS`; auditoria `agy-vision.exe check-dump` ponta a ponta. | `13/13` suítes CTest verdes; `0` warnings `-Werror`; exit `0` em `agy-vision.exe`. |
+| **5B** | `include/host/vk_frame_graph.hpp`<br>`src/host/vk_frame_graph.cpp`<br>`src/gs_vk/shaders/gs_smooth_motion_me.comp`<br>`src/gs_vk/shaders/gs_smooth_motion_interp.comp`<br>`src/gs_vk/shaders/gs_postfx_hdr_ui.comp` | Frame Graph Vulkan 1.3 semântico (`scene_raw -> depth -> postfx -> smooth_motion -> hdr_tonemap -> ui_compose -> final`), HDR10 PQ / scRGB linear (`paper_white_nits`, `peak_nits`), Smooth Motion compensado por blocos de movimento (ME + warp bidirecional, sem ghosting linear) e preservação rígida de UI pós-FX. | UI sempre pós-tonemap/postfx (`0` bleed `VIS_UI_POSTFX_BLEED`); Smooth Motion `< 0,6 ms` @ 1440p. |
+| **5B** | `include/host/vk_swapchain_host.hpp`<br>`src/host/vk_swapchain_host.cpp` | `VkWindowHost` (Win32 / `SDL3.dll` dinâmico com `--hidden-window` e `--headless`) + `VkSwapchainPresenter` (VRR `MAILBOX`/`FIFO_RELAXED`, HDR10 `VK_COLOR_SPACE_HDR10_ST2084_EXT` / scRGB `EXTENDED_SRGB_LINEAR_EXT`, resize sem stall). | Abertura/resize determinístico e `--hidden-window` sem roubar foco. |
+| **5B** | `tools/ps2_next_host/main.cpp`<br>`tests/ps2_host_swapchain_hdr_tests.cpp` | Executável standalone do host (`--qa-dump`, `--bench-vblanks`, `--upscale`, `--widescreen`, `--hdr`, `--smooth-motion`, `--pss`, `--hd-pack`) e Suíte CTest #14 (Frame Graph, HDR10/scRGB, Smooth Motion e swapchain headless/hidden-window). | `14/14` suítes CTest verdes; app standalone aprovado pelo `agy-vision` e `PerformanceHelper`. |
+
+### 9.2 Contratos de Interface C++20
+
+#### 9.2.1 `AudioSink` (`include/host/audio_sink.hpp`)
+```cpp
+namespace ps2::host {
+enum class AudioBackendKind : uint8_t { Auto = 0, Sdl3Dynamic = 1, WasapiLowLatency = 2, Null = 3 };
+
+struct AudioSinkConfig {
+    uint32_t         sample_rate       = 48000u;
+    uint32_t         ring_frames       = 16384u;
+    AudioBackendKind preferred_backend = AudioBackendKind::Auto;
+    bool             enable_qa_tap     = false;
+    uint32_t         qa_tap_max_frames = 48000u * 10u;
+};
+
+class AudioSink {
+public:
+    bool initialize(const AudioSinkConfig& cfg);
+    void shutdown() noexcept;
+    std::size_t push_stereo_f32(const float* interleaved_lr, std::size_t frames) noexcept;
+    std::size_t push_stereo_s16(const int16_t* interleaved_lr, std::size_t frames) noexcept;
+    std::size_t pull_render_frames(float* out_lr, std::size_t frames) noexcept;
+    void drain_qa_tap(std::vector<float>& out_interleaved_lr);
+    [[nodiscard]] AudioBackendKind active_backend() const noexcept;
+    [[nodiscard]] uint64_t underrun_count() const noexcept;
+};
+} // namespace ps2::host
+```
+
+#### 9.2.2 `PssDemuxer` & `Mpeg2IpuDecoder` (`include/host/pss_ipu_decoder.hpp`)
+```cpp
+namespace ps2::host {
+struct DecodedVideoFrame {
+    uint32_t             width               = 0;
+    uint32_t             height              = 0;
+    uint64_t             pts_90khz           = 0;
+    bool                 is_keyframe         = false;
+    uint8_t              picture_coding_type = 1; // 1=I, 2=P
+    std::vector<uint8_t> rgba8{};
+};
+
+class PssDemuxer {
+public:
+    bool demux_memory(const uint8_t* data, std::size_t size, PssDemuxResult& out) const;
+    bool demux_file(const std::string& path, PssDemuxResult& out) const;
+};
+
+class Mpeg2IpuDecoder {
+public:
+    void reset() noexcept;
+    bool decode_stream(const uint8_t* es_data, std::size_t es_size,
+                       std::vector<DecodedVideoFrame>& out_frames, uint64_t default_pts_90khz = 0);
+    bool decode_ipu_idec_block(const uint8_t* bitstream, std::size_t bit_offset, std::size_t total_bits,
+                               uint32_t qsc, uint8_t dtd, uint8_t sgn, uint8_t dte, uint8_t ofm,
+                               std::size_t& out_bits_consumed, std::array<uint8_t, 16 * 16 * 4>& out_rgba8);
+    static void idct_8x8_avx2(int16_t block[64]) noexcept;
+    static void csc_ycbcr420_to_rgba8_avx2(const uint8_t* y, uint32_t y_stride,
+                                           const uint8_t* cb, const uint8_t* cr, uint32_t c_stride,
+                                           uint32_t width, uint32_t height,
+                                           uint8_t* out_rgba8, uint32_t out_stride_bytes) noexcept;
+};
+} // namespace ps2::host
+```
+
+#### 9.2.3 `HostCliOptions`, `QaDumper` (`RQABUF01`) & `BenchHarness` (`include/host/qa_dump.hpp`)
+```cpp
+namespace ps2::host {
+struct alignas(8) RqaBufHeader {
+    uint8_t  magic[8];        // "RQABUF01"
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch_bytes;
+    uint16_t pixel_format;    // RqaPixelFormat
+    uint16_t semantic;        // RqaSemantic
+    uint32_t frame_index;
+    float    scale_factor;
+    float    depth_near;
+    float    depth_far;
+    uint32_t flags;
+    uint32_t reserved_pad;
+    uint64_t payload_bytes;   // offset 48
+    uint64_t reserved_hash;   // offset 56
+};
+static_assert(sizeof(RqaBufHeader) == 64);
+
+[[nodiscard]] std::string blake3_hash_bytes(const void* data, std::size_t size);
+[[nodiscard]] bool blake3_hash_file(const std::string& path, std::string& out_hex);
+bool parse_host_cli(int argc, const char* const* argv, HostCliOptions& out_opts, std::string& out_error);
+} // namespace ps2::host
+```
+
+#### 9.2.4 `VkFrameGraph`, `VkWindowHost` & `VkSwapchainPresenter` (Contratos Parte 5B)
+```cpp
+namespace ps2::host {
+enum class HdrOutputMode : uint8_t { Sdr = 0, Hdr10 = 1, ScRgb = 2 };
+enum class SmoothMotionMode : uint8_t { Off = 0, On = 1, Auto = 2 };
+
+struct SmoothMotionConfig {
+    SmoothMotionMode mode              = SmoothMotionMode::Off;
+    uint32_t         target_fps        = 120u;
+    float            scene_cut_thresh  = 0.35f; // fallback seguro apenas em corte duro de câmera
+    bool             protect_ui_plane  = true;  // exclui ui_plane da compensação de movimento
+};
+
+class VkFrameGraph { /* scene_raw -> depth -> postfx -> smooth_motion -> hdr_tonemap -> ui_compose -> final */ };
+class VkWindowHost { /* Win32 + SDL3.dll dinâmico, suporta --hidden-window e --headless */ };
+class VkSwapchainPresenter { /* Vulkan 1.3 VRR + HDR10 ST2084 / scRGB linear + resize seguro */ };
+} // namespace ps2::host
+```
+
+### 9.3 Matriz de Verificação (Suítes CTest #13 e #14 + Gate `agy-vision` `VIS_*` & `AUD_*`)
+
+| Suíte CTest | Caso de Teste / Gate | Critério Objetivo de Aceite |
+| :--- | :--- | :--- |
+| **`ps2_host_audio_fmv_qa_tests`** *(Suíte #13 — Parte 5A)* | **1. `Blake3AndHostCliAndBenchHarness`** | Paridade de 100% do BLAKE3 C++20 com vetores oficiais (`""` e bloco multi-chunk `2048 B`), parser CLI `--qa-dump`/`--hdr`/`--widescreen`/`--smooth-motion`/`--bench-vblanks` (incluindo rejeição de erros de sintaxe) e percentis `P50`/`P95`/`P99` + JSON/CSV no `BenchHarness`. |
+| **`ps2_host_audio_fmv_qa_tests`** | **2. `AudioSinkLockFreeLimiterFadeAndBackends`** | SPSC lock-free `16384` frames com `0` underruns em fluxo contínuo (e pré-roll silencioso sem falso underrun), fidelidade exata do tap pré-limitador, limitador soft-knee comprimindo `2.5f` para `< 1.0f` com `0` `NaN`/`Inf`, fade cosseno elevado `64` frames (`max |d2| < 0.05f`) e inicialização `Null`/`Auto` (WASAPI/SDL3). |
+| **`ps2_host_audio_fmv_qa_tests`** | **3. `PssDemuxerAndMpeg2IpuAvx2VideoAudioDecode`** | Demux de `.PSS` (`0xBA` + `0xE0` + `0xBD` Sony PS-ADPCM) seguido de decodificação MPEG-2 I-frame + P-frame (`MV (+4, +2)` px via Tabela B.10) com IDCT `8x8` AVX2 + CSC BT.601 AVX2 (`PSNR >= 32 dB`) e áudio `48 kHz` Float32 (`RMS > 0.05f`, `0` NaNs). |
+| **`ps2_host_audio_fmv_qa_tests`** | **4. `QaDumpAgyVisionEndToEndAudit`** | Emissão de dump estático de 2 frames (`native_1x`, `scene_raw`, `depth`, `scene_postfx`, `ui_plane`, `final` + `audio.wav` Float32 + `reference.wav` + `manifest.json`), validação binária de `RQABUF01` e aprovação com exit `0` / `"passed": true` no `agy-vision.exe check-dump` (`VIS_*` e `AUD_*`). |
+| **`ps2_host_swapchain_hdr_tests`** *(Suíte #14 — Parte 5B)* | **1. `FrameGraphOrderHdrAndUiBleedGate`** | Validação do Frame Graph HDR10/scRGB + Smooth Motion ME/Interp em compute shaders SPIR-V com UI compositada estritamente após pós-FX (`VIS_UI_POSTFX_BLEED` + `VIS_TONEMAP_CRUSH` verdes). |
+| **`ps2_host_swapchain_hdr_tests`** | **2. `SwapchainPresenterAndHostCliSmoke`** | Inicialização headless / `--hidden-window` do `ps2_next_host`, execução `--qa-dump` + `--bench-vblanks` e aprovação completa no gate `agy-vision`. |

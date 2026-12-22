@@ -1,0 +1,159 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_SceneIn;
+layout(set = 0, binding = 1) uniform sampler2D u_UiIn;
+layout(set = 0, binding = 2, rgba8)   writeonly uniform image2D u_ScenePostFxSdrOut;
+layout(set = 0, binding = 3, rgba8)   writeonly uniform image2D u_UiPlaneAlignedOut;
+layout(set = 0, binding = 4, rgba8)   writeonly uniform image2D u_FinalSdrOut;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_FinalHdrOut;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_QaScenePostFxHdrOut;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_QaUiPlaneHdrOut;
+layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D u_QaFinalHdrOut;
+
+layout(push_constant) uniform PostFxPC {
+    uint  out_w;
+    uint  out_h;
+    uint  ui_w;
+    uint  ui_h;
+    uint  hdr_mode;         // 0 = SDR, 1 = HDR10 (ST.2084 PQ Rec.2020), 2 = scRGB Extended Linear (nits/80)
+    float paper_white_nits; // e.g. 200.0
+    float peak_nits;        // e.g. 1000.0
+    float ui_x_scale;       // 1.0 in 4:3, 0.75 in 16:9, 4/7 in 21:9
+} pc;
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec4 sanitize_vec4(vec4 v) {
+    bvec4 bad = bvec4(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z),
+                      isnan(v.w) || isinf(v.w));
+    return mix(v, vec4(0.0, 0.0, 0.0, 1.0), bad);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * (1.0 / 12.92);
+    vec3 hi = pow((cl + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, greaterThan(cl, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(lo, hi, greaterThan(cl, vec3(0.0031308)));
+}
+
+vec3 linear_to_pq_st2084(vec3 rgb2020_nits) {
+    // SMPTE ST.2084 inverse EOTF (normalized to 10,000 nits)
+    vec3 Y   = clamp(sanitize_vec3(rgb2020_nits) * (1.0 / 10000.0), 0.0, 1.0);
+    vec3 Ym1 = pow(Y, vec3(0.1593017578125));
+    vec3 num = vec3(0.8359375) + 18.8515625 * Ym1;
+    vec3 den = vec3(1.0) + 18.6875 * Ym1;
+    return clamp(pow(num / den, vec3(78.84375)), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.out_w) || px.y >= int(pc.out_h)) {
+        return;
+    }
+
+    vec2 dims = vec2(max(float(pc.out_w), 1.0), max(float(pc.out_h), 1.0));
+    vec2 uv   = (vec2(px) + vec2(0.5)) / dims;
+
+    // Sample scene (exact texelFetch when input matches output resolution)
+    ivec2 scene_sz = textureSize(u_SceneIn, 0);
+    vec4  scene_srgb;
+    if (scene_sz.x == int(pc.out_w) && scene_sz.y == int(pc.out_h)) {
+        scene_srgb = texelFetch(u_SceneIn, px, 0);
+    } else {
+        scene_srgb = textureLod(u_SceneIn, uv, 0.0);
+    }
+    scene_srgb = clamp(sanitize_vec4(scene_srgb), 0.0, 1.0);
+
+    // Semantic Widescreen UI_2D mapping: centered unstretched 4:3 HUD in 16:9 / 21:9
+    float ui_scale  = clamp(pc.ui_x_scale, 0.05, 1.0);
+    float ui_offset = 0.5 * (1.0 - ui_scale);
+    vec2  ui_uv     = vec2((uv.x - ui_offset) / ui_scale, uv.y);
+
+    vec4 ui_srgb = vec4(0.0);
+    if (pc.ui_w > 0u && pc.ui_h > 0u && ui_uv.x >= 0.0 && ui_uv.x <= 1.0) {
+        float expected_ui_w = float(pc.out_w) * ui_scale;
+        if (pc.ui_h == pc.out_h && abs(float(pc.ui_w) - expected_ui_w) < 1.5) {
+            ivec2 ui_px = ivec2(floor(ui_uv * vec2(float(pc.ui_w), float(pc.ui_h))));
+            ui_px = clamp(ui_px, ivec2(0), ivec2(int(pc.ui_w) - 1, int(pc.ui_h) - 1));
+            ui_srgb = texelFetch(u_UiIn, ui_px, 0);
+        } else {
+            ui_srgb = textureLod(u_UiIn, ui_uv, 0.0);
+        }
+        ui_srgb = clamp(sanitize_vec4(ui_srgb), 0.0, 1.0);
+    }
+
+    vec3  scene_lin = srgb_to_linear(scene_srgb.rgb);
+    vec3  ui_lin    = srgb_to_linear(ui_srgb.rgb);
+    float ui_alpha  = clamp(ui_srgb.a, 0.0, 1.0);
+
+    // SDR straight-alpha linear composite (exact match to agy-vision reconstruct_ui_expected_final)
+    vec3 sdr_final_lin  = ui_lin * ui_alpha + scene_lin * (1.0 - ui_alpha);
+    vec4 sdr_final_srgb = vec4(linear_to_srgb(sdr_final_lin), 1.0);
+
+    imageStore(u_ScenePostFxSdrOut, px, vec4(scene_srgb.rgb, 1.0));
+    imageStore(u_UiPlaneAlignedOut, px, vec4(ui_srgb.rgb, ui_alpha));
+    imageStore(u_FinalSdrOut, px, sdr_final_srgb);
+
+    if (pc.hdr_mode == 0u) {
+        imageStore(u_QaScenePostFxHdrOut, px, vec4(sanitize_vec3(scene_lin), 1.0));
+        imageStore(u_QaUiPlaneHdrOut, px, vec4(sanitize_vec3(ui_lin), ui_alpha));
+        imageStore(u_QaFinalHdrOut, px, vec4(sanitize_vec3(sdr_final_lin), 1.0));
+        imageStore(u_FinalHdrOut, px, vec4(sanitize_vec3(sdr_final_lin), 1.0));
+        return;
+    }
+
+    // HDR path (HDR10 ST.2084 PQ Rec.2020 or scRGB Extended Linear):
+    // C1-smooth highlight inverse-tonemap above 0.85 linear up to peak_nits / paper_white_nits
+    // preserves shadows/midtones [0..0.85] faithfully (0% crush) while expanding speculars to peak_nits.
+    float paper_white = max(pc.paper_white_nits, 1.0);
+    float peak        = max(pc.peak_nits, paper_white);
+    float max_ratio   = clamp(peak / paper_white, 1.0, 8.0);
+
+    vec3  scene_hdr_rel = scene_lin;
+    float peak_ch       = max(scene_lin.r, max(scene_lin.g, scene_lin.b));
+    if (peak_ch > 0.85 && max_ratio > 1.0) {
+        float t           = clamp((peak_ch - 0.85) * (1.0 / 0.15), 0.0, 1.0);
+        float target_peak = 0.85 + 0.15 * t + (max_ratio - 1.0) * (t * t);
+        scene_hdr_rel     = scene_lin * (target_peak / peak_ch);
+    }
+    scene_hdr_rel = max(sanitize_vec3(scene_hdr_rel), vec3(0.0));
+
+    // UI stays strictly anchored at 1.0 (= paper_white_nits), composited AFTER scene HDR expansion
+    vec3 comp_paper_rel = max(sanitize_vec3(ui_lin * ui_alpha + scene_hdr_rel * (1.0 - ui_alpha)), vec3(0.0));
+
+    imageStore(u_QaScenePostFxHdrOut, px, vec4(scene_hdr_rel, 1.0));
+    imageStore(u_QaUiPlaneHdrOut, px, vec4(ui_lin, ui_alpha));
+    imageStore(u_QaFinalHdrOut, px, vec4(comp_paper_rel, 1.0));
+
+    if (pc.hdr_mode == 2u) {
+        // scRGB Extended Linear: 1.0 == 80 nits (paper_white / 80.0 for UI white, peak / 80.0 for speculars)
+        vec3 scrgb = (comp_paper_rel * paper_white) * (1.0 / 80.0);
+        imageStore(u_FinalHdrOut, px, vec4(max(sanitize_vec3(scrgb), vec3(0.0)), 1.0));
+    } else {
+        // HDR10: Rec.709 linear -> Rec.2020 linear (ITU-R BT.2087) -> SMPTE ST.2084 PQ [0..1]
+        vec3 nits = clamp(comp_paper_rel * paper_white, 0.0, peak);
+        vec3 rgb2020 = vec3(
+            0.6274040 * nits.r + 0.3292820 * nits.g + 0.0433136 * nits.b,
+            0.0690970 * nits.r + 0.9195400 * nits.g + 0.0113612 * nits.b,
+            0.0163916 * nits.r + 0.0880132 * nits.g + 0.8955950 * nits.b
+        );
+        vec3 pq = linear_to_pq_st2084(rgb2020);
+        imageStore(u_FinalHdrOut, px, vec4(sanitize_vec3(pq), 1.0));
+    }
+}

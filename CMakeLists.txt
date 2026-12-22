@@ -147,6 +147,9 @@ set(PS2_CANONICAL_SHADERS
     "src/gs_vk/shaders/gs_z_d32_to_r32.comp"
     "src/gs_vk/shaders/gs_z_r32_to_d32.vert"
     "src/gs_vk/shaders/gs_z_r32_to_d32.frag"
+    "src/gs_vk/shaders/gs_smooth_motion_me.comp"
+    "src/gs_vk/shaders/gs_smooth_motion_interp.comp"
+    "src/gs_vk/shaders/gs_postfx_hdr_ui.comp"
 )
 
 set(_PS2_COMPILED_SPV_FILES "")
@@ -210,6 +213,11 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/recomp/r5900_decoder.cpp"
     "src/recomp/elf_analyzer.cpp"
     "src/recomp/ssa_lifter_emitter.cpp"
+    "src/host/audio_sink.cpp"
+    "src/host/pss_ipu_decoder.cpp"
+    "src/host/qa_dump.cpp"
+    "src/host/vk_frame_graph.cpp"
+    "src/host/vk_swapchain_host.cpp"
 )
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/vu1_micro_jit.cpp")
@@ -270,6 +278,9 @@ if(_PS2_EXISTING_CORE_SOURCES)
     if(_PS2_VULKAN_AVAILABLE)
         target_link_libraries(ps2_recomp_core PUBLIC Vulkan::Vulkan)
     endif()
+    if(WIN32)
+        target_link_libraries(ps2_recomp_core PUBLIC ole32 user32 gdi32)
+    endif()
 else()
     # Permite que o CMake configure e rode os testes já na Fase 1 (estágio header-only / bootstrapping)
     add_library(ps2_recomp_core INTERFACE)
@@ -306,6 +317,13 @@ if(PS2_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_recomp
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_recomp/main.cpp"
     )
     target_link_libraries(ps2_next_recomp PRIVATE ps2_recomp_core ps2_compiler_flags Threads::Threads)
+endif()
+
+if(PS2_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_host/main.cpp")
+    add_executable(ps2_next_host
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_host/main.cpp"
+    )
+    target_link_libraries(ps2_next_host PRIVATE ps2_recomp_core ps2_compiler_flags Threads::Threads)
 endif()
 
 # ============================================================================
@@ -379,6 +397,14 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
         if(TARGET ps2_next_recomp)
             add_dependencies(ps2_r5900_vu0_lifter_tests ps2_next_recomp)
         endif()
+    endif()
+    ps2_register_test_suite(ps2_host_audio_fmv_qa_tests "ps2_host_audio_fmv_qa_tests.cpp" "Phase5;Host;AudioSink;PSS;MPEG2;IPU;BLAKE3;QaDump")
+    ps2_register_test_suite(ps2_host_swapchain_hdr_tests "ps2_host_swapchain_hdr_tests.cpp" "Phase5;Host;FrameGraph;SmoothMotion;HDR10;scRGB;Swapchain;AgyVision")
+    if(TARGET ps2_host_swapchain_hdr_tests AND TARGET ps2_next_host)
+        target_compile_definitions(ps2_host_swapchain_hdr_tests PRIVATE
+            PS2_HOST_EXE="$<TARGET_FILE:ps2_next_host>"
+        )
+        add_dependencies(ps2_host_swapchain_hdr_tests ps2_next_host)
     endif()
 endif()
 

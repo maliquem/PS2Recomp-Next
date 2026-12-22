@@ -1,0 +1,150 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_PrevScene;
+layout(set = 0, binding = 1) uniform sampler2D u_CurrScene;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_MvField;
+
+layout(push_constant) uniform MePC {
+    uint  width;
+    uint  height;
+    int   search_radius;
+    float sad_norm_scale;
+} pc;
+
+shared float s_sad[64];
+
+float eval_candidate_sad(vec2 px_clamped, vec2 inv_size, vec2 mv, uint tid) {
+    vec2 uv_prev = (px_clamped - 0.5 * mv) * inv_size;
+    vec2 uv_curr = (px_clamped + 0.5 * mv) * inv_size;
+
+    vec3 c_prev = textureLod(u_PrevScene, uv_prev, 0.0).rgb;
+    vec3 c_curr = textureLod(u_CurrScene, uv_curr, 0.0).rgb;
+    vec3 d      = abs(c_prev - c_curr);
+    float err   = (d.r + d.g + d.b) * (1.0 / 3.0);
+
+    // Mild penalty when both warped endpoints exit the viewport so solid borders do not produce false matches
+    bool oob_prev = (uv_prev.x < 0.0 || uv_prev.x > 1.0 || uv_prev.y < 0.0 || uv_prev.y > 1.0);
+    bool oob_curr = (uv_curr.x < 0.0 || uv_curr.x > 1.0 || uv_curr.y < 0.0 || uv_curr.y > 1.0);
+    if (oob_prev && oob_curr) {
+        err += 0.25;
+    }
+
+    s_sad[tid] = err;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sad[tid] += s_sad[tid + stride];
+        }
+        barrier();
+    }
+
+    float mean_sad = s_sad[0] * (1.0 / 64.0);
+    barrier();
+    return mean_sad;
+}
+
+void consider_candidate(vec2  px_clamped,
+                        vec2  inv_size,
+                        vec2  cand_mv,
+                        uint  tid,
+                        inout vec2  best_mv,
+                        inout float best_sad,
+                        inout float best_score) {
+    float sad = eval_candidate_sad(px_clamped, inv_size, cand_mv, tid);
+    // Zero-motion tie-break bias (+0.002) guarantees static regions lock to exact (0, 0)
+    // and mild length tie-break prefers the shortest displacement on uniform patches.
+    float mv_len = length(cand_mv);
+    float score  = sad + ((mv_len > 0.0) ? (0.002 + 0.00005 * mv_len) : 0.0);
+    if (score < best_score) {
+        best_score = score;
+        best_sad   = sad;
+        best_mv    = cand_mv;
+    }
+}
+
+void main() {
+    ivec2 mv_size = imageSize(u_MvField);
+    ivec2 blk_xy  = ivec2(gl_WorkGroupID.xy);
+    if (blk_xy.x >= mv_size.x || blk_xy.y >= mv_size.y) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+
+    vec2 dims       = vec2(max(float(pc.width), 1.0), max(float(pc.height), 1.0));
+    vec2 inv_size   = vec2(1.0) / dims;
+    vec2 px         = vec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy) + vec2(0.5);
+    vec2 px_clamped = clamp(px, vec2(0.5), dims - vec2(0.5));
+
+    // 1. Evaluate zero-motion baseline first (exact 0.0 penalty)
+    float zero_sad   = eval_candidate_sad(px_clamped, inv_size, vec2(0.0), tid);
+    vec2  best_mv    = vec2(0.0);
+    float best_sad   = zero_sad;
+    float best_score = zero_sad;
+
+    int radius = clamp(pc.search_radius, 0, 16);
+    if (radius > 0 && zero_sad > 0.0005) {
+        // 2. Exhaustive step-2 inner grid over [-min(radius, 8) .. +min(radius, 8)]
+        int inner_r = min(radius, 8);
+        for (int dy = -inner_r; dy <= inner_r; dy += 2) {
+            for (int dx = -inner_r; dx <= inner_r; dx += 2) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                consider_candidate(px_clamped, inv_size, vec2(float(dx), float(dy)), tid, best_mv, best_sad, best_score);
+            }
+        }
+
+        // 3. Outer step-4 ring over [-radius .. +radius] for fast motion up to +/-16 px
+        if (radius > 8) {
+            int outer_r = (radius / 4) * 4;
+            for (int dy = -outer_r; dy <= outer_r; dy += 4) {
+                for (int dx = -outer_r; dx <= outer_r; dx += 4) {
+                    if (abs(dx) <= 8 && abs(dy) <= 8) {
+                        continue;
+                    }
+                    consider_candidate(px_clamped, inv_size, vec2(float(dx), float(dy)), tid, best_mv, best_sad, best_score);
+                }
+            }
+        }
+
+        // 4. Step-2 3x3 refinement around best coarse vector (needed when outer ring wins)
+        vec2 coarse_mv = best_mv;
+        if (abs(coarse_mv.x) > 8.0 || abs(coarse_mv.y) > 8.0) {
+            for (int dy = -2; dy <= 2; dy += 2) {
+                for (int dx = -2; dx <= 2; dx += 2) {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    vec2 cand = clamp(coarse_mv + vec2(float(dx), float(dy)), vec2(-float(radius)), vec2(float(radius)));
+                    consider_candidate(px_clamped, inv_size, cand, tid, best_mv, best_sad, best_score);
+                }
+            }
+        }
+
+        // 5. Exact 1-px 3x3 local refinement around best candidate
+        vec2 fine_center = best_mv;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                vec2 cand = clamp(fine_center + vec2(float(dx), float(dy)), vec2(-float(radius)), vec2(float(radius)));
+                consider_candidate(px_clamped, inv_size, cand, tid, best_mv, best_sad, best_score);
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        float scale = max(pc.sad_norm_scale, 0.001);
+        float conf  = clamp(1.0 - best_sad / scale, 0.0, 1.0);
+        vec4  out_v = vec4(best_mv.x, best_mv.y, best_sad, conf);
+        if (any(isnan(out_v)) || any(isinf(out_v))) {
+            out_v = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        imageStore(u_MvField, blk_xy, out_v);
+    }
+}

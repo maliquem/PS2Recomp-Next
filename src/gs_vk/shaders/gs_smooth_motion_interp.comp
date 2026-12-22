@@ -1,0 +1,130 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_PrevScene;
+layout(set = 0, binding = 1) uniform sampler2D u_CurrScene;
+layout(set = 0, binding = 2) uniform sampler2D u_MvField;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D u_InterpSceneOut;
+
+layout(push_constant) uniform InterpPC {
+    uint  width;
+    uint  height;
+    uint  mv_w;
+    uint  mv_h;
+    float alpha_t;
+    float scene_cut_thresh;
+    uint  enabled;
+    uint  _pad;
+} pc;
+
+float median9(float v[9]) {
+    for (int i = 1; i < 9; ++i) {
+        float key = v[i];
+        int   j   = i - 1;
+        while (j >= 0 && v[j] > key) {
+            v[j + 1] = v[j];
+            --j;
+        }
+        v[j + 1] = key;
+    }
+    return v[4];
+}
+
+vec4 sanitize_rgba(vec4 c) {
+    vec4 s = clamp(c, 0.0, 1.0);
+    if (any(isnan(s)) || any(isinf(s))) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    return vec4(s.rgb, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.width) || px.y >= int(pc.height)) {
+        return;
+    }
+
+    // Exact bit-for-bit pass-through when disabled or at frame endpoints
+    if (pc.enabled == 0u || pc.alpha_t >= 0.999) {
+        imageStore(u_InterpSceneOut, px, sanitize_rgba(texelFetch(u_CurrScene, px, 0)));
+        return;
+    }
+    if (pc.alpha_t <= 0.001) {
+        imageStore(u_InterpSceneOut, px, sanitize_rgba(texelFetch(u_PrevScene, px, 0)));
+        return;
+    }
+
+    ivec2 blk  = px / 8;
+    int   max_x = max(int(pc.mv_w) - 1, 0);
+    int   max_y = max(int(pc.mv_h) - 1, 0);
+
+    float mx[9];
+    float my[9];
+    float msad[9];
+    float center_sad = 0.0;
+    int   k          = 0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cblk = ivec2(clamp(blk.x + dx, 0, max_x), clamp(blk.y + dy, 0, max_y));
+            vec4  m    = texelFetch(u_MvField, cblk, 0);
+            mx[k]      = m.x;
+            my[k]      = m.y;
+            msad[k]    = m.z;
+            if (dx == 0 && dy == 0) {
+                center_sad = m.z;
+            }
+            ++k;
+        }
+    }
+
+    float med_x   = median9(mx);
+    float med_y   = median9(my);
+    float med_sad = median9(msad);
+
+    vec4 prev_exact = texelFetch(u_PrevScene, px, 0);
+    vec4 curr_exact = texelFetch(u_CurrScene, px, 0);
+
+    // Scene-cut protection: hard snap to nearest real frame (zero 50/50 dissolve ghosting)
+    if (center_sad > pc.scene_cut_thresh || med_sad > pc.scene_cut_thresh) {
+        vec4 snap = (pc.alpha_t < 0.5) ? prev_exact : curr_exact;
+        imageStore(u_InterpSceneOut, px, sanitize_rgba(snap));
+        return;
+    }
+
+    vec2 mv = vec2(med_x, med_y);
+
+    // Exact static zero-flicker lock
+    if (abs(mv.x) < 1e-4 && abs(mv.y) < 1e-4) {
+        vec3 static_delta = abs(prev_exact.rgb - curr_exact.rgb);
+        if (max(static_delta.r, max(static_delta.g, static_delta.b)) < 1e-5) {
+            imageStore(u_InterpSceneOut, px, sanitize_rgba(curr_exact));
+            return;
+        }
+    }
+
+    vec2 inv_size = vec2(1.0 / max(float(pc.width), 1.0), 1.0 / max(float(pc.height), 1.0));
+    vec2 uv_prev  = (vec2(px) + vec2(0.5) - pc.alpha_t * mv) * inv_size;
+    vec2 uv_curr  = (vec2(px) + vec2(0.5) + (1.0 - pc.alpha_t) * mv) * inv_size;
+
+    vec4 c0 = textureLod(u_PrevScene, uv_prev, 0.0);
+    vec4 c1 = textureLod(u_CurrScene, uv_curr, 0.0);
+
+    float warp_diff   = length(c0.rgb - c1.rgb);
+    float static_diff = length(prev_exact.rgb - curr_exact.rgb);
+
+    vec4 out_col;
+    // Block-boundary anti-halo guard: static background pixels inside a moving-edge 8x8 block
+    if (warp_diff > 0.22 && static_diff < 0.03 && static_diff < warp_diff * 0.25) {
+        out_col = mix(prev_exact, curr_exact, pc.alpha_t);
+    } else {
+        // Occlusion-aware bidirectional blend: consistent warp blends linearly; occluded edge favors nearest frame
+        float nearest_w = (pc.alpha_t < 0.5) ? 0.0 : 1.0;
+        float occ       = smoothstep(0.18, 0.45, warp_diff);
+        float w         = mix(pc.alpha_t, nearest_w, occ);
+        out_col         = mix(c0, c1, w);
+    }
+
+    imageStore(u_InterpSceneOut, px, sanitize_rgba(out_col));
+}

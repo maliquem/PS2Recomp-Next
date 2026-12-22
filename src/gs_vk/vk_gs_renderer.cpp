@@ -947,6 +947,7 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
 
     int best_score = -1;
     bool best_swapchain = false;
+    bool best_hdr_metadata = false;
     for (VkPhysicalDevice pd : devs) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(pd, &props);
@@ -958,11 +959,14 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, exts.data());
         bool has_interlock = false;
         bool has_swapchain = false;
+        bool has_hdr_metadata = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0) {
                 has_interlock = true;
             } else if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
                 has_swapchain = true;
+            } else if (std::strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0) {
+                has_hdr_metadata = true;
             }
         }
         if (cfg_.enable_swapchain && !has_swapchain) continue;
@@ -974,6 +978,7 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
             phys_dev_               = pd;
             interlock_supported_    = has_interlock;
             best_swapchain          = has_swapchain && cfg_.enable_swapchain;
+            best_hdr_metadata       = has_hdr_metadata && best_swapchain;
             device_name_            = props.deviceName;
             timestamp_period_ns_    = props.limits.timestampPeriod;
             phys_vendor_id_         = props.vendorID;
@@ -1063,6 +1068,9 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
     }
     if (swapchain_enabled_) {
         dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        if (best_hdr_metadata) {
+            dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        }
     }
 
     VkDeviceCreateInfo dci{};
