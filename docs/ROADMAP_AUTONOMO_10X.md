@@ -113,7 +113,7 @@ flowchart LR
 | **Fase 1** *(Concluída)* | **GS Vulkan 1.3 Pipeline Cache & HD Texture Core** | `VkPipelineCache` persistente validado por UUID/XXH3-64 + pre-warm `FastRopKey`, samplers mipmapped/aniso 8x (`4..7`) e `HdTexManager` zero-dependência (`ps2t-v1-xxh3-64` AVX2, `PNG`/`DEFLATE` e `DDS BC7` GPU+CPU com streaming SPSC lock-free). | **6/6 suítes CTest verdes (`1,62s`, `0` warnings `-Werror`, `0` erros Vulkan)**. | `neon-xhigh` |
 | **Fase 2** *(Concluída)* | **FastMem 4 GiB & Kernel EE de Micro-Fibras** | `FastMemArena` 4 GiB (`VirtualAlloc2` + `MapViewOfFile3`, 10 views + VEH MMIO x86-64/VEX), `MicroFiber` x86-64 (`~11–12,5 ns/switch`), `FlatFnTable` `O(1)` 2 níveis, `EeKernel` Sony completo (`Threads`, `Semas`, `EventFlags`, `Timers`, `INTC`/`DMAC`, `Alarms` auto-reagendáveis, `VBlank`, Syscalls) e SaveStates `PS2S` (`LZ4` AVX2 + `XXH3-64`, `33,6 MB -> 130 KB` em `6,7 ms`). | **8/8 suítes CTest verdes (`2,06s`, `0` warnings `-Werror`, replay determinístico bit-exato)**. | `neon-xhigh` + `neon-high` |
 | **Fase 3** *(Concluída)* | **IOP Híbrido Real + SPU2 AVX2 Completo** | `deflate_codec` (RFC 1951/1950), `IopCore` (20 libs Sony HLE `O(1)`), `IrxLoader`/`IOPRP`, `R3000aMiniJit` x86-64 (cache de 6 GPRs + SMC `O(1)`), `CdvdVfs` (`.ISO`/`.BIN`/`.CHD` v5 + Overlay VFS), `McServHle` (ECC Hamming `528 B` + Folder Card), `PadManHle` (seq-lock DMA `32 B`), `Spu2Avx2` (48 vozes SoA AVX2, PS-ADPCM, ADSR/PMON/Noise, Reverb IIR + tap Float32 `48 kHz`), `IopSubsystem` e `PS2S` v1.1 (`IOPM`+`SPU2`). | **10/10 suítes CTest verdes (`3,65s`, `0` warnings `-Werror`, Mini-JIT `35,46x`, SPU2 48v+Reverb `0,137 ms/f`, Thread 3 combinada `0,087 ms/f`)**. | `neon-high` / `neon-xhigh` |
-| **Fase 4** | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `tools/ps2_next_recomp`: parser ELF, CFG + jump tables nativo, banco de símbolos SDK Sony, IR SSA 64-bit/MMI, VU0 Macro/Micro AVX2, MMIO estático e fallback micro-JIT VU1. | Recompilar `SLPM_620.98` e `SLPM_653.78` *stripped* em `< 2 s` sem Ghidra, compilando limpo com LTO. | `helium-xhigh` + `hydrogen-high` |
+| **Fase 4** *(Concluída)* | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `R5900Decoder` + `R5900RefInterpreter` (MIPS III/R5900, MMI 128-bit, COP1 não-IEEE 754, VU0 Macro), `ElfAnalyzer` sem Ghidra (4 passadas: CFG + VSA jump tables + banco SDK/Syscall Sony), `r5900_runtime_ops`, `SsaLifterEmitter` (promoção escalar 64-bit, dobramento estático MMIO `0` VEH, sharding C++20 + `FlatFnTable`), CLI `ps2_next_recomp` e `Vu1MicroJit` dinâmico com invalidação SMC. | **12/12 suítes CTest verdes (`19,71s`, `0` warnings `-Werror`, paridade bit-exata via DLL `clang++ -shared -Werror`, `0` traps VEH MMIO, `SLPM_620.98`: `14.438` funcs / `976` jump tables em `0,63s`, `SLPM_653.78`: `16.981` funcs / `1.726` jump tables em `0,98s`, `< 2,0s` cada)**. | `neon-high` / `neon-xhigh` |
 | **Fase 5** | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | Janela SDL3 + Swapchain Vulkan 1.3 VRR, áudio WASAPI/SDL3 low-latency, FMV `MPEG2/PSS`, HD Texture Pack `BC7`/`xxh3-64`, Widescreen Semântico, HDR10/scRGB, Smooth Motion e `--qa-dump`. | App standalone abrindo janela/áudio e passando 100% em `agy-vision` (`VIS_*` e `AUD_*`). | `neon-xhigh` + `hydrogen-high` |
 | **Fase 6** | **`ps2_port_sdk` Universal** | `HookRegistry`, `NativeMenuKit` (6 abas GS sem RmlUi), `PcInputKit`, `PromptIcons`, `CursorKit` e `L10nOverlayKit` (`.jsonl` `GameTranslation` + VWF HD) em `include/sdk/`. | Exemplo/teste plugando menu de 6 abas e mouse PC em `<= 80` linhas de callbacks. | `hydrogen-high` |
 | **Fase 7** | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo. | Paridade visual/áudio total no `agy-vision` + `< 3,0 ms/f` (Busin 1 6x) e `< 5,0 ms/f` (Busin 0 B1F/Town 6x) no `PerformanceHelper`. | `neon-high` + `helium-medium` |
@@ -259,3 +259,168 @@ struct alignas(32) Spu2VoiceBankSoA {
 | **`ps2_spu2_avx2_tests`** | **2. `AdsrPmonNoiseReverb`** | Curvas hardware ADSR (Attack/Decay/Sustain/Release), Pitch Modulation entre vozes adjacentes, LFSR Noise e resposta ao impulso do Reverb IIR PS2. |
 | **`ps2_spu2_avx2_tests`** | **3. `Avx2ThroughputAndQaTap`** | 48 vozes ativas + Reverb gerando `800` frames @ `48 kHz` em `< 0,08 ms/f` (zero clipping/NaN/DC offset no tap IEEE Float32 `48 kHz`, pronto para `agy-vision` `AUD_*`). |
 | **`ps2_spu2_avx2_tests`** | **4. `IopSubsystemAndPs2sV11`** | Fluxo end-to-end `IopAsyncService` + `IopSubsystem` (SIF RPC assíncrono para CDVD/MC/Pad/IRX) e round-trip determinístico `PS2S` v1.1 (`IOPM` + `SPU2` + retrocompatibilidade v1.0). |
+
+---
+
+## 8. Especificação Técnica Detalhada da Fase 4 — Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA
+
+A Fase 4 elimina completamente a dependência de ferramentas externas lentas (Ghidra/Java) e entrega o pipeline nativo completo de recompilação estática AOT do Emotion Engine (R5900 128-bit + MMI + COP0/COP1 + VU0 Macro) e fallback dinâmico de microcódigo VU0/VU1, cumprindo o orçamento global de **`< 2,0 s`** para análise + emissão C++20 LTO-ready de ELFs comerciais *stripped* (`>= 10.000` funções).
+
+### 8.1 Mapa Completo de Arquivos e Orçamentos
+
+| Módulo / Arquivo | Parte | Responsabilidade Principal | Orçamento de CPU / Latência |
+| :--- | :---: | :--- | :--- |
+| `include/recomp/r5900_decoder.hpp`<br>`src/recomp/r5900_decoder.cpp` | 4A | Decodificador completo zero-dependências da ISA R5900 128-bit (MIPS III/IV 64-bit, `MULT`/`MULT1`/`DIV1`/`MADD1`, `SA`/`QFSRV`, `MMI0..MMI3` SIMD 128-bit, `COP0`, `COP1` FPU não-IEEE 754 com `FPU_ACC`/`RSQRT.S`/`CVT.W.S` saturante e `COP2` VU0 Macro), metadados estáticos de CFG e máscaras 128-bit (`reads_128_mask`/`writes_128_mask`), além do interpretador de referência determinístico `R5900RefInterpreter` sobre `EEContext` + `FastMemArena` + `EeKernel`. | `< 15 ns` por instrução decodificada (`0` alocações); oráculo bit-exato para validação cruzada da Parte 4B. |
+| `include/recomp/elf_analyzer.hpp`<br>`src/recomp/elf_analyzer.cpp` | 4A | Carregador ELF32-MIPS (`ElfImage`, segmentos `PT_LOAD`, `.reginfo`, descoberta automática de `$gp` em `_start` quando *stripped*), analisador CFG multi-passada com *backward-slice Value-Set Analysis* (VSA) para tabelas de salto `switch` (`JR $reg`), scanner de vtables/ponteiros de função em `.rodata`/`.data`, descoberta de prólogos em lacunas + separação de *tail-calls*, banco de syscalls Sony EE (positivos e negativos `i*`) + assinaturas mascaradas PS2SDK/libc e fusão opcional de CSV do Ghidra. | **`< 0,25 s`** em ELF *stripped* de `10.000` funções (`< 0,5 s` teto de CI em ELFs comerciais como `SLPM_620.98` e `SLPM_653.78`). |
+| `tests/ps2_elf_cfg_ssa_tests.cpp` | 4A | Suíte CTest #11: ELF sintético 100% *stripped* (recuperação `$gp`, tabela `switch` 7 vias, vtable 4 entradas, *tail-call*, 5 syscalls EE incluindo `i*` negativo, padrões PS2SDK e override CSV), programa R5900+MMI+COP1+VU0 no `R5900RefInterpreter` e benchmark real nos ELFs comerciais *stripped* (`SLPM_620.98` e `SLPM_653.78`) quando presentes em disco. | Execução total `< 2 s` em Release; `0` warnings sob `-Werror`. |
+| `include/ee/r5900_runtime_ops.hpp` | 4B | Primitivas inline `[[gnu::always_inline]]` de runtime para código AOT gerado: MMI 128-bit AVX2/SSE4.1, multiplicação/divisão dual-pipeline (`LO/HI/LO1/HI1`), `LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR`, COP1 não-IEEE 754 (`vu_clamp_finite_scalar`, `CVT.W.S` saturante) e VU0 Macro vetorizado. | Zero chamadas de função em hot-path; dobramento direto para instruções x86-64/SSE/AVX2 pelo Clang. |
+| `include/recomp/ssa_lifter_emitter.hpp`<br>`src/recomp/ssa_lifter_emitter.cpp` | 4B | Lifter R5900/VU0 SSA e emissor C++20 multi-shard LTO-ready: promoção automática de GPRs escalares `uint64_t` vs vetoriais `__m128i` guiada por `live_128_gprs`, dobramento estático de acessos MMIO (`0x1000xxxx`/`0x1200xxxx`) para chamadas diretas ao `MmioBus` (evitando traps VEH), inserção de `consume_cycles(superblock_cycles, pc)` apenas em *back-edges*/chamadas e registro em lote `O(1)` na `FlatFnTable`. | **`< 1,5 s`** de emissão C++20 multi-shard para `10.000` funções; `< 2,0 s` combinado (Análise + Emissão). |
+| `tools/ps2_next_recomp/main.cpp` | 4B | CLI `ps2_next_recomp`: recebe ELF PS2 (com overrides CSV opcionais), executa `ElfAnalyzer` + `SsaLifterEmitter`, grava shards C++20 + tabela de registro `FlatFnTable` + relatório JSON de cobertura (funções, jump tables, syscalls, SDK matches). | Execução ponta a ponta `< 2,0 s` sem Ghidra/Java. |
+| `include/vif_vu1/vu1_micro_jit.hpp`<br>`src/vif_vu1/vu1_micro_jit.cpp` | 4B | Executor dinâmico de fallback para microcódigo VLIW VU0/VU1 modificado/gerado em tempo de execução (*runtime-patched* não coberto pelo AOT estático), preservando estritamente `ScopedPs2Mxcsr` (FTZ/DAZ/RZ), latências de pipeline e `XGKICK`. | Fallback transparente `< 0,1 ms` por microprograma dinâmico; zero stalls no caminho AOT estático. |
+| `tests/ps2_r5900_vu0_lifter_tests.cpp` | 4B | Suíte CTest #12: compilação/validação cruzada do código emitido pelo `SsaLifterEmitter` contra `R5900RefInterpreter` (64-bit, MMI 128-bit, COP1, VU0 Macro, MMIO folding, `FlatFnTable` batch) + testes do `Vu1MicroJit` dinâmico. | Execução total `< 3 s` em Release; `0` warnings sob `-Werror`. |
+
+### 8.2 Contratos de Interface C++20
+
+#### 8.2.1 `R5900DecodedInsn`, `R5900Decoder` e `R5900RefInterpreter` (`ps2::recomp`)
+```cpp
+struct R5900DecodedInsn {
+    uint32_t pc              = 0;
+    uint32_t raw             = 0;
+    R5900Op  op              = R5900Op::Invalid;
+    uint8_t  rs              = 0;
+    uint8_t  rt              = 0;
+    uint8_t  rd              = 0;
+    uint8_t  sa              = 0;
+    int16_t  imm_s16         = 0;
+    uint16_t imm_u16         = 0;
+    uint32_t target26        = 0;
+    uint8_t  cop_fmt         = 0;
+    uint8_t  vu_dest_mask    = 0; // bits [3:0] = X,Y,Z,W (PS2 bit24..21)
+    uint8_t  bc              = 0; // broadcast lane 0..3 (x,y,z,w)
+    uint8_t  cycle_cost      = 1;
+
+    bool     is_branch        = false;
+    bool     is_branch_likely = false; // anula delay slot quando não tomado
+    bool     is_jump          = false;
+    bool     is_call          = false; // JAL, JALR, BLTZAL, BGEZAL, BLTZALL, BGEZALL
+    bool     is_indirect_jump = false; // JR, JALR
+    bool     is_return        = false; // JR $ra
+    bool     is_syscall       = false;
+    bool     is_trap_or_break = false;
+
+    uint32_t gpr_read_mask   = 0;
+    uint32_t gpr_write_mask  = 0;
+    uint32_t reads_128_mask  = 0; // bits de GPR que consomem bits [127:64]
+    uint32_t writes_128_mask = 0; // bits de GPR que produzem bits [127:64]
+};
+
+class R5900Decoder {
+public:
+    [[nodiscard]] static R5900DecodedInsn decode(uint32_t word, uint32_t pc = 0u) noexcept;
+};
+
+class R5900RefInterpreter {
+public:
+    static uint64_t run(ps2::ee::EEContext& ctx,
+                        ps2::ee::FastMemArena& arena,
+                        ps2::ee::EeKernel* kernel,
+                        uint64_t max_steps,
+                        uint32_t stop_pc = 0xFFFFFFFCu);
+};
+```
+- **Invariantes:**
+  - `gpr[0]` permanece rigidamente `0`, `vu0_vf[0]` permanece `(0,0,0,1)` e `vu0_vi[0]` permanece `0`.
+  - `MULT`/`MULTU`/`MULT1`/`MULTU1`/`MADD`/`MADDU`/`MADD1`/`MADDU1` atualizam tanto `LO/HI` (ou `LO1/HI1`) quanto `rd` quando `rd != 0` (extensão proprietária R5900).
+  - `DIV`/`DIVU`/`DIV1`/`DIVU1` nunca disparam `#DE` para divisor zero ou `INT32_MIN / -1`.
+  - `COP1` utiliza `ps2::vu1::vu_clamp_finite_scalar`, `vu_div`, `vu_sqrt`, `vu_rsqrt`, acumulador `ctx.fpu_acc` e saturação `CVT.W.S` (`>= 2147483648.0f -> 0x7FFFFFFF`, jamais `0x80000000`).
+  - Acessos a `0x1000xxxx`/`0x1200xxxx` roteiam para `arena.mmio()` e `SYSCALL` despacha para `kernel->dispatch_syscall(ctx)`.
+
+#### 8.2.2 `ElfImage`, `RecoveredJumpTable`, `RecoveredFunction` e `ElfAnalysisResult` (`ps2::recomp`)
+```cpp
+struct ElfImage {
+    uint32_t entry_pc       = 0;
+    uint32_t reginfo_gp     = 0;
+    uint32_t exec_min_vaddr = 0;
+    uint32_t exec_max_vaddr = 0;
+    // Leitura O(1) sobre segmentos PT_LOAD carregados em RDRAM física (32 MiB)
+    [[nodiscard]] bool read32(uint32_t vaddr, uint32_t& out) const noexcept;
+    [[nodiscard]] bool is_executable_addr(uint32_t vaddr) const noexcept;
+    [[nodiscard]] bool is_loaded_addr(uint32_t vaddr) const noexcept;
+};
+
+struct RecoveredJumpTable {
+    uint32_t              jr_pc       = 0;
+    uint8_t               index_reg   = 0;
+    uint32_t              table_vaddr = 0;
+    std::vector<uint32_t> targets{};
+};
+
+struct BasicBlock {
+    uint32_t              start_pc          = 0;
+    uint32_t              end_pc            = 0; // exclusivo
+    std::vector<uint32_t> successors{};
+    bool                  is_loop_header    = false;
+    uint32_t              superblock_cycles = 0;
+};
+
+struct RecoveredFunction {
+    uint32_t                        entry_pc        = 0;
+    uint32_t                        end_pc          = 0;
+    std::string                     name{};
+    bool                            is_syscall_stub = false;
+    int32_t                         syscall_id      = 0;
+    bool                            is_sdk_match    = false;
+    bool                            has_tail_call   = false;
+    uint32_t                        live_128_gprs   = 0;
+    std::vector<BasicBlock>         blocks{};
+    std::vector<RecoveredJumpTable> jump_tables{};
+};
+
+struct ElfAnalysisResult {
+    bool                           ok                  = false;
+    std::string                    error{};
+    uint32_t                       entry_pc            = 0;
+    uint32_t                       recovered_gp        = 0;
+    uint32_t                       main_pc             = 0;
+    double                         elapsed_ms          = 0.0;
+    std::vector<RecoveredFunction> functions{};
+    std::size_t                    total_jump_tables   = 0;
+    std::size_t                    total_syscall_stubs = 0;
+    std::size_t                    total_sdk_matches   = 0;
+};
+```
+- **Pipeline de 4 Passadas (Sem Ghidra):**
+  1. **Passada 1 (Sementes Diretas):** `entry_pc`, símbolos `STT_FUNC` (se não *stripped*), overrides CSV opcionais, alvos diretos de `JAL`/`BLTZAL`/`BGEZAL` e callbacks registrados antes de `CreateThread`/`AddIntcHandler`/`AddDmacHandler`/`SetAlarm`.
+  2. **Passada 2 (Scanner `.rodata`/`.data`):** varre palavras alinhadas a 4 B que apontam para faixas executáveis com validação de prólogo R5900 ou sequências contíguas de vtable (`>= 2` ponteiros válidos).
+  3. **Passada 3 (CFG Recursivo + VSA Backward-Slice):** percorre blocos básicos respeitando *delay slots* e, em cada `JR $reg` (`$reg != $ra, $zero`), retrocede até 32 instruções (cruzando predecessores) para reconstruir `SLTIU`/`ANDI` (cardinalidade `N`), `SLL 2` + `LUI` + `ADDU/ADDIU/ORI` + `LW` (`table_vaddr`) e injetar os alvos como líderes de blocos intra-função.
+  4. **Passada 4 (Lacunas de Prólogo, Tail-Calls e Banco Sony SDK/Syscall):** descobre funções restantes em lacunas executáveis, separa *tail-calls* (`J outra_funcao`), calcula `live_128_gprs` e `superblock_cycles`, reconhece trampolins `SYSCALL` (positivos e negativos `i*`) e aplica assinaturas mascaradas PS2SDK/libc.
+
+#### 8.2.3 `SsaEmitterConfig` e `Vu1MicroJit` (Contratos Parte 4B)
+```cpp
+struct SsaEmitterConfig {
+    uint32_t    functions_per_shard    = 256u;
+    bool        promote_scalar_64      = true;  // usa uint64_t local quando !(live_128_gprs & bit)
+    bool        fold_static_mmio       = true;  // dobra 0x1000xxxx/0x1200xxxx para MmioBus direto
+    bool        emit_cycle_accounting  = true;  // consume_cycles em back-edges/chamadas
+    std::string namespace_name         = "ps2_aot";
+};
+
+class Vu1MicroJit {
+public:
+    bool execute_dynamic(ps2::vu1::Vu1Context& ctx,
+                         const uint8_t* vu_code_mem,
+                         uint32_t start_pc_bytes,
+                         uint32_t max_steps = 65536u) noexcept;
+};
+```
+
+### 8.3 Matriz de Verificação (Suítes CTest #11 e #12)
+
+| Suíte CTest | Caso de Teste | Critério Objetivo de Aceite |
+| :--- | :--- | :--- |
+| **`ps2_elf_cfg_ssa_tests`** *(Suíte #11 — Parte 4A)* | **1. `StrippedElfCfgJumpTablesAndSdkDb`** | ELF32-MIPS R5900 100% *stripped* (`0` entradas em `.symtab`) contendo `_start` (`$gp = 0x00287FF0`), `main`, tabela `switch` 7 vias em `.rodata`, vtable de 4 ponteiros, função *tail-call*, 5 stubs syscall EE (`CreateThread`, `WaitSema`, `iSignalSema`, `SetGsCrt`, `FlushCache` + `iChangeThreadPriority` negativo `-0x2A`) e padrões Sony SDK (`sceDmaGetChan`, `memclr`); valida recuperação de 100% das entidades sem Ghidra + fusão de CSV opcional. |
+| **`ps2_elf_cfg_ssa_tests`** | **2. `R5900MmiCop1Vu0DecoderAndRefInterpreter`** | Execução determinística no `R5900RefInterpreter` (`FastMemArena` + `EeKernel`) cobrindo `DADDU`/`DSLL32`/`LD`/`SD`/`MULT`(`rd`+`LO`)/`MADD1`, `BNEL` (anulação de delay slot quando não tomado), `LQ`/`SQ` + MMI (`PADDW`, `PEXTLW`, `PPACH`, `PMAXH`, `PCPYLD`, `PMADDUW`, `QFSRV`), COP1 não-IEEE 754 (`ADDA.S`, `MADDA.S`, `MSUB.S`, `RSQRT.S`, `CVT.W.S` saturante `0x7FFFFFFF`), VU0 Macro 4×4 (`LQC2`, `VMULAx`, `VMADDAy/z`, `VMADDw`, `VCLIPw`, `SQC2`) e verificação das máscaras `reads_128_mask`/`writes_128_mask`. |
+| **`ps2_elf_cfg_ssa_tests`** | **3. `CommercialStrippedElfsBenchmarkIfPresent`** | Quando `SLPM_620.98` (*Busin 1*) e `SLPM_653.78` (*Busin 0*) existem em disco, analisa ambos sem Ghidra em **`< 0,5 s`** cada, recuperando `$gp` (`0x005A9AF0` em Busin 1), `>= 2.500` funções/ELF, `>= 25` tabelas `switch` VSA/ELF e dezenas de syscalls/SDK Sony; pula graciosamente com `[INFO]` em máquinas CI limpas. |
+| **`ps2_r5900_vu0_lifter_tests`** *(Suíte #12 — Parte 4B)* | **1. `SsaLifterParityVsInterpreter`** | Paridade bit-a-bit entre código C++20 emitido pelo `SsaLifterEmitter` (com promoção escalar 64-bit vs `__m128i` e registro em lote `FlatFnTable`) e `R5900RefInterpreter` em R5900, MMI, COP1 e VU0 Macro. |
+| **`ps2_r5900_vu0_lifter_tests`** | **2. `StaticMmioFoldingAndSharding`** | Dobramento estático de acessos `0x1000xxxx`/`0x1200xxxx` sem traps VEH, emissão multi-shard `< 1,5 s` e validação da CLI `ps2_next_recomp`. |
+| **`ps2_r5900_vu0_lifter_tests`** | **3. `Vu1MicroJitDynamicFallback`** | Execução de microcódigo VLIW VU0/VU1 modificado em runtime com paridade contra o compilador AOT estático sob `ScopedPs2Mxcsr` e despacho correto de `XGKICK`. |

@@ -194,6 +194,7 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/ee/savestate.cpp"
     "src/vif_vu1/vif1_unpack_avx2.cpp"
     "src/vif_vu1/xgkick_parser.cpp"
+    "src/vif_vu1/vu1_micro_jit.cpp"
     "src/gif/gif_arbitrator.cpp"
     "src/iop_hle/iop_core.cpp"
     "src/iop_hle/irx_loader.cpp"
@@ -206,7 +207,18 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/gs_vk/vram_page_tracker.cpp"
     "src/gs_vk/gs_texture_key.cpp"
     "src/gs_vk/hd_tex_manager.cpp"
+    "src/recomp/r5900_decoder.cpp"
+    "src/recomp/elf_analyzer.cpp"
+    "src/recomp/ssa_lifter_emitter.cpp"
 )
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/vu1_micro_jit.cpp")
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/vu1_micro_jit.cpp" PROPERTIES COMPILE_OPTIONS "/fp:precise")
+    else()
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/vu1_micro_jit.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
+endif()
 
 if(_PS2_VULKAN_AVAILABLE)
     list(APPEND PS2_CANONICAL_CORE_SOURCES "src/gs_vk/vk_gs_renderer.cpp")
@@ -289,6 +301,13 @@ if(PS2_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vu1_aot_compile
     target_link_libraries(vu1_aot_compiler PRIVATE ps2_compiler_flags Threads::Threads)
 endif()
 
+if(PS2_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_recomp/main.cpp")
+    add_executable(ps2_next_recomp
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/ps2_next_recomp/main.cpp"
+    )
+    target_link_libraries(ps2_next_recomp PRIVATE ps2_recomp_core ps2_compiler_flags Threads::Threads)
+endif()
+
 # ============================================================================
 # 6. REGISTRO DAS 3 SUÍTES DE TESTES UNITÁRIOS NO CTEST (FASES 1 A 5)
 # ============================================================================
@@ -349,6 +368,18 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
     ps2_register_test_suite(ps2_ee_kernel_tests "ps2_ee_kernel_tests.cpp" "Phase2;EeKernel;Syscalls;SaveState;LZ4")
     ps2_register_test_suite(ps2_iop_irx_jit_tests "ps2_iop_irx_jit_tests.cpp" "Phase3;IOP;IRX;R3000AJIT;CDVD;CHD;MemoryCard")
     ps2_register_test_suite(ps2_spu2_avx2_tests "ps2_spu2_avx2_tests.cpp" "Phase3;SPU2;AVX2;ADPCM;Reverb;SaveStateV11")
+    ps2_register_test_suite(ps2_elf_cfg_ssa_tests "ps2_elf_cfg_ssa_tests.cpp" "Phase4;ELF;CFG;JumpTable;SonySDK;R5900;MMI;VU0")
+    ps2_register_test_suite(ps2_r5900_vu0_lifter_tests "ps2_r5900_vu0_lifter_tests.cpp" "Phase4;SSA;AOT;R5900;MMI;COP1;VU0;VU1MicroJit")
+    if(TARGET ps2_r5900_vu0_lifter_tests)
+        target_compile_definitions(ps2_r5900_vu0_lifter_tests PRIVATE
+            PS2_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            PS2_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+            PS2_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        )
+        if(TARGET ps2_next_recomp)
+            add_dependencies(ps2_r5900_vu0_lifter_tests ps2_next_recomp)
+        endif()
+    endif()
 endif()
 
 # ============================================================================
