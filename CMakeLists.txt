@@ -218,6 +218,12 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/host/qa_dump.cpp"
     "src/host/vk_frame_graph.cpp"
     "src/host/vk_swapchain_host.cpp"
+    "src/sdk/hook_registry.cpp"
+    "src/sdk/pc_input_kit.cpp"
+    "src/sdk/prompt_icons.cpp"
+    "src/sdk/cursor_kit.cpp"
+    "src/sdk/l10n_overlay_kit.cpp"
+    "src/sdk/native_menu_kit.cpp"
 )
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vif_vu1/vu1_micro_jit.cpp")
@@ -406,6 +412,7 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
         )
         add_dependencies(ps2_host_swapchain_hdr_tests ps2_next_host)
     endif()
+    ps2_register_test_suite(ps2_port_sdk_tests "ps2_port_sdk_tests.cpp" "Phase6;PortSDK;Hooks;NativeMenu;PcInput;PromptIcons;Cursor;L10nVWF")
 endif()
 
 # ============================================================================

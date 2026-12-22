@@ -115,7 +115,7 @@ flowchart LR
 | **Fase 3** *(Concluída)* | **IOP Híbrido Real + SPU2 AVX2 Completo** | `deflate_codec` (RFC 1951/1950), `IopCore` (20 libs Sony HLE `O(1)`), `IrxLoader`/`IOPRP`, `R3000aMiniJit` x86-64 (cache de 6 GPRs + SMC `O(1)`), `CdvdVfs` (`.ISO`/`.BIN`/`.CHD` v5 + Overlay VFS), `McServHle` (ECC Hamming `528 B` + Folder Card), `PadManHle` (seq-lock DMA `32 B`), `Spu2Avx2` (48 vozes SoA AVX2, PS-ADPCM, ADSR/PMON/Noise, Reverb IIR + tap Float32 `48 kHz`), `IopSubsystem` e `PS2S` v1.1 (`IOPM`+`SPU2`). | **10/10 suítes CTest verdes (`3,65s`, `0` warnings `-Werror`, Mini-JIT `35,46x`, SPU2 48v+Reverb `0,137 ms/f`, Thread 3 combinada `0,087 ms/f`)**. | `neon-high` / `neon-xhigh` |
 | **Fase 4** *(Concluída)* | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `R5900Decoder` + `R5900RefInterpreter` (MIPS III/R5900, MMI 128-bit, COP1 não-IEEE 754, VU0 Macro), `ElfAnalyzer` sem Ghidra (4 passadas: CFG + VSA jump tables + banco SDK/Syscall Sony), `r5900_runtime_ops`, `SsaLifterEmitter` (promoção escalar 64-bit, dobramento estático MMIO `0` VEH, sharding C++20 + `FlatFnTable`), CLI `ps2_next_recomp` e `Vu1MicroJit` dinâmico com invalidação SMC. | **12/12 suítes CTest verdes (`19,71s`, `0` warnings `-Werror`, paridade bit-exata via DLL `clang++ -shared -Werror`, `0` traps VEH MMIO, `SLPM_620.98`: `14.438` funcs / `976` jump tables em `0,63s`, `SLPM_653.78`: `16.981` funcs / `1.726` jump tables em `0,98s`, `< 2,0s` cada)**. | `neon-high` / `neon-xhigh` |
 | **Fase 5** *(Concluída)* | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | `AudioSink` (SPSC `48 kHz` Float32, soft-knee limiter, SDL3/WASAPI/Null), `PssDemuxer` + `Mpeg2IpuDecoder` AVX2, `QaDumper` (`RQABUF01` + BLAKE3 + WAV) & `BenchHarness`, `VkFrameGraph` (3 compute shaders SPIR-V: Smooth Motion ME+Warp, HDR10 ST.2084 PQ / scRGB, UI `4:3` semântico), `VkWindowHost`/`VkSwapchainPresenter` (Win32 `--hidden-window` sem roubo de foco + SDL3 dinâmico + VRR/HDR) e executável `ps2_next_host`. | **14/14 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation, `agy-vision check-dump` 100% `passed: true` em SDR `4:3` 2x, HDR `scRGB`+Smooth Motion `16:9` 2x e `HDR10`+`.PSS` FMV)**. | `neon-xhigh` + `hydrogen-high` |
-| **Fase 6** | **`ps2_port_sdk` Universal** | `HookRegistry`, `NativeMenuKit` (6 abas GS sem RmlUi), `PcInputKit`, `PromptIcons`, `CursorKit` e `L10nOverlayKit` (`.jsonl` `GameTranslation` + VWF HD) em `include/sdk/`. | Exemplo/teste plugando menu de 6 abas e mouse PC em `<= 80` linhas de callbacks. | `hydrogen-high` |
+| **Fase 6** *(Concluída)* | **`ps2_port_sdk` Universal** | `HookRegistry` + `GuestPtr<T>` + `MipsAbi`, `PcInputKit` (64 ações + câmera 1ª/3ª + `PadManHle`), `PromptIconsKit` (`512x128` RGBA8 + histerese), `CursorKit` (`128x32` RGBA8 + auto-hide), `L10nOverlayKit` (`.jsonl` `XXH3-64` + VWF 4x HD PT-BR) e `NativeMenuKit` (6 abas GS sem RmlUi + `.ini`) em `include/sdk/`. | **15/15 suítes CTest verdes (`0` warnings `-Werror`, plugin 6 abas + mouse em `<= 80` linhas via `static_assert`, 0 erros Vulkan Validation)**. | `hydrogen-high` |
 | **Fase 7** | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo. | Paridade visual/áudio total no `agy-vision` + `< 3,0 ms/f` (Busin 1 6x) e `< 5,0 ms/f` (Busin 0 B1F/Town 6x) no `PerformanceHelper`. | `neon-high` + `helium-medium` |
 
 ---
@@ -561,3 +561,105 @@ class VkSwapchainPresenter { /* Vulkan 1.3 VRR + HDR10 ST2084 / scRGB linear + r
 | **`ps2_host_audio_fmv_qa_tests`** | **4. `QaDumpAgyVisionEndToEndAudit`** | Emissão de dump estático de 2 frames (`native_1x`, `scene_raw`, `depth`, `scene_postfx`, `ui_plane`, `final` + `audio.wav` Float32 + `reference.wav` + `manifest.json`), validação binária de `RQABUF01` e aprovação com exit `0` / `"passed": true` no `agy-vision.exe check-dump` (`VIS_*` e `AUD_*`). |
 | **`ps2_host_swapchain_hdr_tests`** *(Suíte #14 — Parte 5B)* | **1. `FrameGraphOrderHdrAndUiBleedGate`** | Validação do Frame Graph HDR10/scRGB + Smooth Motion ME/Interp em compute shaders SPIR-V com UI compositada estritamente após pós-FX (`VIS_UI_POSTFX_BLEED` + `VIS_TONEMAP_CRUSH` verdes). |
 | **`ps2_host_swapchain_hdr_tests`** | **2. `SwapchainPresenterAndHostCliSmoke`** | Inicialização headless / `--hidden-window` do `ps2_next_host`, execução `--qa-dump` + `--bench-vblanks` e aprovação completa no gate `agy-vision`. |
+
+---
+
+## 10. Especificação Técnica Detalhada da Fase 6 — `ps2_port_sdk` Universal
+
+A Fase 6 entrega o kit universal de portabilidade PC em `include/sdk/` e `src/sdk/` (`namespace ps2::sdk`), totalmente desacoplado do legado `PS2Recomp`, sem RmlUi ou ImGui, permitindo conectar hooks em código recompilado, input moderno de teclado/mouse/gamepad, ícones procedurais multi-controle, cursor HD, tradução `.jsonl` com fonte VWF 4x HD e menu nativo de 6 abas sobre os próprios primitivos GS 2D em `<= 80` linhas de callbacks.
+
+### 10.1 Mapa Completo de Arquivos e Orçamentos
+
+| Arquivo(s) | Responsabilidade Principal | Orçamento / Meta |
+| :--- | :--- | :--- |
+| `include/sdk/hook_registry.hpp`<br>`src/sdk/hook_registry.cpp` | `GuestPtr<T>`, `GuestSpan<T>`, `read_guest_cstring`/`write_guest_cstring`, `MipsAbi` (`$a0..$a3/$t0..$t3`, `$f12..$f19`, `$v0/$f0`, `$sp/$ra`), `HookRegistry` (`PreHookAction::Continue/SkipOriginal`, cadeia pre/post/replace, `add_draw_tag_scope` RAII por frame) e patches binários reversíveis sobre `FlatFnTable` + `FastMemArena`. | `0` overhead em PCs sem hook (ponteiro direto na `FlatFnTable`); `0` alocações na leitura `GuestPtr<T>`. |
+| `include/sdk/pc_input_kit.hpp`<br>`src/sdk/pc_input_kit.cpp` | `PcInputKit`: tabela semântica de 64 ações + preset padrão de 20 ações (`StdAction`), rebind dual-slot KBM + Gamepad com resolução de conflitos, guarda `Alt+Enter`, deadzone radial + curva gamma, `CameraRigState` (`FreeOrbit3D`, `FirstPersonHybrid` 90° auto-turn, `HoldRmbLook`), unprojeção de mouse 4:3 pillarbox e síntese `DualShock2PadState` + rampa de 12 pressões direto no `PadManHle`. | `< 5 µs/frame` por janela; sync lock-free com `PadManHle` sem bloqueio EE/IOP. |
+| `include/sdk/prompt_icons.hpp`<br>`src/sdk/prompt_icons.cpp` | `PromptIconsKit`: atlas procedural anti-aliased `512x128` RGBA8 (`4` dispositivos × `16` glifos `32x32`: `KeyboardMouse`, `DualSense`, `DualShock2`, `Xbox`), detector de dispositivo ativo com histerese configurável (anti-flicker) e parser de tokens inline `[BTN:Action]`. | Zero assets externos em disco; `0` flicker na troca automática KBM ↔ Controle. |
+| `include/sdk/cursor_kit.hpp`<br>`src/sdk/cursor_kit.cpp` | `CursorKit`: faixa procedural `128x32` RGBA8 (`Arrow`, `Hand`, `Crosshair`, `Custom`) + `set_custom_rgba8`, ancoragem exata de hotspot, auto-hide imediato em gamepad ou por inatividade e wake por delta mínimo de mouse. | `< 1 µs/frame` de atualização; upload único na GPU salvo troca de cursor customizado. |
+| `include/sdk/l10n_overlay_kit.hpp`<br>`src/sdk/l10n_overlay_kit.cpp` | `L10nOverlayKit`: parser `.jsonl` `GameTranslation` UTF-8 (escapes JSON + pares substitutos UTF-16 `\uXXXX`, indexação `O(1)` por `xxh3_64` de `id` e `source`, hot-reload) + atlas VWF 4x HD `512x256` RGBA8 (`21x8` células `24x32`, baseline `24 px`) com ASCII + diacríticos PT-BR/Latin-1 completos, kerning, word-wrap por largura real em pixels e intercalação de badges `[BTN:*]`. | Lookup `O(1)` por `xxh3_64`; `0` dependências JSON externas; texto PT-BR nítido em 4x HD. |
+| `include/sdk/native_menu_kit.hpp`<br>`src/sdk/native_menu_kit.cpp` | `NativeMenuKit`: menu universal de 6 abas (`DISPLAY`, `GRAPHICS`, `AUDIO`, `CONTROLS`, `BINDS`, `SYSTEM`) sobre `NativeOptionsBackend` plugável em `<= 80` linhas, hover/click/drag completo de mouse + navegação teclado/gamepad, modais de captura ao vivo de bind e confirmação de saída, persistência `.ini` e sincronização ao vivo com `HostCliOptions` e `VkFrameGraph`. | Zero RmlUi/ImGui; integração completa em `<= 80` linhas no jogo-alvo. |
+| `include/sdk/ps2_port_sdk.hpp`<br>`tests/ps2_port_sdk_tests.cpp` | Header guarda-chuva `ps2_port_sdk.hpp`, `PortSdkSuite`, adaptador `GsPrimitiveUiDrawer` (`UI_2D` sobre `VkGsRenderer` / `PrimitiveAssembler`) e Suíte CTest #15. | `6/6` testes verdes e `15/15` suítes CTest com `0` warnings sob `-Werror`. |
+
+### 10.2 Contratos de Interface C++20 (`namespace ps2::sdk`)
+
+```cpp
+namespace ps2::sdk {
+
+template <typename T>
+class GuestPtr {
+    static_assert(std::is_trivially_copyable_v<T>);
+public:
+    constexpr explicit GuestPtr(uint32_t guest_addr = 0u) noexcept;
+    [[nodiscard]] constexpr uint32_t raw() const noexcept;
+    [[nodiscard]] constexpr explicit operator bool() const noexcept;
+    [[nodiscard]] T read(const uint8_t* fastmem_base) const noexcept;
+    [[nodiscard]] T read(const ps2::ee::EEContext& ctx) const noexcept;
+    void write(uint8_t* fastmem_base, const T& value) const noexcept;
+    [[nodiscard]] constexpr GuestPtr<T> at(std::ptrdiff_t index) const noexcept;
+};
+
+struct MipsAbi {
+    static uint32_t arg_u32(const ps2::ee::EEContext& ctx, std::size_t idx) noexcept;
+    static int32_t  arg_s32(const ps2::ee::EEContext& ctx, std::size_t idx) noexcept;
+    static uint64_t arg_u64(const ps2::ee::EEContext& ctx, std::size_t idx) noexcept;
+    template <typename T> static GuestPtr<T> arg_ptr(const ps2::ee::EEContext& ctx, std::size_t idx) noexcept;
+    static float    arg_f32(const ps2::ee::EEContext& ctx, std::size_t idx) noexcept;
+    static void     set_ret_s32(ps2::ee::EEContext& ctx, int32_t val) noexcept;
+    static void     set_ret_f32(ps2::ee::EEContext& ctx, float val) noexcept;
+};
+
+enum class PreHookAction : uint8_t { Continue = 0, SkipOriginal = 1 };
+
+class HookRegistry {
+public:
+    HookId  add_pre_hook(uint32_t guest_pc, std::string_view name, PreHookFn fn);
+    HookId  add_post_hook(uint32_t guest_pc, std::string_view name, PostHookFn fn);
+    HookId  add_replace_hook(uint32_t guest_pc, std::string_view name, ReplaceHookFn fn);
+    HookId  add_draw_tag_scope(uint32_t guest_pc, std::string_view name, ps2::gif::RecompDrawTag tag);
+    PatchId patch_u32(uint32_t guest_addr, uint32_t word);
+    PatchId patch_mips_nop(uint32_t guest_addr);
+    bool    revert_patch(PatchId id);
+};
+
+class PcInputKit {
+public:
+    std::size_t set_binding(ActionId id, BindingSlot slot, InputBinding binding);
+    bool        is_action_down(StdAction a) const noexcept;
+    static void step_camera_rig(const HostInputFrame& frame, float dt_sec,
+                                const CameraRigConfig& cfg, CameraRigState& state) noexcept;
+    static bool window_to_virtual_ui(float win_x, float win_y, float win_w, float win_h,
+                                     float virtual_w, float virtual_h, bool pillarbox_4_3,
+                                     float& out_vx, float& out_vy) noexcept;
+    void        push_to_padman(ps2::iop::PadManHle& padman, uint32_t port, uint32_t slot,
+                               float dt_sec, const HostInputFrame& frame);
+};
+
+class PromptIconsKit { /* atlas 512x128 RGBA8, histerese, parse_inline_tokens("[BTN:...]") */ };
+class CursorKit      { /* strip 128x32 RGBA8, custom cursor, gamepad/idle auto-hide, delta wake */ };
+class L10nOverlayKit { /* .jsonl UTF-8 + XXH3-64 + atlas VWF 512x256 PT-BR + word-wrap + [BTN:*] */ };
+
+struct NativeOptionsBackend {
+    void* user_data = nullptr;
+    void (*draw_rect)(void* user, float x, float y, float w, float h, uint32_t rgba8, NativeUiLayer layer) = nullptr;
+    void (*draw_text)(void* user, float x, float y, std::string_view utf8_text, float scale, uint32_t rgba8, NativeUiLayer layer) = nullptr;
+    void (*draw_uv_quad)(void* user, AtlasKind atlas, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba8, NativeUiLayer layer) = nullptr;
+    void (*play_sfx)(void* user, MenuSfx sfx) = nullptr;
+    void (*on_settings_changed)(void* user, const PortSettings& settings) = nullptr;
+    void (*on_quit_confirmed)(void* user) = nullptr;
+};
+
+class NativeMenuKit { /* 6 abas (Display, Graphics, Audio, Controls, Binds, System) + mouse + INI + sync */ };
+
+} // namespace ps2::sdk
+```
+
+### 10.3 Matriz de Verificação (Suíte CTest #15 — `ps2_port_sdk_tests`)
+
+| Caso de Teste | Cobertura & Critério Objetivo de Aceite |
+| :--- | :--- |
+| **1. `HookRegistryAndGuestPtrFastMemArena`** | Arena real `FastMemArena` 4 GiB + `FlatFnTable`: `GuestPtr<T>`/`GuestSpan<T>`/`read_guest_cstring` através de espelhos `0x00100000`/`0x20100000`/`0x80100000`, `MipsAbi`, hooks encadeados, `PreHookAction::SkipOriginal`, `add_draw_tag_scope` RAII, patches `u32`/`NOP` reversíveis e zero overhead em PCs sem hook. |
+| **2. `PcInputKitRebindingCameraAndPadManSynthesis`** | Serialização/parsing + resolução de conflitos de binds, guarda `Alt+Enter`, deadzone radial, `CameraRigState` (`HoldRmbLook` + `FirstPersonHybrid` auto-turn 45°), unprojeção 4:3 pillarbox em `1920x1080` e síntese `DualShock2PadState` + rampa de 12 pressões no `PadManHle`. |
+| **3. `PromptIconsAndCursorKitAtlasesAndHysteresis`** | Atlas procedural `512x128` RGBA8 nos 4 dispositivos, detecção com histerese anti-jitter, parser `[BTN:*]`, strip `128x32` RGBA8 de cursores + custom RGBA8 + auto-hide em gamepad/inatividade e wake por delta mínimo. |
+| **4. `L10nOverlayKitJsonlAndVwfHdLayout`** | Carga `.jsonl` UTF-8 com escapes/pares substitutos UTF-16 (`\uD83D\uDE00`), lookup `XXH3-64`, hot-reload por timestamp, atlas VWF `512x256` RGBA8 PT-BR, avanço proporcional, kerning, word-wrap e badges `[BTN:*]`. |
+| **5. `NativeMenuKit6TabMouseIniAndLiveHostSync`** | Showcase verificado em tempo de compilação (`static_assert <= 80` linhas) plugando 6 abas + mouse click/drag + captura de bind + modal de saída + persistência `.ini` + sync para `HostCliOptions`. |
+| **6. `HeadlessVkGsRendererAndFrameGraphUi2dShowcase`** | Renderização headless Vulkan 1.3 (`VkGsRenderer` + `VkFrameGraph` `16:9`) de mundo 3D + menu `NativeMenuKit` + texto PT-BR VWF + cursor em camada `UI_2D` ancorada `4:3` com `0` erros Vulkan Validation. |
