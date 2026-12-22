@@ -106,19 +106,23 @@ void main() {
     const bool abe      = ((st.gs_flags >> 5) & 1u) != 0u;
     const bool pabe     = ((st.gs_flags >> 6) & 1u) != 0u;
     const bool fba      = ((st.gs_flags >> 7) & 1u) != 0u;
-    const bool colclamp = ((st.gs_flags >> 8) & 1u) != 0u;
-    const bool zmsk     = ((st.gs_flags >> 9) & 1u) != 0u;
+    const bool colclamp      = ((st.gs_flags >> 8) & 1u) != 0u;
+    const bool zmsk          = ((st.gs_flags >> 9) & 1u) != 0u;
+    const bool hd_alpha_128  = ((st.gs_flags >> 10) & 1u) != 0u;
+    const bool is_hd_tex     = ((st.gs_flags >> 11) & 1u) != 0u;
+    const bool hd_texa_scale = ((st.gs_flags >> 12) & 1u) != 0u;
 
     // 1) Combinador de textura TFX + TCC (escala 0x80 = 1.0 -> >> 7) com suporte a UV e CLAMP_1/2
     ivec4 Cs = Cv;
     if (tme) {
-        vec2 uv;
+        vec2 uv_raw;
         if (use_uv) {
-            uv = v_stq.xy * st.tex_inv_size;
+            uv_raw = v_stq.xy * st.tex_inv_size;
         } else {
             float inv_q = (v_stq.z != 0.0) ? (1.0 / v_stq.z) : 1.0;
-            uv = v_stq.xy * inv_q;
+            uv_raw = v_stq.xy * inv_q;
         }
+        vec2 uv = uv_raw;
         uint wms = st.clamp_region.x & 3u;
         uint wmt = (st.clamp_region.x >> 2) & 3u;
         if (wms == 2u) {
@@ -126,26 +130,46 @@ void main() {
             float maxu = float(((st.clamp_region.x >> 14) & 0x3FFu) + 1u) * st.tex_inv_size.x;
             uv.x = clamp(uv.x, minu, maxu);
         } else if (wms == 3u) {
-            uint minu = (st.clamp_region.x >> 4) & 0x3FFu;
-            uint maxu = (st.clamp_region.x >> 14) & 0x3FFu;
-            uint tx   = uint(max(floor(uv.x / max(st.tex_inv_size.x, 1e-6)), 0.0));
-            uv.x = (float((tx & minu) | maxu) + 0.5) * st.tex_inv_size.x;
+            uint  minu = (st.clamp_region.x >> 4) & 0x3FFu;
+            uint  maxu = (st.clamp_region.x >> 14) & 0x3FFu;
+            float cx   = max(uv.x / max(st.tex_inv_size.x, 1e-6), 0.0);
+            float fx   = floor(cx);
+            uint  tx   = uint(fx);
+            float subx = is_hd_tex ? (cx - fx) : 0.5;
+            uv.x = (float((tx & minu) | maxu) + subx) * st.tex_inv_size.x;
         }
         if (wmt == 2u) {
             float minv = float(st.clamp_region.y & 0x3FFu) * st.tex_inv_size.y;
             float maxv = float(((st.clamp_region.y >> 10) & 0x3FFu) + 1u) * st.tex_inv_size.y;
             uv.y = clamp(uv.y, minv, maxv);
         } else if (wmt == 3u) {
-            uint minv = st.clamp_region.y & 0x3FFu;
-            uint maxv = (st.clamp_region.y >> 10) & 0x3FFu;
-            uint ty   = uint(max(floor(uv.y / max(st.tex_inv_size.y, 1e-6)), 0.0));
-            uv.y = (float((ty & minv) | maxv) + 0.5) * st.tex_inv_size.y;
+            uint  minv = st.clamp_region.y & 0x3FFu;
+            uint  maxv = (st.clamp_region.y >> 10) & 0x3FFu;
+            float cy   = max(uv.y / max(st.tex_inv_size.y, 1e-6), 0.0);
+            float fy   = floor(cy);
+            uint  ty   = uint(fy);
+            float suby = is_hd_tex ? (cy - fy) : 0.5;
+            uv.y = (float((ty & minv) | maxv) + suby) * st.tex_inv_size.y;
         }
-        vec4 tex_sample = texture(
-            nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
-            uv
-        );
+        vec4 tex_sample;
+        if (is_hd_tex && ((st.clamp_region.x & 0xAu) != 0u)) {
+            tex_sample = textureGrad(
+                nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
+                uv, dFdx(uv_raw), dFdy(uv_raw)
+            );
+        } else {
+            tex_sample = texture(
+                nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
+                uv
+            );
+        }
         ivec4 Ct = ivec4(floor(tex_sample * 255.0 + 0.5));
+        if (hd_alpha_128) {
+            Ct.a = (Ct.a * 128 + 127) / 255;
+        }
+        if (hd_texa_scale) {
+            Ct.a = min((Ct.a * int((st.gs_flags >> 16) & 0xFFu)) >> 7, 255);
+        }
 
         if (tfx == 0u) {
             Cs.rgb = min((Ct.rgb * Cv.rgb) >> 7, ivec3(255));

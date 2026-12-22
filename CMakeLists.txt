@@ -192,6 +192,8 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/gif/gif_arbitrator.cpp"
     "src/iop_hle/iop_async_service.cpp"
     "src/gs_vk/vram_page_tracker.cpp"
+    "src/gs_vk/gs_texture_key.cpp"
+    "src/gs_vk/hd_tex_manager.cpp"
 )
 
 if(_PS2_VULKAN_AVAILABLE)
@@ -330,6 +332,7 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
     ps2_register_test_suite(ps2_phase5_tests        "ps2_phase5_tests.cpp"        "Phase5;GSPixelPipeline;VulkanROV")
     ps2_register_test_suite(ps2_vulkan_headless_smoke_test "ps2_vulkan_headless_smoke_test.cpp" "Phase5;VulkanHeadless;Integration")
     ps2_register_test_suite(ps2_vu1_aot_strict_tests "ps2_vu1_aot_strict_tests.cpp" "Phase3;VU1AOT;Strict")
+    ps2_register_test_suite(ps2_hd_tex_dynamic_vk_tests "ps2_hd_tex_dynamic_vk_tests.cpp" "Phase1;HdTextures;XXH3;BC7;PNG;PipelineCache")
 endif()
 
 # ============================================================================

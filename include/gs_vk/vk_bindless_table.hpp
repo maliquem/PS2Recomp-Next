@@ -1,6 +1,7 @@
 // include/gs_vk/vk_bindless_table.hpp
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <unordered_map>
@@ -60,7 +61,7 @@ struct BindlessTextureKeyHash {
 class VkBindlessTable {
 public:
     static constexpr uint32_t kMaxTextures = 4096u;
-    static constexpr uint32_t kMaxSamplers = 4u; // 0=NearestClamp, 1=LinearClamp, 2=NearestRepeat, 3=LinearRepeat
+    static constexpr uint32_t kMaxSamplers = 8u; // 0..3: 1x PS2 (maxLod=0); 4..7: HD mipmapped (mipmap LINEAR, aniso em 5/7)
 
 private:
     VkDevice              device_         = VK_NULL_HANDLE;
@@ -73,7 +74,7 @@ private:
 
 public:
     static constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
-    [[nodiscard]] bool init(VkDevice device) noexcept {
+    [[nodiscard]] bool init(VkDevice device, bool anisotropy_enabled = false, float max_anisotropy = 1.0f) noexcept {
         device_ = device;
 
         VkDescriptorSetLayoutBinding bindings[2]{};
@@ -137,7 +138,9 @@ public:
             return false;
         }
 
-        // Cria os 4 samplers fixos (Nearest/Linear x Clamp/Repeat)
+        // Cria os 8 samplers fixos:
+        // - Slots 0..3: 1x PS2 (Nearest/Linear x Clamp/Repeat, MIPMAP_MODE_NEAREST, maxLod=0.0f) -> 100% bit-identico
+        // - Slots 4..7: HD mipmapped (Nearest/Linear x Clamp/Repeat, MIPMAP_MODE_LINEAR, maxLod=VK_LOD_CLAMP_NONE, Aniso 8x em 5/7)
         const VkFilter filters[4] = {
             VK_FILTER_NEAREST, VK_FILTER_LINEAR, VK_FILTER_NEAREST, VK_FILTER_LINEAR
         };
@@ -145,17 +148,28 @@ public:
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             VK_SAMPLER_ADDRESS_MODE_REPEAT,        VK_SAMPLER_ADDRESS_MODE_REPEAT
         };
+        const float clamped_aniso = std::clamp(max_anisotropy, 1.0f, 8.0f);
 
         std::array<VkDescriptorImageInfo, kMaxSamplers> sampler_infos{};
         for (uint32_t i = 0; i < kMaxSamplers; ++i) {
+            const uint32_t base_idx  = i & 3u;
+            const bool     is_mip    = (i >= 4u);
+            const bool     is_linear = (filters[base_idx] == VK_FILTER_LINEAR);
+
             VkSamplerCreateInfo sci{};
             sci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-            sci.magFilter    = filters[i];
-            sci.minFilter    = filters[i];
-            sci.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            sci.addressModeU = modes[i];
-            sci.addressModeV = modes[i];
-            sci.addressModeW = modes[i];
+            sci.magFilter    = filters[base_idx];
+            sci.minFilter    = filters[base_idx];
+            sci.mipmapMode   = is_mip ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = modes[base_idx];
+            sci.addressModeV = modes[base_idx];
+            sci.addressModeW = modes[base_idx];
+            sci.minLod       = 0.0f;
+            sci.maxLod       = is_mip ? VK_LOD_CLAMP_NONE : 0.0f;
+            if (is_mip && is_linear && anisotropy_enabled && clamped_aniso > 1.0f) {
+                sci.anisotropyEnable = VK_TRUE;
+                sci.maxAnisotropy    = clamped_aniso;
+            }
             if (vkCreateSampler(device_, &sci, nullptr, &samplers_[i]) != VK_SUCCESS) {
                 destroy();
                 return false;

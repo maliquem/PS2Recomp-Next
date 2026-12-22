@@ -60,7 +60,7 @@ bool eval_alpha_test(uint atst, uint a, uint aref) {
     return true;
 }
 
-vec2 apply_gs_clamp(vec2 uv, uvec4 clamp_reg, vec2 tex_inv_size) {
+vec2 apply_gs_clamp(vec2 uv, uvec4 clamp_reg, vec2 tex_inv_size, bool is_hd_tex) {
     uint wms = clamp_reg.x & 3u;
     uint wmt = (clamp_reg.x >> 2) & 3u;
     if (wms == 2u) {
@@ -68,20 +68,26 @@ vec2 apply_gs_clamp(vec2 uv, uvec4 clamp_reg, vec2 tex_inv_size) {
         float maxu = float(((clamp_reg.x >> 14) & 0x3FFu) + 1u) * tex_inv_size.x;
         uv.x = clamp(uv.x, minu, maxu);
     } else if (wms == 3u) {
-        uint minu = (clamp_reg.x >> 4) & 0x3FFu;
-        uint maxu = (clamp_reg.x >> 14) & 0x3FFu;
-        uint tx   = uint(max(floor(uv.x / max(tex_inv_size.x, 1e-6)), 0.0));
-        uv.x = (float((tx & minu) | maxu) + 0.5) * tex_inv_size.x;
+        uint  minu = (clamp_reg.x >> 4) & 0x3FFu;
+        uint  maxu = (clamp_reg.x >> 14) & 0x3FFu;
+        float cx   = max(uv.x / max(tex_inv_size.x, 1e-6), 0.0);
+        float fx   = floor(cx);
+        uint  tx   = uint(fx);
+        float subx = is_hd_tex ? (cx - fx) : 0.5;
+        uv.x = (float((tx & minu) | maxu) + subx) * tex_inv_size.x;
     }
     if (wmt == 2u) {
         float minv = float(clamp_reg.y & 0x3FFu) * tex_inv_size.y;
         float maxv = float(((clamp_reg.y >> 10) & 0x3FFu) + 1u) * tex_inv_size.y;
         uv.y = clamp(uv.y, minv, maxv);
     } else if (wmt == 3u) {
-        uint minv = clamp_reg.y & 0x3FFu;
-        uint maxv = (clamp_reg.y >> 10) & 0x3FFu;
-        uint ty   = uint(max(floor(uv.y / max(tex_inv_size.y, 1e-6)), 0.0));
-        uv.y = (float((ty & minv) | maxv) + 0.5) * tex_inv_size.y;
+        uint  minv = clamp_reg.y & 0x3FFu;
+        uint  maxv = (clamp_reg.y >> 10) & 0x3FFu;
+        float cy   = max(uv.y / max(tex_inv_size.y, 1e-6), 0.0);
+        float fy   = floor(cy);
+        uint  ty   = uint(fy);
+        float suby = is_hd_tex ? (cy - fy) : 0.5;
+        uv.y = (float((ty & minv) | maxv) + suby) * tex_inv_size.y;
     }
     return uv;
 }
@@ -98,22 +104,46 @@ void main() {
     const bool tcc = ((st.gs_flags >> 2) & 1u) != 0u;
     const bool tme = ((st.gs_flags >> 3) & 1u) != 0u;
     const bool fge = ((st.gs_flags >> 4) & 1u) != 0u;
-    const bool abe = ((st.gs_flags >> 5) & 1u) != 0u;
-    const bool fba = ((st.gs_flags >> 7) & 1u) != 0u;
+    const bool abe           = ((st.gs_flags >> 5) & 1u) != 0u;
+    const bool fba           = ((st.gs_flags >> 7) & 1u) != 0u;
+    const bool hd_alpha_128  = ((st.gs_flags >> 10) & 1u) != 0u;
+    const bool is_hd_tex     = ((st.gs_flags >> 11) & 1u) != 0u;
+    const bool hd_texa_scale = ((st.gs_flags >> 12) & 1u) != 0u;
 
     ivec4 Cs = Cv;
     if (tme) {
-        vec2 uv = use_uv
+        vec2 uv_raw = use_uv
             ? (v_stq.xy * st.tex_inv_size)
             : (v_stq.xy * ((v_stq.z != 0.0) ? (1.0 / v_stq.z) : 1.0));
-        if ((st.clamp_region.x & 0xAu) != 0u) {
-            uv = apply_gs_clamp(uv, st.clamp_region, st.tex_inv_size);
+        vec2 uv = uv_raw;
+        const bool has_region_clamp = (st.clamp_region.x & 0xAu) != 0u;
+        vec4 tex_sample;
+        if (has_region_clamp) {
+            uv = apply_gs_clamp(uv_raw, st.clamp_region, st.tex_inv_size, is_hd_tex);
+            if (is_hd_tex) {
+                tex_sample = textureGrad(
+                    nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
+                    uv, dFdx(uv_raw), dFdy(uv_raw)
+                );
+            } else {
+                tex_sample = texture(
+                    nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
+                    uv
+                );
+            }
+        } else {
+            tex_sample = texture(
+                nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
+                uv
+            );
         }
-        vec4 tex_sample = texture(
-            nonuniformEXT(sampler2D(g_Textures[st.tex_bindless_id], g_Samplers[st.sampler_id])),
-            uv
-        );
         ivec4 Ct = ivec4(floor(tex_sample * 255.0 + 0.5));
+        if (hd_alpha_128) {
+            Ct.a = (Ct.a * 128 + 127) / 255;
+        }
+        if (hd_texa_scale) {
+            Ct.a = min((Ct.a * int((st.gs_flags >> 16) & 0xFFu)) >> 7, 255);
+        }
 
         if (tfx == 0u) {
             Cs.rgb = min((Ct.rgb * Cv.rgb) >> 7, ivec3(255));

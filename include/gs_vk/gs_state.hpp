@@ -42,6 +42,11 @@ struct alignas(16) GsPrimitiveState {
 };
 static_assert(sizeof(GsPrimitiveState) == 80);
 
+// Flags extras empacotadas em GsPrimitiveState::gs_flags para texturas HD (bits 10..23)
+inline constexpr uint32_t kGsFlagHdAlphaPs2_128 = (1u << 10u); // Remapeia Ct.a de [0..255] para escala PS2 [0..128]
+inline constexpr uint32_t kGsFlagHdTexture      = (1u << 11u); // Preserva offset sub-texel fracionario em REGION_REPEAT
+inline constexpr uint32_t kGsFlagHdTexaScale    = (1u << 12u); // Escala Ct.a por TA0 (bits [23:16]) em PSMCT24 !AEM
+
 // Registradores decodificados de um contexto GS (Context 1 ou 2)
 struct GsContextRegs {
     // PRIM / TEX0

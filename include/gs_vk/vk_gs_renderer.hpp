@@ -11,12 +11,15 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace ps2::gs_vk {
+
+class HdTexManager;
 
 // Interface para substituição HLE de pós-processamento (Channel Shuffle -> 1 Compute Dispatch)
 class HlePostProcessShader {
@@ -45,26 +48,33 @@ struct VkGsRendererConfig {
     bool                     enable_fast_rop          = true;
     std::vector<std::string> host_instance_extensions{};
     std::string              shader_dir{};
+    std::string              pipeline_cache_path{};
+    bool                     prewarm_fast_pipelines   = true;
+    std::string              hd_pack_dir{};
+    bool                     hd_pack_sync_load        = false;
 };
 
 struct VkGsTelemetry {
-    double   rov_gpu_ms             = 0.0;
-    double   semaphore_wait_ms      = 0.0;
-    double   upload_buffer_mb       = 0.0;
-    double   uber_batch_coalescence = 1.0;
-    uint64_t frame_draws            = 0;
-    uint64_t frame_indirect_cmds    = 0;
-    uint64_t total_frames           = 0;
-    uint64_t rtt_hits               = 0;
-    uint64_t tex_cache_hits         = 0;
-    uint64_t tex_cache_misses       = 0;
-    uint64_t fast_rop_draws         = 0;
-    uint64_t rov_fallback_draws     = 0;
-    uint64_t fast_rov_transitions   = 0;
-    uint64_t frame_render_passes    = 0;
-    uint64_t frame_segments         = 0;
-    uint64_t frame_self_rtt_copies  = 0;
-    uint64_t frame_hd_copies        = 0;
+    double   rov_gpu_ms                  = 0.0;
+    double   semaphore_wait_ms           = 0.0;
+    double   upload_buffer_mb            = 0.0;
+    double   uber_batch_coalescence      = 1.0;
+    uint64_t frame_draws                 = 0;
+    uint64_t frame_indirect_cmds         = 0;
+    uint64_t total_frames                = 0;
+    uint64_t rtt_hits                    = 0;
+    uint64_t tex_cache_hits              = 0;
+    uint64_t tex_cache_misses            = 0;
+    uint64_t fast_rop_draws              = 0;
+    uint64_t rov_fallback_draws          = 0;
+    uint64_t fast_rov_transitions        = 0;
+    uint64_t frame_render_passes         = 0;
+    uint64_t frame_segments              = 0;
+    uint64_t frame_self_rtt_copies       = 0;
+    uint64_t frame_hd_copies             = 0;
+    uint64_t pipeline_cache_loaded_bytes = 0;
+    uint64_t hd_tex_hits                 = 0;
+    uint64_t hd_tex_uploads              = 0;
 };
 
 // Montador de primitivas sem Geometry Shader (expande SPRITE e TRIANGLE_FAN no CPU/buffer)
@@ -405,8 +415,25 @@ private:
         bool            initialized     = false;
     };
 
+    struct HdKeyCache {
+        uint64_t canonical_key = 0u;
+        uint64_t content_gen   = 0u;
+        uint64_t checked_gen   = 0u;
+        PageMask pages{};
+        bool     valid         = false;
+    };
+
     struct CachedTextureGroup {
         std::vector<CachedTexture> versions;
+        HdKeyCache                 hd_key{};
+    };
+
+    struct SlotHdMeta {
+        uint8_t is_hd        = 0u;
+        uint8_t alpha_ps2    = 0u;
+        uint8_t mip_count    = 1u;
+        uint8_t texa_scale   = 0u;
+        uint8_t has_texa_ovr = 0u;
     };
 
     static constexpr std::size_t kMaxCachedTextures = 2560u;
@@ -435,9 +462,18 @@ private:
     std::size_t              total_cached_textures_    = 0;
     bool                     interlock_supported_      = false;
     bool                     dual_src_blend_supported_ = false;
+    bool                     bc7_supported_            = false;
+    bool                     anisotropy_enabled_       = false;
+    float                    max_sampler_anisotropy_   = 1.0f;
+    uint32_t                 phys_vendor_id_           = 0u;
+    uint32_t                 phys_device_id_           = 0u;
+    std::array<uint8_t, VK_UUID_SIZE> phys_cache_uuid_{};
     bool                     swapchain_enabled_        = false;
     uint32_t                 validation_errors_        = 0;
     VkGsTelemetry            telemetry_{};
+    VkPipelineCache          pipeline_cache_           = VK_NULL_HANDLE;
+    std::unique_ptr<HdTexManager> hd_tex_mgr_{};
+    std::vector<uint8_t>     vram_cpu_mirror_{};
 
     // VRAM canônica de 4 MiB + Staging upload
     RingBuffer               vram_ssbo_{};
@@ -546,6 +582,7 @@ private:
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_min_alpha_{};
     std::array<uint8_t, VkBindlessTable::kMaxTextures> slot_max_alpha_{};
     std::array<uint32_t, VkBindlessTable::kMaxTextures> slot_rtt_fbp_{};
+    std::array<SlotHdMeta, VkBindlessTable::kMaxTextures> slot_hd_meta_{};
     uint32_t                                           last_state_idx_[2]{UINT32_MAX, UINT32_MAX};
 
     struct PendingTwoPassPrim {
@@ -596,10 +633,12 @@ private:
     void destroy_buffer(RingBuffer& b) noexcept;
     [[nodiscard]] VkShaderModule load_shader_module(const std::string& path) const noexcept;
     [[nodiscard]] bool create_targets() noexcept;
+    [[nodiscard]] bool init_pipeline_cache() noexcept;
     [[nodiscard]] bool create_pipelines() noexcept;
     [[nodiscard]] bool ensure_frame_recording() noexcept;
+    [[nodiscard]] bool has_pending_hd_uploads() const noexcept;
     [[nodiscard]] bool tape_empty() const noexcept {
-        return preamble_ops_.empty() && body_ops_.empty() && pending_twopass_.empty();
+        return preamble_ops_.empty() && body_ops_.empty() && pending_twopass_.empty() && !has_pending_hd_uploads();
     }
     void clear_tape() noexcept;
     [[nodiscard]] uint32_t intern_state(const GsPrimitiveState& pst) noexcept;
@@ -616,7 +655,15 @@ private:
                                 std::size_t extra_s, std::size_t extra_c) noexcept;
     [[nodiscard]] bool create_cached_texture(uint32_t w, uint32_t h, const PageMask& pages,
                                              CachedTexture& out) noexcept;
+    [[nodiscard]] bool is_pages_fresh(const PageMask& pages, uint64_t content_gen, uint64_t& checked_gen) const noexcept;
     [[nodiscard]] bool is_texture_fresh(CachedTexture& ct) const noexcept;
+    [[nodiscard]] uint32_t resolve_texture_impl(
+        uint32_t tbp0, uint32_t tbw, uint32_t psm,
+        uint32_t cbp, uint32_t cpsm, uint32_t csm, uint32_t csa,
+        uint32_t tex_aem_ta, uint32_t width, uint32_t height,
+        bool allow_hd, bool& out_is_rtt,
+        uint32_t* out_rtt_off_x, uint32_t* out_rtt_off_y,
+        uint32_t* out_rtt_w, uint32_t* out_rtt_h);
     [[nodiscard]] PageMask active_rt_page_mask() const noexcept;
     void mark_pages_written(const PageMask& pages) noexcept;
     [[nodiscard]] bool queue_vram_linear_page_copy(uint32_t sbp, uint32_t dbp, uint32_t num_pages) noexcept;
@@ -656,7 +703,7 @@ private:
     void destroy_tex_cache() noexcept;
 
 public:
-    VkGsRenderer() = default;
+    VkGsRenderer();
     ~VkGsRenderer();
 
     VkGsRenderer(const VkGsRenderer&) = delete;
@@ -668,6 +715,9 @@ public:
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] bool supports_fragment_interlock() const noexcept { return interlock_supported_; }
     [[nodiscard]] bool supports_dual_src_blend() const noexcept { return dual_src_blend_supported_; }
+    [[nodiscard]] bool supports_bc7() const noexcept { return bc7_supported_; }
+    [[nodiscard]] bool hd_pack_loaded() const noexcept;
+    [[nodiscard]] bool save_pipeline_cache() const noexcept;
     [[nodiscard]] bool fast_rop_enabled() const noexcept { return cfg_.enable_fast_rop; }
     void set_fast_rop_enabled(bool enabled) noexcept { cfg_.enable_fast_rop = enabled; }
     [[nodiscard]] bool swapchain_enabled() const noexcept { return swapchain_enabled_; }
