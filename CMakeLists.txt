@@ -187,6 +187,10 @@ add_custom_target(ps2_gs_shaders DEPENDS ${_PS2_COMPILED_SPV_FILES})
 # ============================================================================
 set(PS2_CANONICAL_CORE_SOURCES
     "src/ee/dmac_walker.cpp"
+    "src/ee/fastmem_arena.cpp"
+    "src/ee/micro_fiber.cpp"
+    "src/ee/ee_kernel.cpp"
+    "src/ee/savestate.cpp"
     "src/vif_vu1/vif1_unpack_avx2.cpp"
     "src/vif_vu1/xgkick_parser.cpp"
     "src/gif/gif_arbitrator.cpp"
@@ -333,6 +337,8 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
     ps2_register_test_suite(ps2_vulkan_headless_smoke_test "ps2_vulkan_headless_smoke_test.cpp" "Phase5;VulkanHeadless;Integration")
     ps2_register_test_suite(ps2_vu1_aot_strict_tests "ps2_vu1_aot_strict_tests.cpp" "Phase3;VU1AOT;Strict")
     ps2_register_test_suite(ps2_hd_tex_dynamic_vk_tests "ps2_hd_tex_dynamic_vk_tests.cpp" "Phase1;HdTextures;XXH3;BC7;PNG;PipelineCache")
+    ps2_register_test_suite(ps2_fastmem_tests "ps2_fastmem_tests.cpp" "Phase2;FastMem;MicroFiber;FlatFnTable;VEH")
+    ps2_register_test_suite(ps2_ee_kernel_tests "ps2_ee_kernel_tests.cpp" "Phase2;EeKernel;Syscalls;SaveState;LZ4")
 endif()
 
 # ============================================================================

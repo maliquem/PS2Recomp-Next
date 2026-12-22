@@ -65,9 +65,22 @@ struct alignas(64) EEContext {
     // Scratchpad RAM (16 KiB @ 0x70000000) — exige snapshot síncrono imediato em DMA Kick!
     alignas(64) std::array<uint8_t, kScratchpadSizeBytes> scratchpad{};
 
-    // Ponteiro externo para a RAM principal de 32 MiB do EE
-    uint8_t*    rdram      = nullptr;
-    std::size_t rdram_size = kRdramSizeBytes;
+    // Ponteiro externo para a RAM principal de 32 MiB do EE e FastMem Arena 4 GiB
+    uint8_t*    rdram          = nullptr;
+    std::size_t rdram_size     = kRdramSizeBytes;
+    uint8_t*    fastmem_base   = nullptr;
+    uint8_t*    scratchpad_ptr = nullptr;
+
+    // Contabilidade determinística de ciclos (compile-time superblock cycle_budget)
+    int64_t  cycle_budget = 0;
+    uint64_t total_cycles = 0;
+
+    // Registradores COP0 essenciais para exceções, timers internos e mascaramento de IRQ
+    uint32_t cop0_status  = 0x70030C00u;
+    uint32_t cop0_cause   = 0;
+    uint32_t cop0_epc     = 0;
+    uint32_t cop0_count   = 0;
+    uint32_t cop0_compare = 0;
 
     // Estado de controle MFIFO
     DmacMfifoState mfifo{};
@@ -79,15 +92,73 @@ struct alignas(64) EEContext {
     alignas(64) std::atomic<uint64_t> causal_seq_counter{1};
 
     void init(uint8_t* external_rdram, std::size_t size_bytes = kRdramSizeBytes) noexcept {
-        rdram      = external_rdram;
-        rdram_size = size_bytes;
+        rdram          = external_rdram;
+        rdram_size     = size_bytes;
+        fastmem_base   = nullptr;
+        scratchpad_ptr = scratchpad.data();
         gpr.fill(_mm_setzero_si128());
+        hi[0] = 0; hi[1] = 0;
+        lo[0] = 0; lo[1] = 0;
+        sa = 0;
+        pc = 0;
         fpr.fill(0.0f);
+        fpu_acc = 0.0f;
+        fcr0    = 0x00002E00u;
+        fcr31   = 0;
         vu0_vf.fill(_mm_setzero_ps());
         vu0_vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f); // VF00 = (0, 0, 0, 1)
         vu0_vi.fill(0);
+        vu0_acc    = _mm_setzero_ps();
+        vu0_q      = 1.0f;
+        vu0_p      = 0.0f;
+        vu0_i      = 0.0f;
+        vu0_clip   = 0;
+        vu0_mac    = 0;
+        vu0_status = 0;
         scratchpad.fill(0);
+        cycle_budget = 0;
+        total_cycles = 0;
+        cop0_status  = 0x70030C00u;
+        cop0_cause   = 0;
+        cop0_epc     = 0;
+        cop0_count   = 0;
+        cop0_compare = 0;
         current_recomp_draw_tag = 0;
+    }
+
+    void bind_fastmem(uint8_t* arena_base) noexcept {
+        fastmem_base   = arena_base;
+        rdram          = arena_base;
+        rdram_size     = kRdramSizeBytes;
+        scratchpad_ptr = (arena_base != nullptr) ? (arena_base + kScratchpadBaseAddr) : scratchpad.data();
+    }
+
+    [[nodiscard]] uint64_t gpr_u64(std::size_t reg) const noexcept {
+        if (reg == 0u || reg >= 32u) return 0u;
+        uint64_t v = 0;
+        std::memcpy(&v, &gpr[reg], sizeof(v));
+        return v;
+    }
+
+    [[nodiscard]] uint32_t gpr_u32(std::size_t reg) const noexcept {
+        return static_cast<uint32_t>(gpr_u64(reg));
+    }
+
+    [[nodiscard]] int32_t gpr_s32(std::size_t reg) const noexcept {
+        return static_cast<int32_t>(gpr_u32(reg));
+    }
+
+    void set_gpr_u64(std::size_t reg, uint64_t val) noexcept {
+        if (reg == 0u || reg >= 32u) return;
+        gpr[reg] = _mm_cvtsi64_si128(static_cast<long long>(val));
+    }
+
+    void set_gpr_s32(std::size_t reg, int32_t val) noexcept {
+        set_gpr_u64(reg, static_cast<uint64_t>(static_cast<int64_t>(val)));
+    }
+
+    void set_gpr_u32(std::size_t reg, uint32_t val) noexcept {
+        set_gpr_u64(reg, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(val))));
     }
 
     [[nodiscard]] uint64_t next_causal_seq() noexcept {
@@ -104,7 +175,8 @@ struct alignas(64) EEContext {
             if (ofs + bytes > kScratchpadSizeBytes) [[unlikely]] {
                 return nullptr;
             }
-            return scratchpad.data() + ofs;
+            const uint8_t* spr = (scratchpad_ptr != nullptr) ? scratchpad_ptr : scratchpad.data();
+            return spr + ofs;
         }
         if (rdram == nullptr) [[unlikely]] {
             return nullptr;
@@ -122,7 +194,8 @@ struct alignas(64) EEContext {
             if (ofs + bytes > kScratchpadSizeBytes) [[unlikely]] {
                 return nullptr;
             }
-            return scratchpad.data() + ofs;
+            uint8_t* spr = (scratchpad_ptr != nullptr) ? scratchpad_ptr : scratchpad.data();
+            return spr + ofs;
         }
         if (rdram == nullptr) [[unlikely]] {
             return nullptr;
