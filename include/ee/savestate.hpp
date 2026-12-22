@@ -9,11 +9,17 @@
 #include <string>
 #include <vector>
 
+namespace ps2::iop {
+class IopSubsystem;
+}
+
 namespace ps2::ee {
 
-inline constexpr uint32_t kPs2sMagic        = 0x53325350u; // "PS2S" little-endian
-inline constexpr uint16_t kPs2sFormatMajor  = 1u;
-inline constexpr uint16_t kPs2sFormatMinor  = 0u;
+inline constexpr uint32_t kPs2sMagic          = 0x53325350u; // "PS2S" little-endian
+inline constexpr uint16_t kPs2sFormatMajor    = 1u;
+inline constexpr uint16_t kPs2sFormatMinorV10 = 0u;
+inline constexpr uint16_t kPs2sFormatMinorV11 = 1u;
+inline constexpr uint16_t kPs2sFormatMinor    = kPs2sFormatMinorV11;
 
 inline constexpr uint16_t kPs2sCompNone     = 0u;
 inline constexpr uint16_t kPs2sCompLz4Block = 1u;
@@ -36,6 +42,8 @@ inline constexpr uint32_t kChunkAlarms  = ps2s_fourcc('A', 'L', 'R', 'M');
 inline constexpr uint32_t kChunkTimers  = ps2s_fourcc('T', 'I', 'M', 'R');
 inline constexpr uint32_t kChunkIrqs    = ps2s_fourcc('I', 'R', 'Q', 'S');
 inline constexpr uint32_t kChunkGsPriv  = ps2s_fourcc('G', 'S', 'P', 'R');
+inline constexpr uint32_t kChunkIopm    = ps2s_fourcc('I', 'O', 'P', 'M');
+inline constexpr uint32_t kChunkSpu2    = ps2s_fourcc('S', 'P', 'U', '2');
 
 enum class SaveStateStatus : uint8_t {
     Ok = 0,
@@ -111,6 +119,20 @@ public:
         return save_to_buffer(kernel, out_buffer, SaveOptions{});
     }
 
+    // PS2S v1.1: saves optional IOPM + SPU2 chunks when iop != nullptr
+    [[nodiscard]] static SaveStateStatus save_to_buffer(
+        const EeKernel& kernel,
+        const ps2::iop::IopSubsystem* iop,
+        std::vector<uint8_t>& out_buffer,
+        SaveOptions options);
+
+    [[nodiscard]] static SaveStateStatus save_to_buffer(
+        const EeKernel& kernel,
+        const ps2::iop::IopSubsystem* iop,
+        std::vector<uint8_t>& out_buffer) {
+        return save_to_buffer(kernel, iop, out_buffer, SaveOptions{});
+    }
+
     // Validates entire file + checksums + decompression atomically before mutating live kernel/arena
     [[nodiscard]] static SaveStateStatus load_from_buffer(
         EeKernel& kernel,
@@ -121,6 +143,20 @@ public:
         EeKernel& kernel,
         const std::vector<uint8_t>& buffer) {
         return load_from_buffer(kernel, buffer.data(), buffer.size());
+    }
+
+    // PS2S v1.1: restores EE + optional IOPM/SPU2 chunks (backward-compatible with v1.0 EE-only snapshots)
+    [[nodiscard]] static SaveStateStatus load_from_buffer(
+        EeKernel& kernel,
+        ps2::iop::IopSubsystem* iop,
+        const uint8_t* data,
+        std::size_t size);
+
+    [[nodiscard]] static SaveStateStatus load_from_buffer(
+        EeKernel& kernel,
+        ps2::iop::IopSubsystem* iop,
+        const std::vector<uint8_t>& buffer) {
+        return load_from_buffer(kernel, iop, buffer.data(), buffer.size());
     }
 
     [[nodiscard]] static SaveStateStatus inspect_buffer(

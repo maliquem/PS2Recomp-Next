@@ -7,9 +7,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <thread>
 
 namespace ps2::iop {
+
+class IopSubsystem;
 
 // IDs de serviços SIF RPC padrão do PS2 (SDK Sony)
 enum class SifServiceId : uint32_t {
@@ -32,9 +35,9 @@ struct alignas(64) SifRpcRequest {
 };
 
 struct alignas(64) SifRpcCompletion {
-    uint64_t request_id  = 0;
-    uint32_t service_id  = 0;
-    int32_t  status_code = 0; // 0 = OK
+    uint64_t request_id    = 0;
+    uint32_t service_id    = 0;
+    int32_t  status_code   = 0; // 0 = OK
     uint32_t bytes_written = 0;
 };
 
@@ -50,13 +53,14 @@ struct alignas(16) Spu2Voice {
     bool     loop              = false;
 };
 
-// Thread 3 dedicada: IOP HLE assíncrono via SIF RPC SPSC + Mixer SPU2 de 48 vozes em AVX2/SSE4.1
+// Thread 3 dedicada: IOP HLE assíncrono via SIF RPC SPSC + IopSubsystem unificado + SPU2 48 vozes AVX2
 class IopAsyncService {
     static constexpr std::size_t kSpu2Voices = 48;
 
     ps2::runtime::SpscRingQueue<SifRpcRequest, 256>    req_queue_{};
     ps2::runtime::SpscRingQueue<SifRpcCompletion, 256> done_queue_{};
 
+    std::unique_ptr<IopSubsystem>      subsystem_{};
     std::array<Spu2Voice, kSpu2Voices> voices_{};
     uint8_t*    ee_rdram_      = nullptr;
     std::size_t ee_rdram_size_ = 0;
@@ -69,7 +73,7 @@ class IopAsyncService {
     SifRpcCompletion handle_rpc(const SifRpcRequest& req) noexcept;
 
 public:
-    IopAsyncService() = default;
+    IopAsyncService();
     ~IopAsyncService();
 
     IopAsyncService(const IopAsyncService&) = delete;
@@ -77,6 +81,9 @@ public:
 
     void start(uint8_t* ee_rdram, std::size_t ee_rdram_size);
     void stop();
+
+    [[nodiscard]] IopSubsystem&       subsystem() noexcept { return *subsystem_; }
+    [[nodiscard]] const IopSubsystem& subsystem() const noexcept { return *subsystem_; }
 
     [[nodiscard]] bool submit_rpc(const SifRpcRequest& req) noexcept {
         return req_queue_.try_push(req);
@@ -88,7 +95,7 @@ public:
 
     void set_voice(std::size_t voice_idx, const Spu2Voice& voice) noexcept;
 
-    // Mixa N frames estéreo (interleaved L, R em int16) das 48 vozes SPU2 usando SIMD
+    // Mixa N frames estéreo (interleaved L, R em int16) das 48 vozes SPU2 (hardware + legado host-pointer)
     void mix_spu2_stereo_frame(int16_t* out_interleaved_lr, std::size_t num_frames) noexcept;
 
     [[nodiscard]] uint64_t processed_rpc_count() const noexcept {

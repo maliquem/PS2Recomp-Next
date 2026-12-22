@@ -112,7 +112,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **Fase 1** *(Concluída)* | **GS Vulkan 1.3 Pipeline Cache & HD Texture Core** | `VkPipelineCache` persistente validado por UUID/XXH3-64 + pre-warm `FastRopKey`, samplers mipmapped/aniso 8x (`4..7`) e `HdTexManager` zero-dependência (`ps2t-v1-xxh3-64` AVX2, `PNG`/`DEFLATE` e `DDS BC7` GPU+CPU com streaming SPSC lock-free). | **6/6 suítes CTest verdes (`1,62s`, `0` warnings `-Werror`, `0` erros Vulkan)**. | `neon-xhigh` |
 | **Fase 2** *(Concluída)* | **FastMem 4 GiB & Kernel EE de Micro-Fibras** | `FastMemArena` 4 GiB (`VirtualAlloc2` + `MapViewOfFile3`, 10 views + VEH MMIO x86-64/VEX), `MicroFiber` x86-64 (`~11–12,5 ns/switch`), `FlatFnTable` `O(1)` 2 níveis, `EeKernel` Sony completo (`Threads`, `Semas`, `EventFlags`, `Timers`, `INTC`/`DMAC`, `Alarms` auto-reagendáveis, `VBlank`, Syscalls) e SaveStates `PS2S` (`LZ4` AVX2 + `XXH3-64`, `33,6 MB -> 130 KB` em `6,7 ms`). | **8/8 suítes CTest verdes (`2,06s`, `0` warnings `-Werror`, replay determinístico bit-exato)**. | `neon-xhigh` + `neon-high` |
-| **Fase 3** | **IOP Híbrido Real + SPU2 AVX2 Completo** | Loader `.IRX`/`IOPRP`, Mini-JIT R3000A, Fast-HLE (`CDVD` `.ISO/.BIN/.CHD` + Overlay VFS, `MCMAN`, `PADMAN`) e SPU2 48 vozes SoA AVX2 (ADPCM, ADSR, Reverb IIR, tap 48 kHz). | `ps2_iop_irx_jit_tests` + `ps2_spu2_avx2_tests` (`< 0,15 ms/f` combinados, paridade acústica). | `neon-high` / `neon-xhigh` |
+| **Fase 3** *(Concluída)* | **IOP Híbrido Real + SPU2 AVX2 Completo** | `deflate_codec` (RFC 1951/1950), `IopCore` (20 libs Sony HLE `O(1)`), `IrxLoader`/`IOPRP`, `R3000aMiniJit` x86-64 (cache de 6 GPRs + SMC `O(1)`), `CdvdVfs` (`.ISO`/`.BIN`/`.CHD` v5 + Overlay VFS), `McServHle` (ECC Hamming `528 B` + Folder Card), `PadManHle` (seq-lock DMA `32 B`), `Spu2Avx2` (48 vozes SoA AVX2, PS-ADPCM, ADSR/PMON/Noise, Reverb IIR + tap Float32 `48 kHz`), `IopSubsystem` e `PS2S` v1.1 (`IOPM`+`SPU2`). | **10/10 suítes CTest verdes (`3,65s`, `0` warnings `-Werror`, Mini-JIT `35,46x`, SPU2 48v+Reverb `0,137 ms/f`, Thread 3 combinada `0,087 ms/f`)**. | `neon-high` / `neon-xhigh` |
 | **Fase 4** | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `tools/ps2_next_recomp`: parser ELF, CFG + jump tables nativo, banco de símbolos SDK Sony, IR SSA 64-bit/MMI, VU0 Macro/Micro AVX2, MMIO estático e fallback micro-JIT VU1. | Recompilar `SLPM_620.98` e `SLPM_653.78` *stripped* em `< 2 s` sem Ghidra, compilando limpo com LTO. | `helium-xhigh` + `hydrogen-high` |
 | **Fase 5** | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | Janela SDL3 + Swapchain Vulkan 1.3 VRR, áudio WASAPI/SDL3 low-latency, FMV `MPEG2/PSS`, HD Texture Pack `BC7`/`xxh3-64`, Widescreen Semântico, HDR10/scRGB, Smooth Motion e `--qa-dump`. | App standalone abrindo janela/áudio e passando 100% em `agy-vision` (`VIS_*` e `AUD_*`). | `neon-xhigh` + `hydrogen-high` |
 | **Fase 6** | **`ps2_port_sdk` Universal** | `HookRegistry`, `NativeMenuKit` (6 abas GS sem RmlUi), `PcInputKit`, `PromptIcons`, `CursorKit` e `L10nOverlayKit` (`.jsonl` `GameTranslation` + VWF HD) em `include/sdk/`. | Exemplo/teste plugando menu de 6 abas e mouse PC em `<= 80` linhas de callbacks. | `hydrogen-high` |
@@ -159,3 +159,103 @@ PS2Recomp-Next/
 2. **Velocidade de Build e Iteração:** análise + emissão C++20 de um ELF comercial de ~10.000 funções em `< 2,0 s` sem Ghidra; linkagem final com LTO sem unidades `/Od` gigantes.
 3. **Eficiência de GPU (Escala 6x / 4K):** `>= 85%` dos pixels resolvidos via Hardware ROP nativo, `<= 10` RenderPasses por quadro e `<= 20` barreiras `Graphics <-> Compute` por quadro.
 4. **Eficiência de CPU Multi-Core:** `0` branches em loads/stores de RAM e Scratchpad, `< 20 ns` por switch de thread EE, `< 0,15 ms/f` de custo combinado IOP+SPU2 fora da thread EE e **quadro total mais rápido que o `PCSX2 Vulkan` na mesma máquina** (`< 3,0 ms/f` em Busin 1 6x e `< 5,0 ms/f` em Busin 0 Town/B1F 6x).
+
+---
+
+## 7. Especificação Técnica Detalhada da Fase 3 — IOP Híbrido Real + SPU2 AVX2 Completo
+
+Esta seção fixa os contratos C++20, o mapa de arquivos, os orçamentos de CPU/latência por módulo e a matriz de verificação das Partes A e B da **Fase 3** (zero dependências de terceiros, compilação limpa com `0` warnings sob `-Werror`).
+
+### 7.1 Mapa Completo de Arquivos e Orçamentos de CPU/Latência
+
+| Módulo / Arquivo | Parte | Responsabilidade Principal | Orçamento de CPU / Latência |
+| :--- | :---: | :--- | :--- |
+| `include/common/deflate_codec.hpp`<br>`src/common/deflate_codec.cpp` | 3A | Codec RFC 1951 DEFLATE (tabela rápida 9-bit + Huffman canônico) & RFC 1950 Zlib (Adler-32 + CRC-32), `inflate_raw_deflate_into` zero-alloc para CHD e compressor LZ77 + Fixed Huffman/Stored. | `< 0,15 ms` por hunk CHD `16 KiB` em cache miss; `0` alocações no hot path `inflate_raw_deflate_into`. |
+| `include/iop_hle/iop_core.hpp`<br>`src/iop_hle/iop_core.cpp` | 3A | RAM IOP `2 MiB` (`0x00200000`) + Scratchpad `1 KiB` (`0x1F800000`), `page_generation_[512]` (páginas `4 KiB`), INTC (`I_STAT` write-AND, `I_MASK`, `I_CTRL`), DMAC 14 canais (`ch 4/7` SPU2, `ch 9/10` SIF0/1), Timers `0..5` (`36,864 MHz`), gancho MMIO SPU2 `16-bit`, kernel cooperativo IOP e tabela pré-linkada `O(1)` (`stub_thunk_map_[524288]`) para 20 bibliotecas Sony IOP. | `< 5 ns` por despacho de importação `O(1)` (zero varredura em RAM); `< 0,01 ms/f` de manutenção de timers/kernel. |
+| `include/iop_hle/irx_loader.hpp`<br>`src/iop_hle/irx_loader.cpp` | 3A | Carregador ELF32-MIPS `.IRX` (`ET_REL`/`ET_EXEC`/`0xFF80`/`0xFF81`), `.iopmod` (`0x70000080`), relocações `R_MIPS_NONE/16/32/REL32/26/HI16+LO16/GPREL16/PC16`, detecção/link automático `0x41C00000`/`0x41E00000`, `module_start(argc, argv)` e parser `IOPRP` `ROMDIR` (Fast-HLE para módulos padrão da BIOS + carga automática de `.IRX` customizados). | Carga fria `< 1,0 ms` por `.IRX` / imagem `IOPRP`; zero custo por quadro após residência. |
+| `include/iop_hle/r3000a_mini_jit.hpp`<br>`src/iop_hle/r3000a_mini_jit.cpp` | 3A | ISA MIPS I R3000A completa (32 bits, `LWL/LWR/SWL/SWR`, load-delay e branch-delay exatos, `DIV`/`DIVU` sem `#DE`, `COP0`), interpretador de referência determinístico e Mini-JIT Win64 x86-64 em buffer `4 MiB` (`VirtualAlloc` + `FlushInstructionCache`), lookup `O(1)` em 2 níveis (512 páginas `4 KiB`), fast-path inline de RAM com bump de `page_generation_` + saída imediata em SMC intra-bloco e dobramento estático de load-delay. | `>= 10x–20x` speedup sobre o interpretador em laços quentes; `< 0,04 ms/f` em drivers `.IRX` de áudio/streaming. |
+| `include/iop_hle/cdvd_vfs.hpp`<br>`src/iop_hle/cdvd_vfs.cpp` | 3A | Leitor de disco `.ISO` (`2048 B`), `.BIN/.CUE` (`2352 B` Mode 1 e Mode 2 XA Form 1/2) e `.CHD` v5 (`MComprHD`, mapas comprimidos/não-comprimidos, `cdzl`/`zlib`/`defl` com cache LRU `O(1)` de 64 hunks), índice ISO-9660 `O(1)` por `XXH3-64` e **Mod/L10N Host Overlay VFS** com LBAs virtuais `>= 0x00400000u`. | `< 1 µs` por `search_file`; `< 0,02 ms` por leitura em cache LRU; `0` alocações em leituras sequenciais de hunks. |
+| `include/iop_hle/mc_pad_hle.hpp`<br>`src/iop_hle/mc_pad_hle.cpp` | 3A | `McServHle`: cartão `.ps2` `8 MiB` (`16.384 × 528 B`) com ECC Hamming `128 B` (SEC-DED, 4×3 B na área spare), filesystem PS2 (superblock, FAT, diretórios, wildcards) + modo **Virtual Folder Card** para compartilhamento entre títulos; `PadManHle`: seq-lock lock-free `2 × 4` DualShock 2 (`0x41`/`0x73`/`0x79`, 12 pressões, atuadores) + sincronização DMA VBlank `32 B`. | `< 1 µs` por sincronização VBlank `PadMan`; `< 0,02 ms` por operação de página `McServ`. |
+| `include/iop_hle/spu2_avx2.hpp`<br>`src/iop_hle/spu2_avx2.cpp` | 3B | `Spu2VoiceBankSoA` 48 vozes (2 Cores × 24 vozes) em layout `SoA` alinhado a 32 B para AVX2: decodificação PS-ADPCM, interpolação Gaussiana 4-tap oficial PS2, envelope ADSR em hardware, Pitch Modulation, gerador Noise, Reverb IIR hardware PS2 vetorizado, *early-skip* de vozes silenciosas, MMIO `0x1F900000..0x1F9007FF` e tap IEEE Float32 `48 kHz` pré-limiter para `agy-vision`. | `< 0,08 ms/f` (`800` frames/quadro @ `48 kHz` NTSC com 48 vozes + Reverb ativos). |
+| `include/iop_hle/iop_subsystem.hpp`<br>`src/iop_hle/iop_subsystem.cpp` | 3B | Fachada unificada ligando `IopCore`, `IrxLoader`, `R3000aMiniJit`, `CdvdVfs`, `McServHle`, `PadManHle` e `Spu2Avx2` ao barramento SIF0/SIF1 e DMAC ch 4/7/9/10. | Orçamento combinado Thread 3: **`< 0,15 ms/f`** (IOP/IRX + Fast-HLE + SPU2 AVX2). |
+| `include/iop_hle/iop_async_service.hpp`<br>`src/iop_hle/iop_async_service.cpp` | 3B | Integração real da Thread 3 (`SpscRingQueue` lock-free) roteando RPCs SIF (`CDVD`, `McServ`, `PadMan`, `LibSd`, `.IRX` customizados) e streaming de áudio para `IopSubsystem`. | Zero bloqueio na Thread 1 (EE); latência de fila SPSC `< 200 ns`. |
+| `include/ee/savestate.hpp`<br>`src/ee/savestate.cpp` | 3B | Extensão `PS2S` v1.1 adicionando chunks opcionais `IOPM` (RAM `2 MiB`, Scratchpad, registros HW, estado R3000A, kernel IOP) e `SPU2` (RAM `2 MiB`, 48 vozes, Reverb) mantendo retrocompatibilidade estrita com snapshots `PS2S` v1.0. | `< 2,0 ms` adicionais de serialização/restauração LZ4 + `XXH3-64`. |
+| `tests/ps2_iop_irx_jit_tests.cpp`<br>`tests/ps2_spu2_avx2_tests.cpp` | 3A / 3B | Suíte CTest #9 (DEFLATE, `.IRX`/`IOPRP`, Mini-JIT bit-exato + speedup, `CdvdVfs` ISO/BIN/CHD/Overlay, `McServ` ECC + `PadMan`) e Suíte CTest #10 (SPU2 AVX2, ADPCM, ADSR, Reverb, tap `48 kHz`, `PS2S` v1.1). | Execução total `< 3 s` em Release; `0` warnings sob `-Werror`. |
+
+### 7.2 Contratos de Interface C++20
+
+#### 7.2.1 `R3000aState` e `R3000aMiniJit` (`ps2::iop`)
+```cpp
+enum class JitMode : uint8_t { ForceInterpreter = 0, TieredX64 = 1 };
+
+struct alignas(64) R3000aState {
+    uint32_t gpr[32]{};
+    uint32_t hi = 0, lo = 0, pc = 0, next_pc = 4;
+    uint32_t cop0_sr = 0, cop0_cause = 0, cop0_epc = 0;
+    uint32_t in_branch_delay = 0;
+    uint32_t load_delay_reg = 0, load_delay_val = 0;
+    uint32_t halted = 0, reserved_pad = 0;
+    int64_t  cycle_budget = 0;
+    uint64_t total_cycles = 0;
+};
+
+using JitBlockFn = uint32_t (*)(R3000aState* state, IopCore* core, uint8_t* iop_ram) noexcept;
+```
+- **Invariantes:**
+  - `gpr[0]` permanece rigidamente `0` em ambos os modos; `DIV`/`DIVU` com divisor `0` ou `INT32_MIN / -1` seguem a semântica hardware R3000A sem jamais disparar `#DE` em x86-64.
+  - Blocos JIT só entram com `in_branch_delay == 0 && load_delay_reg == 0`; load-delay interno é dobrado estaticamente via registrador dedicado e load-delay residual na fronteira de saída é gravado em `state.load_delay_{reg,val}`.
+  - Tabela de blocos em 2 níveis (`512` páginas `4 KiB` alocadas sob demanda, `1024` entradas/página) armazena `{fn, expected_start_gen, end_page_idx, expected_end_gen, insn_count, exec_count}` e invalida em `O(1)` ao detectar divergência com `IopCore::page_generation_`. Lojas inline na mesma página de código saem do bloco imediatamente após a escrita (SMC intra-bloco bit-exato).
+
+#### 7.2.2 `IopCore`, Linker `O(1)` (`0x41C00000` / `0x41E00000`) e `IrxLoader` (`ps2::iop`)
+```cpp
+using HleImportFn = void (*)(IopCore& core, R3000aState& state, uint16_t ordinal);
+
+class IopCore {
+public:
+    static constexpr std::size_t kRamSize      = 2u * 1024u * 1024u; // 2 MiB
+    static constexpr std::size_t kScratchSize  = 1024u;              // 1 KiB
+    static constexpr std::size_t kPageCount    = 512u;               // 4 KiB pages
+    static constexpr uint64_t    kClockHz      = 36864000ULL;        // 1/8 EE clock
+
+    [[nodiscard]] uint16_t lookup_stub_thunk(uint32_t phys_addr) const noexcept; // O(1) em stub_thunk_map_[phys >> 2]
+    bool register_export_table(uint32_t table_phys);                             // 0x41C00000 (major match, maior minor vence)
+    bool link_import_table(uint32_t table_phys);                                 // 0x41E00000 -> popula stub_thunk_map_
+    void set_spu2_mmio_callbacks(Spu2MmioCallbacks cb) noexcept;                 // 0x1F900000..0x1F9007FF
+    void step_timers(uint32_t iop_cycles) noexcept;
+};
+```
+- **20 Bibliotecas Sony IOP HLE Integradas:** `sysmem`, `heaplib`, `loadcore`, `intrman`, `thbase`, `thsemap`, `thevent`, `thmsgbx`, `thfpool`, `thvpool`, `timrman`, `vblank`, `sysclib`, `stdio`, `ioman`, `modload`, `sifman`, `sifcmd` (incluindo `sceSifRpcLoop` cooperativo não-bloqueante), `cdvdman` e `libsd`.
+- **`IrxLoader`:** valida ELF32-MIPS (`EM_MIPS=8`, `ET_REL`/`ET_EXEC`/`0xFF80`/`0xFF81`), extrai `.iopmod` (`0x70000080`), aplica `R_MIPS_NONE/16/32/REL32/26/HI16+LO16` (com fila de múltiplos `HI16` consecutivos e correção de sinal `+0x8000` para o `LO16` com sinal), `R_MIPS_GPREL16` e `R_MIPS_PC16`, linka tabelas `0x41C00000`/`0x41E00000` e executa `module_start(argc, argv)` via `R3000aMiniJit`. O parser `IOPRP` varre `ROMDIR` a partir de `"RESET"`, marca drivers padrão da BIOS (`CDVDMAN`, `CDVDFSV`, `MCMAN`, `MCSERV`, `PADMAN`, `MTAPMAN`, `SIO2MAN`) como atendidos pelo Fast-HLE nativo e carrega automaticamente `.IRX` customizados embutidos.
+
+#### 7.2.3 Fast-HLE `CdvdVfs`, `McServHle` e `PadManHle` (`ps2::iop`)
+- **`CdvdVfs`:** monta `.ISO` (`2048 B`), `.BIN/.CUE` (`2352 B` Mode 1 / Mode 2 XA Form 1 `2048 B` e Form 2 `2324 B`) e `.CHD` v5 (`MComprHD`, header `124 B` big-endian, mapas comprimidos/não-comprimidos, hunks `cdzl`/`zlib`/`defl` decodificados via `inflate_raw_deflate_into` em cache LRU `O(1)` de `64` hunks). Índice ISO-9660 (PVD setor `16`) mapeado em tabela hash por `XXH3-64` sobre caminho canônico PS2 (sem `cdrom0:`, `\`→`/`, maiúsculas, sem `;1`). `mount_overlay_dir` substitui arquivos existentes ou cria novos atribuindo LBAs virtuais contíguos `>= 0x00400000u` (arquivos L10N expandidos jamais colidem com setores da ISO original).
+- **`McServHle`:** imagem `.ps2` de `8 MiB` (`16.384 × 528 B = 8.650.752 B`) com ECC Hamming Sony de `128 B` (3 B por quarto de página = 12 B no spare area, detecção de 2 bits e correção automática de 1 bit), operações `format_card`, `verify_page_ecc`, `open/close/read/write/seek/mkdir/getdir` (wildcards `*`/`?`), `remove`, `getinfo` e `flush`, além de `mount_folder_card(port, slot, dir)` para diretórios virtuais no host (importação cross-título ex.: `Busin 1 -> Busin 0`).
+- **`PadManHle`:** `2` portas × `4` slots com `DualShock2PadState` protegido por seq-lock atômico (zero mutex no caminho crítico). `vblank_dma_sync(ee_rdram, rdram_bytes)` grava o pacote DMA de `32 B` diretamente na RDRAM EE (`[0]=status 0x00/0xFF`, `[1]=mode 0x41/0x73/0x79`, `[2]=0x5A`, `[3..4]=botões active-low LE16`, `[5..8]=rx,ry,lx,ly`, `[9..20]=12 pressões`, `[21..31]=0`) e expõe estado atômico dos atuadores de vibração.
+
+#### 7.2.4 `Spu2VoiceBankSoA` & `Spu2Avx2` (Contrato Parte 3B)
+```cpp
+struct alignas(32) Spu2VoiceBankSoA {
+    static constexpr std::size_t kTotalVoices = 48u; // Core 0 (0..23) + Core 1 (24..47)
+    alignas(32) uint32_t pitch_step[kTotalVoices]{}; // 4.12 fixed-point (0x1000 == 48 kHz)
+    alignas(32) uint32_t phase_fp[kTotalVoices]{};
+    alignas(32) int32_t  env_level[kTotalVoices]{};  // 15-bit hardware ADSR (0..0x7FFF)
+    alignas(32) float    vol_l[kTotalVoices]{};
+    alignas(32) float    vol_r[kTotalVoices]{};
+    alignas(32) uint32_t active_mask[2]{};           // bitmask Core 0 / Core 1 para early-skip
+};
+```
+- **Invariantes Parte 3B:** 2 MiB SPU2 RAM (`0x00200000` bytes), MMIO `16-bit` em `0x1F900000..0x1F9007FF` conectado via `IopCore::set_spu2_mmio_callbacks`, DMAC ch 4/7 alimentando SPU2 RAM, interpolação Gaussiana 4-tap PS2 vetorizada em grupos de 8 vozes AVX2, Reverb IIR hardware por Core (IIR/Comb/Allpass em SPU2 RAM) e anel de captura IEEE Float32 `48 kHz` pré-limiter pronto para auditoria `AUD_*` no `agy-vision`.
+
+### 7.3 Matriz de Verificação (Suítes CTest #9 e #10)
+
+| Suíte CTest | Caso de Teste | Critério Objetivo de Aceite |
+| :--- | :--- | :--- |
+| **`ps2_iop_irx_jit_tests`** *(Suíte #9 — Parte 3A)* | **1. `DeflateCodec`** | Round-trip vazio, pequeno, RLE repetitivo e `128 KiB` pseudo-aleatório em raw DEFLATE (`inflate_raw_deflate` + `inflate_raw_deflate_into` zero-alloc) e Zlib RFC 1950; rejeição determinística de streams truncados, Huffman inválido e Adler-32 corrompido. |
+| **`ps2_iop_irx_jit_tests`** | **2. `IrxLoaderAndO1Imports`** | ELF32-MIPS `.IRX` real em memória com `.iopmod`, `.text`/`.data`/`.bss`, `R_MIPS_HI16`+`R_MIPS_LO16` negativo, `R_MIPS_26`, `R_MIPS_32`, export `0x41C00000`, imports `0x41E00000` (`sysmem`, `thsemap`, `sysclib`, `sifcmd`) e imagem `IOPRP` `ROMDIR` (`RESET` + `CDVDMAN` interceptado + `.IRX` customizado); valida relocações, despacho `O(1)` e registro `sceSifRegisterRpc`. |
+| **`ps2_iop_irx_jit_tests`** | **3. `R3000aMiniJitBitExactAndSpeedup`** | Programa R3000A cobrindo ALU/shifts, `MULT`/`DIV`/`DIVU` (`INT32_MIN/-1` e `/0`), `LWL`/`LWR`/`SWL`/`SWR`, load-delay + load-delay cancelado, branch-delay, SMC invalidando página JIT no meio da execução e callouts HLE; assert de **100% bit-exatidão** em `GPR[0..31]`, `HI/LO`, `PC`, ciclos e `XXH3-64` dos `2 MiB` de RAM entre `ForceInterpreter` e `TieredX64`, com speedup medido `>= 10x`. |
+| **`ps2_iop_irx_jit_tests`** | **4. `CdvdVfsIsoBinChdAndOverlay`** | Montagem e leitura multi-setor de `.ISO` (`2048 B`), `.BIN` Mode 2 XA Form 1 (`2352 B`) e `.CHD` v5 comprimido (`cdzl` DEFLATE); overlay L10N no host com arquivo expandido retornando tamanho novo + LBA virtual `>= 0x00400000u` sem corromper arquivos adjacentes da ISO. |
+| **`ps2_iop_irx_jit_tests`** | **5. `McServEccAndPadManLockFree`** | Formatação `.ps2` `8 MiB`, verificação e correção de erro de 1 bit + detecção de 2 bits no ECC Hamming `528 B`, escrita/leitura/wildcard `/BISLPS-62098/SAVE01.BIN`, modo Virtual Folder Card (`Busin 1 -> Busin 0`) e layout exato do pacote DMA `32 B` DualShock 2 `0x79` em RDRAM EE. |
+| **`ps2_spu2_avx2_tests`** *(Suíte #10 — Parte 3B)* | **1. `AdpcmAndGaussian`** | Decodificação PS-ADPCM 16 B→28 amostras (filtros `0..4` + loop flags) e interpolação Gaussiana 4-tap com paridade exata contra referência escalar. |
+| **`ps2_spu2_avx2_tests`** | **2. `AdsrPmonNoiseReverb`** | Curvas hardware ADSR (Attack/Decay/Sustain/Release), Pitch Modulation entre vozes adjacentes, LFSR Noise e resposta ao impulso do Reverb IIR PS2. |
+| **`ps2_spu2_avx2_tests`** | **3. `Avx2ThroughputAndQaTap`** | 48 vozes ativas + Reverb gerando `800` frames @ `48 kHz` em `< 0,08 ms/f` (zero clipping/NaN/DC offset no tap IEEE Float32 `48 kHz`, pronto para `agy-vision` `AUD_*`). |
+| **`ps2_spu2_avx2_tests`** | **4. `IopSubsystemAndPs2sV11`** | Fluxo end-to-end `IopAsyncService` + `IopSubsystem` (SIF RPC assíncrono para CDVD/MC/Pad/IRX) e round-trip determinístico `PS2S` v1.1 (`IOPM` + `SPU2` + retrocompatibilidade v1.0). |

@@ -186,6 +186,7 @@ add_custom_target(ps2_gs_shaders DEPENDS ${_PS2_COMPILED_SPV_FILES})
 # 4. BIBLIOTECA CORE DO RUNTIME (SUPORTA BUILD INCREMENTAL DA FASE 1 À FASE 5)
 # ============================================================================
 set(PS2_CANONICAL_CORE_SOURCES
+    "src/common/deflate_codec.cpp"
     "src/ee/dmac_walker.cpp"
     "src/ee/fastmem_arena.cpp"
     "src/ee/micro_fiber.cpp"
@@ -194,6 +195,13 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/vif_vu1/vif1_unpack_avx2.cpp"
     "src/vif_vu1/xgkick_parser.cpp"
     "src/gif/gif_arbitrator.cpp"
+    "src/iop_hle/iop_core.cpp"
+    "src/iop_hle/irx_loader.cpp"
+    "src/iop_hle/r3000a_mini_jit.cpp"
+    "src/iop_hle/cdvd_vfs.cpp"
+    "src/iop_hle/mc_pad_hle.cpp"
+    "src/iop_hle/spu2_avx2.cpp"
+    "src/iop_hle/iop_subsystem.cpp"
     "src/iop_hle/iop_async_service.cpp"
     "src/gs_vk/vram_page_tracker.cpp"
     "src/gs_vk/gs_texture_key.cpp"
@@ -339,6 +347,8 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
     ps2_register_test_suite(ps2_hd_tex_dynamic_vk_tests "ps2_hd_tex_dynamic_vk_tests.cpp" "Phase1;HdTextures;XXH3;BC7;PNG;PipelineCache")
     ps2_register_test_suite(ps2_fastmem_tests "ps2_fastmem_tests.cpp" "Phase2;FastMem;MicroFiber;FlatFnTable;VEH")
     ps2_register_test_suite(ps2_ee_kernel_tests "ps2_ee_kernel_tests.cpp" "Phase2;EeKernel;Syscalls;SaveState;LZ4")
+    ps2_register_test_suite(ps2_iop_irx_jit_tests "ps2_iop_irx_jit_tests.cpp" "Phase3;IOP;IRX;R3000AJIT;CDVD;CHD;MemoryCard")
+    ps2_register_test_suite(ps2_spu2_avx2_tests "ps2_spu2_avx2_tests.cpp" "Phase3;SPU2;AVX2;ADPCM;Reverb;SaveStateV11")
 endif()
 
 # ============================================================================

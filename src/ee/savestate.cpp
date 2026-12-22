@@ -2,6 +2,7 @@
 #include "ee/savestate.hpp"
 
 #include "common/xxh3_64.hpp"
+#include "iop_hle/iop_subsystem.hpp"
 
 #include <immintrin.h>
 
@@ -631,6 +632,13 @@ static std::vector<uint8_t> serialize_gs_priv_chunk(const EeKernel& k) {
 SaveStateStatus SaveStateManager::save_to_buffer(const EeKernel& kernel,
                                                  std::vector<uint8_t>& out_buffer,
                                                  SaveOptions options) {
+    return save_to_buffer(kernel, nullptr, out_buffer, options);
+}
+
+SaveStateStatus SaveStateManager::save_to_buffer(const EeKernel& kernel,
+                                                 const ps2::iop::IopSubsystem* iop,
+                                                 std::vector<uint8_t>& out_buffer,
+                                                 SaveOptions options) {
     if (!kernel.arena_.is_initialized()) {
         return SaveStateStatus::ArenaNotInitialized;
     }
@@ -644,7 +652,7 @@ SaveStateStatus SaveStateManager::save_to_buffer(const EeKernel& kernel,
     };
 
     std::vector<RawChunk> chunks;
-    chunks.reserve(11u);
+    chunks.reserve((iop != nullptr) ? 13u : 11u);
 
     chunks.push_back(RawChunk{kChunkRdram, kChunkSchemaV1, kernel.arena_.rdram_ptr(), kFastMemRdramBytes, {}});
     chunks.push_back(RawChunk{kChunkSpram, kChunkSchemaV1, kernel.arena_.scratchpad_ptr(), kFastMemScratchpadActive, {}});
@@ -657,6 +665,15 @@ SaveStateStatus SaveStateManager::save_to_buffer(const EeKernel& kernel,
     chunks.push_back(RawChunk{kChunkTimers,  kChunkSchemaV1, nullptr, 0u, Serializer::serialize_timers_chunk(kernel)});
     chunks.push_back(RawChunk{kChunkIrqs,    kChunkSchemaV1, nullptr, 0u, Serializer::serialize_irqs_chunk(kernel)});
     chunks.push_back(RawChunk{kChunkGsPriv,  kChunkSchemaV1, nullptr, 0u, Serializer::serialize_gs_priv_chunk(kernel)});
+
+    if (iop != nullptr) {
+        std::vector<uint8_t> iopm_blob;
+        std::vector<uint8_t> spu2_blob;
+        iop->serialize_iopm_chunk(iopm_blob);
+        iop->serialize_spu2_chunk(spu2_blob);
+        chunks.push_back(RawChunk{kChunkIopm, kChunkSchemaV1, nullptr, 0u, std::move(iopm_blob)});
+        chunks.push_back(RawChunk{kChunkSpu2, kChunkSchemaV1, nullptr, 0u, std::move(spu2_blob)});
+    }
 
     out_buffer.clear();
     out_buffer.resize(sizeof(Ps2sHeader), 0u);
@@ -709,7 +726,7 @@ SaveStateStatus SaveStateManager::save_to_buffer(const EeKernel& kernel,
     Ps2sHeader hdr{};
     hdr.magic            = kPs2sMagic;
     hdr.format_major     = kPs2sFormatMajor;
-    hdr.format_minor     = kPs2sFormatMinor;
+    hdr.format_minor     = (iop != nullptr) ? kPs2sFormatMinorV11 : kPs2sFormatMinorV10;
     hdr.flags            = options.enable_compression ? 1u : 0u;
     hdr.chunk_count      = static_cast<uint32_t>(directory.size());
     hdr.directory_offset = dir_offset;
@@ -735,7 +752,7 @@ SaveStateStatus SaveStateManager::inspect_buffer(const uint8_t* data, std::size_
     if (hdr.magic != kPs2sMagic) {
         return SaveStateStatus::InvalidMagic;
     }
-    if (hdr.format_major != kPs2sFormatMajor) {
+    if (hdr.format_major != kPs2sFormatMajor || hdr.format_minor > kPs2sFormatMinorV11) {
         return SaveStateStatus::UnsupportedVersion;
     }
 
@@ -770,6 +787,13 @@ SaveStateStatus SaveStateManager::inspect_buffer(const uint8_t* data, std::size_
 }
 
 SaveStateStatus SaveStateManager::load_from_buffer(EeKernel& kernel, const uint8_t* data, std::size_t size) {
+    return load_from_buffer(kernel, nullptr, data, size);
+}
+
+SaveStateStatus SaveStateManager::load_from_buffer(EeKernel& kernel,
+                                                   ps2::iop::IopSubsystem* iop,
+                                                   const uint8_t* data,
+                                                   std::size_t size) {
     if (!kernel.arena_.is_initialized()) {
         return SaveStateStatus::ArenaNotInitialized;
     }
@@ -857,6 +881,15 @@ SaveStateStatus SaveStateManager::load_from_buffer(EeKernel& kernel, const uint8
     const DecodedChunk* c_timers  = find_chunk(kChunkTimers);
     const DecodedChunk* c_irqs    = find_chunk(kChunkIrqs);
     const DecodedChunk* c_gspriv  = find_chunk(kChunkGsPriv);
+    const DecodedChunk* c_iopm    = find_chunk(kChunkIopm);
+    const DecodedChunk* c_spu2    = find_chunk(kChunkSpu2);
+
+    if (c_iopm != nullptr && c_iopm->schema_version != kChunkSchemaV1) {
+        return SaveStateStatus::UnsupportedChunkSchema;
+    }
+    if (c_spu2 != nullptr && c_spu2->schema_version != kChunkSchemaV1) {
+        return SaveStateStatus::UnsupportedChunkSchema;
+    }
 
     if (c_rdram->size != kFastMemRdramBytes ||
         c_spram->size != kFastMemScratchpadActive ||
@@ -1148,6 +1181,16 @@ SaveStateStatus SaveStateManager::load_from_buffer(EeKernel& kernel, const uint8
         }
     }
 
+    // Validate optional PS2S v1.1 IOPM & SPU2 payloads BEFORE mutating live kernel or IOP!
+    if (iop != nullptr) {
+        if (c_iopm != nullptr && !iop->validate_iopm_chunk(c_iopm->payload.get(), c_iopm->size)) {
+            return SaveStateStatus::CorruptChunkPayload;
+        }
+        if (c_spu2 != nullptr && !iop->validate_spu2_chunk(c_spu2->payload.get(), c_spu2->size)) {
+            return SaveStateStatus::CorruptChunkPayload;
+        }
+    }
+
     // Phase 3: Commit validated snapshot atomically into FastMemArena + EeKernel!
     std::memcpy(kernel.arena_.rdram_ptr(), c_rdram->payload.get(), kFastMemRdramBytes);
     std::memcpy(kernel.arena_.scratchpad_ptr(), c_spram->payload.get(), kFastMemScratchpadActive);
@@ -1293,6 +1336,20 @@ SaveStateStatus SaveStateManager::load_from_buffer(EeKernel& kernel, const uint8
 
     kernel.arena_.mmio().gs_priv() = staged_gs;
     kernel.recompute_next_hw_event();
+
+    // Commit validated PS2S v1.1 IOPM & SPU2 chunks (if present & iop bound)
+    if (iop != nullptr) {
+        if (c_iopm != nullptr) {
+            if (!iop->deserialize_iopm_chunk(c_iopm->payload.get(), c_iopm->size)) {
+                return SaveStateStatus::CorruptChunkPayload;
+            }
+        }
+        if (c_spu2 != nullptr) {
+            if (!iop->deserialize_spu2_chunk(c_spu2->payload.get(), c_spu2->size)) {
+                return SaveStateStatus::CorruptChunkPayload;
+            }
+        }
+    }
     return SaveStateStatus::Ok;
 }
 

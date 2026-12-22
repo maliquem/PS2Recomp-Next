@@ -1,6 +1,7 @@
 // src/iop_hle/iop_async_service.cpp
 #include "iop_hle/iop_async_service.hpp"
 #include "common/simd_ps2_math.hpp"
+#include "iop_hle/iop_subsystem.hpp"
 
 #include <immintrin.h>
 
@@ -10,6 +11,9 @@
 
 namespace ps2::iop {
 
+IopAsyncService::IopAsyncService()
+    : subsystem_(std::make_unique<IopSubsystem>()) {}
+
 IopAsyncService::~IopAsyncService() {
     stop();
 }
@@ -18,6 +22,7 @@ void IopAsyncService::start(uint8_t* ee_rdram, std::size_t ee_rdram_size) {
     if (running_.exchange(true, std::memory_order_acq_rel)) return;
     ee_rdram_      = ee_rdram;
     ee_rdram_size_ = ee_rdram_size;
+    subsystem_->bind_ee_rdram(ee_rdram, ee_rdram_size);
     worker_        = std::thread([this]() { thread_loop(); });
 }
 
@@ -50,43 +55,7 @@ void IopAsyncService::thread_loop() noexcept {
 }
 
 SifRpcCompletion IopAsyncService::handle_rpc(const SifRpcRequest& req) noexcept {
-    SifRpcCompletion comp{};
-    comp.request_id  = req.request_id;
-    comp.service_id  = req.service_id;
-    comp.status_code = 0;
-
-    // Respostas HLE determinísticas para os serviços padrão do IOP sem travar a thread EE
-    auto write_recv_u32 = [&](uint32_t val) noexcept {
-        if (ee_rdram_ != nullptr && req.recv_size >= 4u) {
-            const uint32_t phys = req.ee_recv_addr & 0x01FFFFFCu;
-            if (static_cast<std::size_t>(phys) + 4u <= ee_rdram_size_) {
-                std::memcpy(ee_rdram_ + phys, &val, 4u);
-                comp.bytes_written = 4u;
-            }
-        }
-    };
-
-    switch (static_cast<SifServiceId>(req.service_id)) {
-        case SifServiceId::CdvdInit:
-        case SifServiceId::CdvdSearch:
-        case SifServiceId::CdvdRead:
-            write_recv_u32(1u); // Ready / Success
-            break;
-        case SifServiceId::PadMan:
-            write_recv_u32(1u); // Pad connected & stable
-            break;
-        case SifServiceId::McServ:
-            write_recv_u32(0u); // sceMcResSucceed
-            break;
-        case SifServiceId::LibSd:
-            write_recv_u32(0u);
-            break;
-        default:
-            comp.status_code = -1;
-            break;
-    }
-
-    return comp;
+    return subsystem_->dispatch_sif_rpc(req);
 }
 
 void IopAsyncService::set_voice(std::size_t voice_idx, const Spu2Voice& voice) noexcept {
@@ -98,9 +67,24 @@ void IopAsyncService::set_voice(std::size_t voice_idx, const Spu2Voice& voice) n
 void IopAsyncService::mix_spu2_stereo_frame(int16_t* out_interleaved_lr, std::size_t num_frames) noexcept {
     if (out_interleaved_lr == nullptr || num_frames == 0u) return;
 
+    bool any_host_voice = false;
+    for (const auto& v : voices_) {
+        if (v.active && v.pcm_samples != nullptr && v.sample_count > 0u) {
+            any_host_voice = true;
+            break;
+        }
+    }
+
+    const bool any_hw_audio = subsystem_->spu2().has_active_audio();
+    if (!any_host_voice) {
+        subsystem_->spu2().mix_stereo_frames(num_frames, out_interleaved_lr);
+        return;
+    }
+
     constexpr std::size_t kChunk = 64;
     alignas(32) float acc_l[kChunk];
     alignas(32) float acc_r[kChunk];
+    alignas(32) float hw_lr[kChunk * 2u];
 
     const __m256 v_min = _mm256_set1_ps(-32768.0f);
     const __m256 v_max = _mm256_set1_ps(32767.0f);
@@ -108,8 +92,16 @@ void IopAsyncService::mix_spu2_stereo_frame(int16_t* out_interleaved_lr, std::si
     std::size_t offset = 0;
     while (offset < num_frames) {
         const std::size_t n = std::min(kChunk, num_frames - offset);
-        std::memset(acc_l, 0, n * sizeof(float));
-        std::memset(acc_r, 0, n * sizeof(float));
+        if (any_hw_audio) {
+            subsystem_->spu2().mix_stereo_frames(n, nullptr, hw_lr);
+            for (std::size_t i = 0u; i < n; ++i) {
+                acc_l[i] = hw_lr[i * 2u + 0u] * 32768.0f;
+                acc_r[i] = hw_lr[i * 2u + 1u] * 32768.0f;
+            }
+        } else {
+            std::memset(acc_l, 0, n * sizeof(float));
+            std::memset(acc_r, 0, n * sizeof(float));
+        }
 
         for (auto& v : voices_) {
             if (!v.active || v.pcm_samples == nullptr || v.sample_count == 0u) continue;
