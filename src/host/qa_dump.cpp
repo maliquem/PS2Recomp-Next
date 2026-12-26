@@ -642,6 +642,17 @@ bool parse_host_cli(int                argc,
             }
             continue;
         }
+        if (match_value_opt(argc, argv, i, "--postfx", val, opt_err)) {
+            if (!opt_err.empty()) { out_error = opt_err; return false; }
+            const std::string low = to_lower_ascii(val);
+            if (low == "cinematic") {
+                out_opts.postfx_preset = PostFxPreset::OutdoorCinematic;
+            } else if (!parse_postfx_preset(low, out_opts.postfx_preset)) {
+                out_error = std::string("Invalid --postfx preset: ") + val;
+                return false;
+            }
+            continue;
+        }
         if (match_value_opt(argc, argv, i, "--hd-pack", val, opt_err)) {
             if (!opt_err.empty()) { out_error = opt_err; return false; }
             out_opts.hd_pack_dir = val;

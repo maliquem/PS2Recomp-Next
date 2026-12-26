@@ -585,6 +585,8 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
         }
     }
 
+    cfg_.postfx = sanitize_postfx_config(cfg_.postfx);
+
     // 5. Optional Vulkan 1.3 GS Renderer + FrameGraph + Window / Swapchain
 #if PS2_HAS_VULKAN_HEADERS
     if (cfg_.enable_vulkan) {
@@ -637,6 +639,7 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
         fg_cfg.paper_white_nits  = cfg_.paper_white_nits;
         fg_cfg.peak_nits         = cfg_.peak_nits;
         fg_cfg.smooth_motion     = cfg_.smooth_motion;
+        fg_cfg.postfx            = cfg_.postfx;
         fg_cfg.shader_dir        = cfg_.shader_dir;
         if (!frame_graph_.init(gs_renderer_.vk_device(), gs_renderer_.vk_physical_device(),
                                gs_renderer_.vk_queue(), gs_renderer_.vk_queue_family(),
@@ -2233,12 +2236,13 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
             world_fb_touched_ = true;
         }
 
-        VkImage     scene_img  = VK_NULL_HANDLE;
-        VkImageView scene_view = VK_NULL_HANDLE;
-        uint32_t    sw = 0u, sh = 0u;
-        const bool world_ok = gs_renderer_.prepare_present_frame(
+        VkImage                      scene_img  = VK_NULL_HANDLE;
+        VkImageView                  scene_view = VK_NULL_HANDLE;
+        uint32_t                     sw = 0u, sh = 0u;
+        ps2::gs_vk::PresentDepthInfo world_depth{};
+        const bool world_ok = gs_renderer_.prepare_present_frame_ex(
             disp_fbp, disp_fbw, disp_psm, disp_w, disp_h,
-            scene_img, scene_view, sw, sh);
+            scene_img, scene_view, sw, sh, &world_depth);
         const ps2::gs_vk::VkGsTelemetry world_tel = gs_renderer_.telemetry();
 
         if (ui_overlay_cb_) {
@@ -2279,10 +2283,10 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
 
         if (scene_img != VK_NULL_HANDLE) {
             const float interp_alpha = (cfg_.smooth_motion != SmoothMotionMode::Off) ? 0.5f : 1.0f;
-            (void)frame_graph_.execute_frame(
+            (void)frame_graph_.execute_frame_ex(
                 scene_img, sw, sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 ui_img, uw, uh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                interp_alpha, true);
+                interp_alpha, true, &world_depth, false);
 
             if (!cfg_.headless && swapchain_.is_initialized()) {
                 bool needs_recreate = false;
@@ -2311,6 +2315,15 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
     stats.vu1_kicks        = frame_vu1_kicks_;
     ++frame_index_;
     return stats;
+}
+
+void Ps2VmRuntime::set_postfx_config(const PostFxConfig& postfx) noexcept {
+    cfg_.postfx = sanitize_postfx_config(postfx);
+#if PS2_HAS_VULKAN_HEADERS
+    if (vulkan_initialized_ && frame_graph_.is_initialized()) {
+        frame_graph_.set_postfx_config(cfg_.postfx);
+    }
+#endif
 }
 
 bool Ps2VmRuntime::readback_final_sdr_rgba8(std::vector<uint8_t>& out_rgba) const {

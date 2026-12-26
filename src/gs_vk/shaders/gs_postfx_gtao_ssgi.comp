@@ -1,0 +1,435 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_SceneColor;
+layout(set = 0, binding = 1) uniform sampler2D u_DepthRaw;
+layout(set = 0, binding = 2, r32f)    writeonly uniform image2D u_HalfLinearDepthOut;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D u_HalfNormalOut;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_GiAoOut;
+
+layout(push_constant) uniform GtaoSsgiPC {
+    uint  half_w;
+    uint  half_h;
+    uint  full_w;
+    uint  full_h;
+    uint  flags;          // bit0=gtao, bit1=ssgi, bit2=reversed_z, bit3=auto_2d_bypass, bit4=scene_is_linear
+    uint  frame_index;
+    float depth_near;
+    float depth_far;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
+    float gtao_intensity;
+    float gtao_radius;
+    float ssgi_intensity;
+    float ssgi_radius;
+    float ssgi_bounce_saturation;
+    float ssgi_ambient_boost;
+} pc;
+
+const float kPi     = 3.14159265359;
+const float kHalfPi = 1.57079632679;
+const float kTwoPi  = 6.28318530718;
+
+const uint kFlagGtao          = 1u;
+const uint kFlagSsgi          = 2u;
+const uint kFlagReversedZ     = 4u;
+const uint kFlagAuto2dBypass  = 8u;
+const uint kFlagSceneIsLinear = 16u;
+
+float sanitize_f(float v, float fallback) {
+    return (isnan(v) || isinf(v)) ? fallback : v;
+}
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * (1.0 / 12.92);
+    vec3 hi = pow((cl + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, greaterThan(cl, vec3(0.04045)));
+}
+
+float luma_rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float ign_temporal(vec2 p, uint frame) {
+    vec2 q = p + 5.588238 * float(frame & 63u);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+float fetch_raw_depth_half(ivec2 hpx) {
+    ivec2 clamped_h = clamp(hpx, ivec2(0), ivec2(int(pc.half_w) - 1, int(pc.half_h) - 1));
+    ivec2 full_sz   = max(ivec2(int(pc.full_w), int(pc.full_h)), ivec2(1));
+    ivec2 fpx       = clamp(clamped_h * 2, ivec2(0), full_sz - ivec2(1));
+    float d         = texelFetch(u_DepthRaw, fpx, 0).r;
+    return clamp(sanitize_f(d, ((pc.flags & kFlagReversedZ) != 0u) ? 0.0 : 1.0), 0.0, 1.0);
+}
+
+bool is_sky_raw_depth(float raw_d) {
+    if ((pc.flags & kFlagReversedZ) != 0u) {
+        return raw_d <= 1e-6;
+    }
+    return raw_d >= (1.0 - 1e-6);
+}
+
+float linearize_depth(float raw_d) {
+    float z_near = max(pc.depth_near, 0.01);
+    float z_far  = max(pc.depth_far, z_near + 1.0);
+    if ((pc.flags & kFlagReversedZ) != 0u) {
+        if (raw_d <= 1e-6) return z_far;
+        return (z_near * z_far) / max(z_near + raw_d * (z_far - z_near), 1e-5);
+    } else {
+        if (raw_d >= (1.0 - 1e-6)) return z_far;
+        return (z_near * z_far) / max(z_far - raw_d * (z_far - z_near), 1e-5);
+    }
+}
+
+vec3 reconstruct_view_pos(vec2 uv, float z_view) {
+    float vx = (uv.x * 2.0 - 1.0) * pc.tan_half_fov_x * z_view;
+    float vy = (1.0 - uv.y * 2.0) * pc.tan_half_fov_y * z_view;
+    return vec3(vx, vy, -z_view);
+}
+
+vec3 reconstruct_view_pos_half(ivec2 hpx, vec2 inv_half_dims, out float out_z) {
+    float raw_d = fetch_raw_depth_half(hpx);
+    out_z       = linearize_depth(raw_d);
+    vec2 uv     = (vec2(clamp(hpx, ivec2(0), ivec2(int(pc.half_w) - 1, int(pc.half_h) - 1))) + vec2(0.5)) * inv_half_dims;
+    return reconstruct_view_pos(uv, out_z);
+}
+
+// 3-tap best-fit discontinuity-safe view-space normal (prevents silhouette haloing & border degeneracy)
+vec3 reconstruct_normal_3tap(ivec2 hpx, vec3 p_c, float z_c, vec2 inv_half_dims) {
+    float z_l, z_r, z_u, z_d;
+    vec3 p_l = reconstruct_view_pos_half(hpx + ivec2(-1, 0), inv_half_dims, z_l);
+    vec3 p_r = reconstruct_view_pos_half(hpx + ivec2( 1, 0), inv_half_dims, z_r);
+    vec3 p_u = reconstruct_view_pos_half(hpx + ivec2( 0,-1), inv_half_dims, z_u);
+    vec3 p_d = reconstruct_view_pos_half(hpx + ivec2( 0, 1), inv_half_dims, z_d);
+
+    int max_x = int(pc.half_w) - 1;
+    int max_y = int(pc.half_h) - 1;
+    vec3 dpdx;
+    if (hpx.x <= 0) {
+        dpdx = p_r - p_c;
+    } else if (hpx.x >= max_x) {
+        dpdx = p_c - p_l;
+    } else {
+        dpdx = (abs(z_r - z_c) < abs(z_l - z_c)) ? (p_r - p_c) : (p_c - p_l);
+    }
+
+    vec3 dpdy;
+    if (hpx.y <= 0) {
+        dpdy = p_d - p_c;
+    } else if (hpx.y >= max_y) {
+        dpdy = p_c - p_u;
+    } else {
+        dpdy = (abs(z_d - z_c) < abs(z_u - z_c)) ? (p_d - p_c) : (p_c - p_u);
+    }
+
+    // Cross(dpdy, dpdx) points +Z (toward camera) because uv.y goes down -> view +Y goes up
+    vec3 n = cross(dpdy, dpdx);
+    float n2 = dot(n, n);
+    if (n2 < 1e-12) {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    n *= inversesqrt(n2);
+    vec3 v = normalize(-p_c);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+float gtao_integrate_arc(float h1, float h2, float n_ang) {
+    float cos_n = cos(n_ang);
+    float sin_n = sin(n_ang);
+    float a1    = -cos(2.0 * h1 - n_ang) + cos_n + 2.0 * h1 * sin_n;
+    float a2    = -cos(2.0 * h2 - n_ang) + cos_n + 2.0 * h2 * sin_n;
+    return 0.25 * (a1 + a2);
+}
+
+// Duff et al. 2017 branchless orthonormal basis
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sample_scene_linear(vec2 uv, vec2 inv_full_dims) {
+    vec2 half_px = 0.5 * inv_full_dims;
+    vec3 col = textureLod(u_SceneColor, clamp(uv, half_px, vec2(1.0) - half_px), 0.0).rgb;
+    if ((pc.flags & kFlagSceneIsLinear) != 0u) {
+        return max(sanitize_vec3(col), vec3(0.0));
+    }
+    return srgb_to_linear(col);
+}
+
+shared float s_grid_depth[16];
+shared uint  s_flat_2d_bypass;
+
+void main() {
+    // Cooperative workgroup-shared 4x4 Auto-2D depth classification (uniform control flow,
+    // 16 TEX fetches per 64-thread workgroup = 64x less TEX-pipe traffic at 4K).
+    if ((pc.flags & kFlagAuto2dBypass) != 0u) {
+        uint lid = gl_LocalInvocationIndex;
+        if (lid < 16u) {
+            const float kGrid[4] = float[4](0.125, 0.375, 0.625, 0.875);
+            int max_hx = max(int(pc.half_w) - 1, 0);
+            int max_hy = max(int(pc.half_h) - 1, 0);
+            int gx = int(lid & 3u);
+            int gy = int(lid >> 2u);
+            int sx = clamp(int(float(pc.half_w) * kGrid[gx]), 0, max_hx);
+            int sy = clamp(int(float(pc.half_h) * kGrid[gy]), 0, max_hy);
+            s_grid_depth[lid] = fetch_raw_depth_half(ivec2(sx, sy));
+        }
+        barrier();
+        if (lid == 0u) {
+            float d_geom_min    = 1.0;
+            float d_geom_max    = 0.0;
+            uint  non_sky_count = 0u;
+            for (uint i = 0u; i < 16u; ++i) {
+                float ds = s_grid_depth[i];
+                if (!is_sky_raw_depth(ds)) {
+                    d_geom_min = min(d_geom_min, ds);
+                    d_geom_max = max(d_geom_max, ds);
+                    non_sky_count += 1u;
+                }
+            }
+            s_flat_2d_bypass = (non_sky_count < 3u || (d_geom_max - d_geom_min) < 1e-5) ? 1u : 0u;
+        }
+        barrier();
+    } else if (gl_LocalInvocationIndex == 0u) {
+        s_flat_2d_bypass = 0u;
+    }
+    if ((pc.flags & kFlagAuto2dBypass) == 0u) {
+        barrier();
+    }
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.half_w) || px.y >= int(pc.half_h)) {
+        return;
+    }
+
+    vec2 half_dims     = vec2(max(float(pc.half_w), 1.0), max(float(pc.half_h), 1.0));
+    vec2 inv_half_dims = vec2(1.0) / half_dims;
+    vec2 inv_full_dims = vec2(1.0 / max(float(pc.full_w), 1.0), 1.0 / max(float(pc.full_h), 1.0));
+    vec2 uv            = (vec2(px) + vec2(0.5)) * inv_half_dims;
+
+    float raw_c = fetch_raw_depth_half(px);
+    float z_c   = linearize_depth(raw_c);
+    imageStore(u_HalfLinearDepthOut, px, vec4(z_c, 0.0, 0.0, 0.0));
+
+    bool is_sky = is_sky_raw_depth(raw_c);
+    vec3 p_c    = reconstruct_view_pos(uv, z_c);
+    vec3 n_c    = is_sky ? vec3(0.0, 0.0, 1.0) : reconstruct_normal_3tap(px, p_c, z_c, inv_half_dims);
+
+    bool flat_2d_bypass = (s_flat_2d_bypass != 0u);
+
+    imageStore(u_HalfNormalOut, px, vec4(n_c, flat_2d_bypass ? 1.0 : 0.0));
+
+    if (flat_2d_bypass || is_sky || ((pc.flags & (kFlagGtao | kFlagSsgi)) == 0u)) {
+        imageStore(u_GiAoOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  view_dir = normalize(-p_c);
+    float noise_a  = ign_temporal(vec2(px), pc.frame_index);
+    float noise_b  = ign_temporal(vec2(px) + vec2(17.0, 31.0), pc.frame_index);
+
+    // =========================================================================
+    // 1. Multi-Slice Horizon GTAO (Jimenez 2016 + Normalized Tilted-Plane Arc)
+    // =========================================================================
+    float ao = 1.0;
+    if ((pc.flags & kFlagGtao) != 0u && pc.gtao_intensity > 1e-4) {
+        const int   kSlices   = 3;
+        const int   kSteps    = 4;
+        float       radius_ws = max(pc.gtao_radius, 0.1);
+        float       px_radius = clamp((radius_ws * half_dims.y) / (2.0 * max(pc.tan_half_fov_y, 0.1) * max(z_c, 0.05)),
+                                      2.0, 48.0);
+        float       vis_sum   = 0.0;
+        float       w_sum     = 0.0;
+
+        for (int s = 0; s < kSlices; ++s) {
+            float phi     = (float(s) + noise_a) * (kPi / float(kSlices));
+            vec2  dir_ss  = vec2(cos(phi), sin(phi));
+            // Screen +Y is down while view +Y is up -> flip Y in view-space slice tangent
+            vec3  dir_vs  = vec3(dir_ss.x, -dir_ss.y, 0.0);
+
+            vec3  ortho_d = dir_vs - dot(dir_vs, view_dir) * view_dir;
+            float ortho_l = length(ortho_d);
+            if (ortho_l < 1e-5) continue;
+            ortho_d /= ortho_l;
+
+            vec3  axis_d  = normalize(cross(ortho_d, view_dir));
+            vec3  proj_n  = n_c - axis_d * dot(n_c, axis_d);
+            float proj_nl = length(proj_n);
+            if (proj_nl < 1e-5) continue;
+
+            float cos_n   = clamp(dot(proj_n, view_dir) / proj_nl, -1.0, 1.0);
+            float sgn_n   = (dot(proj_n, ortho_d) >= 0.0) ? 1.0 : -1.0;
+            float n_ang   = clamp(sgn_n * acos(cos_n), -kHalfPi + 1e-3, kHalfPi - 1e-3);
+
+            float max_h1  = clamp(n_ang + kHalfPi, 0.0, kPi);
+            float min_h2  = clamp(n_ang - kHalfPi, -kPi, 0.0);
+
+            float cos_h1  = cos(max_h1);
+            float cos_h2  = cos(-min_h2);
+
+            for (int step_i = 0; step_i < kSteps; ++step_i) {
+                float frac   = (float(step_i) + 0.15 + 0.85 * noise_b) / float(kSteps);
+                float dist_p = max(frac * frac * px_radius, 1.0);
+                vec2  step_px = dir_ss * dist_p;
+
+                // Positive slice side (+ortho_d)
+                ivec2 sp1 = ivec2(round(vec2(px) + step_px));
+                if (sp1.x >= 0 && sp1.x < int(pc.half_w) && sp1.y >= 0 && sp1.y < int(pc.half_h)) {
+                    float zs1;
+                    vec3  ps1    = reconstruct_view_pos_half(sp1, inv_half_dims, zs1);
+                    vec3  delta1 = ps1 - p_c;
+                    float dlen1  = length(delta1);
+                    if (dlen1 > 1e-4) {
+                        float falloff1 = clamp((radius_ws - dlen1) / max(radius_ws * 0.65, 1e-4), 0.0, 1.0);
+                        float h_cos1   = mix(-1.0, dot(delta1 / dlen1, view_dir), falloff1);
+                        cos_h1         = max(cos_h1, h_cos1);
+                    }
+                }
+
+                // Negative slice side (-ortho_d)
+                ivec2 sp2 = ivec2(round(vec2(px) - step_px));
+                if (sp2.x >= 0 && sp2.x < int(pc.half_w) && sp2.y >= 0 && sp2.y < int(pc.half_h)) {
+                    float zs2;
+                    vec3  ps2    = reconstruct_view_pos_half(sp2, inv_half_dims, zs2);
+                    vec3  delta2 = ps2 - p_c;
+                    float dlen2  = length(delta2);
+                    if (dlen2 > 1e-4) {
+                        float falloff2 = clamp((radius_ws - dlen2) / max(radius_ws * 0.65, 1e-4), 0.0, 1.0);
+                        float h_cos2   = mix(-1.0, dot(delta2 / dlen2, view_dir), falloff2);
+                        cos_h2         = max(cos_h2, h_cos2);
+                    }
+                }
+            }
+
+            float h1 = clamp( acos(clamp(cos_h1, -1.0, 1.0)), 0.0, max_h1);
+            float h2 = clamp(-acos(clamp(cos_h2, -1.0, 1.0)), min_h2, 0.0);
+
+            float arc_occ = max(gtao_integrate_arc(h1, h2, n_ang), 0.0);
+            float arc_max = max(gtao_integrate_arc(max_h1, min_h2, n_ang), 1e-4);
+            vis_sum += proj_nl * arc_occ;
+            w_sum   += proj_nl * arc_max;
+        }
+
+        float raw_ao = (w_sum > 1e-5) ? clamp(vis_sum / w_sum, 0.0, 1.0) : 1.0;
+        ao = pow(raw_ao, max(pc.gtao_intensity, 0.0));
+    }
+
+    // =========================================================================
+    // 2. Cosine-Weighted Screen-Space Raymarched SSGI 1-Bounce + Sky Fill
+    // =========================================================================
+    vec3 gi = vec3(0.0);
+    if ((pc.flags & kFlagSsgi) != 0u && pc.ssgi_intensity > 1e-4) {
+        const int kRays       = 4;
+        const int kMarchSteps = 6;
+        vec3 tang, bitang;
+        build_onb(n_c, tang, bitang);
+
+        float reach_ws   = max(pc.ssgi_radius, 0.25);
+        vec3  gi_accum   = vec3(0.0);
+        vec3  sky_accum  = vec3(0.0);
+        vec3  sky_zenith = vec3(0.45, 0.56, 0.74);
+        vec3  sky_ground = vec3(0.18, 0.16, 0.15);
+
+        for (int r = 0; r < kRays; ++r) {
+            float u1      = fract(noise_a + float(r) * 0.61803398875);
+            float u2      = fract(noise_b + float(r) * 0.38196601125);
+            float phi     = kTwoPi * u1;
+            float sin_t   = sqrt(clamp(u2, 0.02, 0.98));
+            float cos_t   = sqrt(max(1.0 - sin_t * sin_t, 0.0));
+            vec3  dir_loc = vec3(cos(phi) * sin_t, sin(phi) * sin_t, cos_t);
+            vec3  ray_vs  = normalize(tang * dir_loc.x + bitang * dir_loc.y + n_c * dir_loc.z);
+
+            // Project ray endpoint in view space to half-res UV space
+            vec3  end_vs  = p_c + ray_vs * reach_ws;
+            // Clamp endpoint in front of near plane
+            if (-end_vs.z < pc.depth_near) {
+                float t_clamp = (p_c.z + pc.depth_near) / min(-ray_vs.z, -1e-4);
+                end_vs = p_c + ray_vs * clamp(t_clamp, 0.05, reach_ws);
+            }
+            float end_z   = max(-end_vs.z, pc.depth_near);
+            vec2  end_uv  = vec2(
+                0.5 + 0.5 * (end_vs.x / max(pc.tan_half_fov_x * end_z, 1e-4)),
+                0.5 - 0.5 * (end_vs.y / max(pc.tan_half_fov_y * end_z, 1e-4))
+            );
+            vec2  ray_duv = end_uv - uv;
+            float ray_len_px = length(ray_duv * half_dims);
+            if (ray_len_px < 1.5) {
+                sky_accum += mix(sky_ground, sky_zenith, 0.5 + 0.5 * ray_vs.y);
+                continue;
+            }
+            // Bound max screen march length with perspective-correct 1/z endpoint clipping
+            if (ray_len_px > 96.0) {
+                float sc = 96.0 / ray_len_px;
+                ray_duv *= sc;
+                float inv_z_clipped = mix(1.0 / max(z_c, 0.01), 1.0 / max(end_z, 0.01), sc);
+                end_z = 1.0 / max(inv_z_clipped, 1e-5);
+            }
+
+            bool hit = false;
+            float step_jitter = fract(noise_b + float(r) * 0.27);
+            for (int ms = 0; ms < kMarchSteps; ++ms) {
+                float t       = pow((float(ms) + 0.25 + 0.75 * step_jitter) / float(kMarchSteps), 1.5);
+                vec2  suv     = uv + ray_duv * t;
+                if (suv.x < inv_half_dims.x * 0.5 || suv.x > (1.0 - inv_half_dims.x * 0.5) ||
+                    suv.y < inv_half_dims.y * 0.5 || suv.y > (1.0 - inv_half_dims.y * 0.5)) {
+                    break;
+                }
+                ivec2 spx     = ivec2(suv * half_dims);
+                float raw_s   = fetch_raw_depth_half(spx);
+                if (is_sky_raw_depth(raw_s)) {
+                    continue;
+                }
+                float z_s     = linearize_depth(raw_s);
+                // Perspective-correct interpolated ray Z along screen segment
+                float inv_z_r = mix(1.0 / max(z_c, 0.01), 1.0 / max(end_z, 0.01), t);
+                float z_ray   = 1.0 / max(inv_z_r, 1e-5);
+                float thick   = max(0.08 * z_s, 0.18);
+                float dz      = z_ray - z_s;
+                if (dz > (0.012 * z_s) && dz < thick) {
+                    vec3  rad      = sample_scene_linear(suv, inv_full_dims);
+                    float lum      = luma_rec709(rad);
+                    // Firefly clamp on indirect radiance
+                    if (lum > 3.0) {
+                        rad *= (3.0 / lum);
+                    }
+                    // Bounce chromaticity boost
+                    float l_post   = luma_rec709(rad);
+                    rad            = max(mix(vec3(l_post), rad, pc.ssgi_bounce_saturation), vec3(0.0));
+                    // Smooth distance & screen-edge fade
+                    vec2  edge_d   = min(suv, vec2(1.0) - suv);
+                    float edge_w   = smoothstep(0.0, 0.06, min(edge_d.x, edge_d.y));
+                    float dist_w   = 1.0 - smoothstep(0.5, 1.0, t);
+                    gi_accum      += rad * (edge_w * dist_w);
+                    hit            = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                sky_accum += mix(sky_ground, sky_zenith, 0.5 + 0.5 * ray_vs.y);
+            }
+        }
+
+        float inv_rays = 1.0 / float(kRays);
+        gi = (gi_accum * inv_rays) * pc.ssgi_intensity +
+             (sky_accum * inv_rays) * (pc.ssgi_ambient_boost * ao);
+    }
+
+    vec4 out_giao = vec4(max(sanitize_vec3(gi), vec3(0.0)), clamp(sanitize_f(ao, 1.0), 0.0, 1.0));
+    imageStore(u_GiAoOut, px, out_giao);
+}

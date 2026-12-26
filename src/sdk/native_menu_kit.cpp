@@ -84,6 +84,30 @@ std::string sm_str(ps2::host::SmoothMotionMode m) {
     return "Off";
 }
 
+std::string postfx_preset_ui_str(ps2::host::PostFxPreset p) {
+    switch (p) {
+        case ps2::host::PostFxPreset::Off:                return "Off";
+        case ps2::host::PostFxPreset::AuthenticPlus:      return "Authentic+";
+        case ps2::host::PostFxPreset::DungeonAtmospheric: return "Dungeon";
+        case ps2::host::PostFxPreset::OutdoorCinematic:   return "Outdoor";
+        case ps2::host::PostFxPreset::UltraNextGen:       return "Ultra";
+        case ps2::host::PostFxPreset::Custom:             return "Custom";
+    }
+    return "Off";
+}
+
+std::string fmt_f2(float v) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(v));
+    return std::string(buf);
+}
+
+std::string fmt_pct(float v) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::lround(v * 100.0f)));
+    return std::string(buf);
+}
+
 std::string cam_str(CameraMode m) {
     switch (m) {
         case CameraMode::FreeOrbit3D:       return "Free Orbit 3D";
@@ -109,6 +133,91 @@ bool point_in_rect(float px, float py, float x, float y, float w, float h) noexc
 }
 
 } // namespace
+
+void PortSettings::apply_postfx_preset(ps2::host::PostFxPreset preset) noexcept {
+    if (preset == ps2::host::PostFxPreset::Custom) {
+        postfx_preset = ps2::host::PostFxPreset::Custom;
+        return;
+    }
+    const ps2::host::PostFxConfig cfg = ps2::host::make_postfx_preset(preset);
+    postfx_preset          = cfg.preset;
+    gtao_enabled           = cfg.gtao_enabled;
+    gtao_intensity         = cfg.gtao_intensity;
+    gtao_radius            = cfg.gtao_radius;
+    gtao_multi_bounce      = cfg.gtao_multi_bounce;
+    ssgi_enabled           = cfg.ssgi_enabled;
+    ssgi_intensity         = cfg.ssgi_intensity;
+    ssgi_radius            = cfg.ssgi_radius;
+    ssgi_bounce_saturation = cfg.ssgi_bounce_saturation;
+    ssgi_ambient_boost     = cfg.ssgi_ambient_boost;
+    pcss_enabled           = cfg.pcss_enabled;
+    pcss_intensity         = cfg.pcss_intensity;
+    pcss_light_size        = cfg.pcss_light_size;
+    pcss_max_radius        = cfg.pcss_max_radius;
+    pcss_light_dir[0]      = cfg.light_dir[0];
+    pcss_light_dir[1]      = cfg.light_dir[1];
+    pcss_light_dir[2]      = cfg.light_dir[2];
+    volumetric_fog_enabled = cfg.volumetric_fog_enabled;
+    fog_density            = cfg.fog_density;
+    fog_height_falloff     = cfg.fog_height_falloff;
+    fog_anisotropy_g       = cfg.fog_anisotropy_g;
+    fog_shaft_intensity    = cfg.fog_shaft_intensity;
+    fog_color_rgb[0]       = cfg.fog_color_rgb[0];
+    fog_color_rgb[1]       = cfg.fog_color_rgb[1];
+    fog_color_rgb[2]       = cfg.fog_color_rgb[2];
+    bloom_enabled          = cfg.bloom_enabled;
+    bloom_intensity        = cfg.bloom_intensity;
+    bloom_threshold        = cfg.bloom_threshold;
+    bloom_soft_knee        = cfg.bloom_soft_knee;
+    dlaa_enabled           = cfg.dlaa_enabled;
+    dlaa_temporal_weight   = cfg.dlaa_temporal_weight;
+    dlaa_rcas_sharpness    = cfg.dlaa_rcas_sharpness;
+    depth_near             = cfg.depth_near;
+    depth_far              = cfg.depth_far;
+    depth_fov_y_deg        = cfg.depth_fov_y_deg;
+    auto_2d_depth_bypass   = cfg.auto_2d_depth_bypass;
+}
+
+ps2::host::PostFxConfig PortSettings::to_postfx_config() const noexcept {
+    ps2::host::PostFxConfig cfg{};
+    cfg.preset                 = postfx_preset;
+    cfg.gtao_enabled           = gtao_enabled;
+    cfg.gtao_intensity         = gtao_intensity;
+    cfg.gtao_radius            = gtao_radius;
+    cfg.gtao_multi_bounce      = gtao_multi_bounce;
+    cfg.ssgi_enabled           = ssgi_enabled;
+    cfg.ssgi_intensity         = ssgi_intensity;
+    cfg.ssgi_radius            = ssgi_radius;
+    cfg.ssgi_bounce_saturation = ssgi_bounce_saturation;
+    cfg.ssgi_ambient_boost     = ssgi_ambient_boost;
+    cfg.pcss_enabled           = pcss_enabled;
+    cfg.pcss_intensity         = pcss_intensity;
+    cfg.pcss_light_size        = pcss_light_size;
+    cfg.pcss_max_radius        = pcss_max_radius;
+    cfg.light_dir[0]           = pcss_light_dir[0];
+    cfg.light_dir[1]           = pcss_light_dir[1];
+    cfg.light_dir[2]           = pcss_light_dir[2];
+    cfg.volumetric_fog_enabled = volumetric_fog_enabled;
+    cfg.fog_density            = fog_density;
+    cfg.fog_height_falloff     = fog_height_falloff;
+    cfg.fog_anisotropy_g       = fog_anisotropy_g;
+    cfg.fog_shaft_intensity    = fog_shaft_intensity;
+    cfg.fog_color_rgb[0]       = fog_color_rgb[0];
+    cfg.fog_color_rgb[1]       = fog_color_rgb[1];
+    cfg.fog_color_rgb[2]       = fog_color_rgb[2];
+    cfg.bloom_enabled          = bloom_enabled;
+    cfg.bloom_intensity        = bloom_intensity;
+    cfg.bloom_threshold        = bloom_threshold;
+    cfg.bloom_soft_knee        = bloom_soft_knee;
+    cfg.dlaa_enabled           = dlaa_enabled;
+    cfg.dlaa_temporal_weight   = dlaa_temporal_weight;
+    cfg.dlaa_rcas_sharpness    = dlaa_rcas_sharpness;
+    cfg.depth_near             = depth_near;
+    cfg.depth_far              = depth_far;
+    cfg.depth_fov_y_deg        = depth_fov_y_deg;
+    cfg.auto_2d_depth_bypass   = auto_2d_depth_bypass;
+    return ps2::host::sanitize_postfx_config(cfg);
+}
 
 void NativeMenuKit::open(bool play_sound) {
     open_            = true;
@@ -182,6 +291,27 @@ std::vector<NativeMenuKit::MenuItemView> NativeMenuKit::build_tab_items(const Pc
                    (settings_.peak_nits - 400.0f) / 1600.0f);
             stepper("Smooth Motion", sm_str(settings_.smooth_motion));
             toggle("Safe 4:3 UI Anchor", settings_.safe_ui_4_3);
+            stepper("Post-FX Preset", postfx_preset_ui_str(settings_.postfx_preset));
+            toggle("GTAO Ambient Occlusion", settings_.gtao_enabled);
+            slider("GTAO Intensity", fmt_f2(settings_.gtao_intensity), settings_.gtao_intensity / 2.0f);
+            slider("GTAO Radius", fmt_f2(settings_.gtao_radius), (settings_.gtao_radius - 0.10f) / 3.90f);
+            toggle("GTAO Multi-Bounce", settings_.gtao_multi_bounce);
+            toggle("SSGI Indirect Light", settings_.ssgi_enabled);
+            slider("SSGI Intensity", fmt_f2(settings_.ssgi_intensity), settings_.ssgi_intensity / 2.0f);
+            slider("SSGI Bounce Radius", fmt_f2(settings_.ssgi_radius), (settings_.ssgi_radius - 0.25f) / 7.75f);
+            toggle("PCSS Soft Shadows", settings_.pcss_enabled);
+            slider("PCSS Shadow Strength", fmt_pct(settings_.pcss_intensity), settings_.pcss_intensity);
+            slider("PCSS Light Size", fmt_f2(settings_.pcss_light_size), (settings_.pcss_light_size - 0.01f) / 0.49f);
+            toggle("Volumetric Fog", settings_.volumetric_fog_enabled);
+            slider("Fog Density", fmt_f2(settings_.fog_density), settings_.fog_density / 0.50f);
+            slider("Fog Light Shafts", fmt_f2(settings_.fog_shaft_intensity), settings_.fog_shaft_intensity / 2.0f);
+            toggle("HDR Bloom (5-Mip)", settings_.bloom_enabled);
+            slider("Bloom Intensity", fmt_f2(settings_.bloom_intensity), settings_.bloom_intensity / 1.50f);
+            slider("Bloom Threshold", fmt_f2(settings_.bloom_threshold), settings_.bloom_threshold / 4.0f);
+            toggle("DLAA + Temporal AA", settings_.dlaa_enabled);
+            slider("DLAA Temporal Weight", fmt_pct(settings_.dlaa_temporal_weight), settings_.dlaa_temporal_weight / 0.96f);
+            slider("DLAA RCAS Sharpness", fmt_pct(settings_.dlaa_rcas_sharpness), settings_.dlaa_rcas_sharpness);
+            toggle("Auto 2D Depth Bypass", settings_.auto_2d_depth_bypass);
             break;
         }
         case MenuTab::Audio: {
@@ -281,6 +411,42 @@ void NativeMenuKit::adjust_item(std::size_t                 row,
                 settings_.smooth_motion = static_cast<ps2::host::SmoothMotionMode>(m);
             } else if (row == 8u) {
                 settings_.safe_ui_4_3 = !settings_.safe_ui_4_3;
+            } else if (row == 9u) {
+                constexpr int kCnt = static_cast<int>(ps2::host::kPostFxPresetCount);
+                const int m = (static_cast<int>(settings_.postfx_preset) + delta + kCnt) % kCnt;
+                settings_.apply_postfx_preset(static_cast<ps2::host::PostFxPreset>(m));
+            } else if (row >= 10u && row <= 29u) {
+                auto adj_f = [&](float& v, float lo, float hi, float step) {
+                    v = has_abs_norm
+                        ? (lo + n * (hi - lo))
+                        : std::clamp(v + static_cast<float>(delta) * step, lo, hi);
+                };
+                switch (row) {
+                    case 10u: settings_.gtao_enabled = !settings_.gtao_enabled; break;
+                    case 11u: adj_f(settings_.gtao_intensity, 0.0f, 2.0f, 0.05f); break;
+                    case 12u: adj_f(settings_.gtao_radius, 0.10f, 4.0f, 0.10f); break;
+                    case 13u: settings_.gtao_multi_bounce = !settings_.gtao_multi_bounce; break;
+                    case 14u: settings_.ssgi_enabled = !settings_.ssgi_enabled; break;
+                    case 15u: adj_f(settings_.ssgi_intensity, 0.0f, 2.0f, 0.05f); break;
+                    case 16u: adj_f(settings_.ssgi_radius, 0.25f, 8.0f, 0.25f); break;
+                    case 17u: settings_.pcss_enabled = !settings_.pcss_enabled; break;
+                    case 18u: adj_f(settings_.pcss_intensity, 0.0f, 1.0f, 0.05f); break;
+                    case 19u: adj_f(settings_.pcss_light_size, 0.01f, 0.50f, 0.02f); break;
+                    case 20u: settings_.volumetric_fog_enabled = !settings_.volumetric_fog_enabled; break;
+                    case 21u: adj_f(settings_.fog_density, 0.0f, 0.50f, 0.01f); break;
+                    case 22u: adj_f(settings_.fog_shaft_intensity, 0.0f, 2.0f, 0.05f); break;
+                    case 23u: settings_.bloom_enabled = !settings_.bloom_enabled; break;
+                    case 24u: adj_f(settings_.bloom_intensity, 0.0f, 1.50f, 0.05f); break;
+                    case 25u: adj_f(settings_.bloom_threshold, 0.0f, 4.0f, 0.10f); break;
+                    case 26u: settings_.dlaa_enabled = !settings_.dlaa_enabled; break;
+                    case 27u: adj_f(settings_.dlaa_temporal_weight, 0.0f, 0.96f, 0.04f); break;
+                    case 28u: adj_f(settings_.dlaa_rcas_sharpness, 0.0f, 1.0f, 0.05f); break;
+                    case 29u: settings_.auto_2d_depth_bypass = !settings_.auto_2d_depth_bypass; break;
+                    default: changed = false; break;
+                }
+                if (changed) {
+                    settings_.postfx_preset = ps2::host::PostFxPreset::Custom;
+                }
             } else {
                 changed = false;
             }
@@ -526,6 +692,10 @@ void NativeMenuKit::update(float                       dt_sec,
     if (selected_row_ >= n_items && n_items > 0u) {
         selected_row_ = n_items - 1u;
     }
+    const std::size_t max_scroll_bound = (n_items > kVisibleRows) ? (n_items - kVisibleRows) : 0u;
+    if (scroll_offset_ > max_scroll_bound) {
+        scroll_offset_ = max_scroll_bound;
+    }
 
     // Tab switching via PagePrev / PageNext
     if (input.was_action_pressed(StdAction::PagePrev)) {
@@ -682,6 +852,19 @@ void NativeMenuKit::render(const NativeOptionsBackend& backend,
         }
     }
 
+    // Subtle scrollbar track + thumb when list exceeds visible rows
+    if (items.size() > kVisibleRows) {
+        const float track_x = kPanelX + kPanelW - 7.0f;
+        const float track_y = kListTopY;
+        const float track_h = static_cast<float>(kVisibleRows) * kRowH - 3.0f;
+        const float thumb_h = std::max(18.0f, track_h * (static_cast<float>(kVisibleRows) / static_cast<float>(items.size())));
+        const float max_off = static_cast<float>(items.size() - kVisibleRows);
+        const float frac    = (max_off > 0.0f) ? (static_cast<float>(scroll_offset_) / max_off) : 0.0f;
+        const float thumb_y = track_y + frac * (track_h - thumb_h);
+        rect(track_x, track_y, 4.0f, track_h, 0xFF0E1420u, NativeUiLayer::Widget);
+        rect(track_x, thumb_y, 4.0f, thumb_h, 0xFF47A0FFu, NativeUiLayer::Widget);
+    }
+
     // Footer bar with inline prompt tokens
     rect(kPanelX + 10.0f, 384.0f, kPanelW - 20.0f, 30.0f, 0xFF0E1420u, NativeUiLayer::Widget);
     text(kPanelX + 20.0f, 388.0f,
@@ -732,6 +915,43 @@ std::string NativeMenuKit::serialize_ini(const PortSettings& s, const PcInputKit
         << "peak_nits=" << s.peak_nits << "\n"
         << "smooth_motion=" << static_cast<int>(s.smooth_motion) << "\n"
         << "safe_ui_4_3=" << (s.safe_ui_4_3 ? 1 : 0) << "\n\n"
+        << "[PostFX]\n"
+        << "preset=" << ps2::host::postfx_preset_name(s.postfx_preset) << "\n"
+        << "gtao_enabled=" << (s.gtao_enabled ? 1 : 0) << "\n"
+        << "gtao_intensity=" << s.gtao_intensity << "\n"
+        << "gtao_radius=" << s.gtao_radius << "\n"
+        << "gtao_multi_bounce=" << (s.gtao_multi_bounce ? 1 : 0) << "\n"
+        << "ssgi_enabled=" << (s.ssgi_enabled ? 1 : 0) << "\n"
+        << "ssgi_intensity=" << s.ssgi_intensity << "\n"
+        << "ssgi_radius=" << s.ssgi_radius << "\n"
+        << "ssgi_bounce_saturation=" << s.ssgi_bounce_saturation << "\n"
+        << "ssgi_ambient_boost=" << s.ssgi_ambient_boost << "\n"
+        << "pcss_enabled=" << (s.pcss_enabled ? 1 : 0) << "\n"
+        << "pcss_intensity=" << s.pcss_intensity << "\n"
+        << "pcss_light_size=" << s.pcss_light_size << "\n"
+        << "pcss_max_radius=" << s.pcss_max_radius << "\n"
+        << "light_dir_x=" << s.pcss_light_dir[0] << "\n"
+        << "light_dir_y=" << s.pcss_light_dir[1] << "\n"
+        << "light_dir_z=" << s.pcss_light_dir[2] << "\n"
+        << "volumetric_fog_enabled=" << (s.volumetric_fog_enabled ? 1 : 0) << "\n"
+        << "fog_density=" << s.fog_density << "\n"
+        << "fog_height_falloff=" << s.fog_height_falloff << "\n"
+        << "fog_anisotropy_g=" << s.fog_anisotropy_g << "\n"
+        << "fog_shaft_intensity=" << s.fog_shaft_intensity << "\n"
+        << "fog_color_r=" << s.fog_color_rgb[0] << "\n"
+        << "fog_color_g=" << s.fog_color_rgb[1] << "\n"
+        << "fog_color_b=" << s.fog_color_rgb[2] << "\n"
+        << "bloom_enabled=" << (s.bloom_enabled ? 1 : 0) << "\n"
+        << "bloom_intensity=" << s.bloom_intensity << "\n"
+        << "bloom_threshold=" << s.bloom_threshold << "\n"
+        << "bloom_soft_knee=" << s.bloom_soft_knee << "\n"
+        << "dlaa_enabled=" << (s.dlaa_enabled ? 1 : 0) << "\n"
+        << "dlaa_temporal_weight=" << s.dlaa_temporal_weight << "\n"
+        << "dlaa_rcas_sharpness=" << s.dlaa_rcas_sharpness << "\n"
+        << "depth_near=" << s.depth_near << "\n"
+        << "depth_far=" << s.depth_far << "\n"
+        << "depth_fov_y_deg=" << s.depth_fov_y_deg << "\n"
+        << "auto_2d_depth_bypass=" << (s.auto_2d_depth_bypass ? 1 : 0) << "\n\n"
         << "[Audio]\n"
         << "master_vol=" << s.master_vol << "\n"
         << "music_vol=" << s.music_vol << "\n"
@@ -769,6 +989,10 @@ std::string NativeMenuKit::serialize_ini(const PortSettings& s, const PcInputKit
 bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInputKit& input) {
     std::string section;
     std::size_t pos = 0u;
+    bool has_postfx_preset = false;
+    ps2::host::PostFxPreset parsed_postfx_preset = ps2::host::PostFxPreset::Off;
+    std::vector<std::pair<std::string, std::string>> postfx_overrides;
+
     while (pos < ini.size()) {
         const std::size_t nl = ini.find('\n', pos);
         std::string_view raw = (nl == std::string_view::npos) ? ini.substr(pos) : ini.substr(pos, nl - pos);
@@ -807,6 +1031,23 @@ bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInp
                 else if (key == "peak_nits")        s.peak_nits        = as_float();
                 else if (key == "smooth_motion")    s.smooth_motion    = static_cast<ps2::host::SmoothMotionMode>(as_int());
                 else if (key == "safe_ui_4_3")      s.safe_ui_4_3      = as_bool();
+                else if (key == "postfx_preset") {
+                    ps2::host::PostFxPreset p = ps2::host::PostFxPreset::Off;
+                    if (ps2::host::parse_postfx_preset(val, p)) {
+                        has_postfx_preset    = true;
+                        parsed_postfx_preset = p;
+                    }
+                }
+            } else if (section == "PostFX") {
+                if (key == "preset") {
+                    ps2::host::PostFxPreset p = ps2::host::PostFxPreset::Off;
+                    if (ps2::host::parse_postfx_preset(val, p)) {
+                        has_postfx_preset    = true;
+                        parsed_postfx_preset = p;
+                    }
+                } else {
+                    postfx_overrides.emplace_back(key, val);
+                }
             } else if (section == "Audio") {
                 if (key == "master_vol")      s.master_vol = std::clamp(as_int(), 0, 100);
                 else if (key == "music_vol")  s.music_vol  = std::clamp(as_int(), 0, 100);
@@ -850,6 +1091,90 @@ bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInp
             // Skip malformed numeric value gracefully without aborting INI load
         }
     }
+    // Apply [PostFX] in two phases: preset baseline first (resetting defaults for Custom so prior
+    // PortSettings state never leaks), then individual overrides regardless of INI key ordering.
+    if (has_postfx_preset) {
+        if (parsed_postfx_preset == ps2::host::PostFxPreset::Custom) {
+            s.apply_postfx_preset(ps2::host::PostFxPreset::Off);
+            s.postfx_preset = ps2::host::PostFxPreset::Custom;
+        } else {
+            s.apply_postfx_preset(parsed_postfx_preset);
+        }
+    }
+    for (const auto& [key, val] : postfx_overrides) {
+        try {
+            auto as_float = [&]() { return std::stof(val); };
+            auto as_bool  = [&]() { return val == "1" || val == "true" || val == "TRUE"; };
+            if (key == "gtao_enabled")                  s.gtao_enabled           = as_bool();
+            else if (key == "gtao_intensity")           s.gtao_intensity         = as_float();
+            else if (key == "gtao_radius")              s.gtao_radius            = as_float();
+            else if (key == "gtao_multi_bounce")        s.gtao_multi_bounce      = as_bool();
+            else if (key == "ssgi_enabled")             s.ssgi_enabled           = as_bool();
+            else if (key == "ssgi_intensity")           s.ssgi_intensity         = as_float();
+            else if (key == "ssgi_radius")              s.ssgi_radius            = as_float();
+            else if (key == "ssgi_bounce_saturation")   s.ssgi_bounce_saturation = as_float();
+            else if (key == "ssgi_ambient_boost")       s.ssgi_ambient_boost     = as_float();
+            else if (key == "pcss_enabled")             s.pcss_enabled           = as_bool();
+            else if (key == "pcss_intensity")           s.pcss_intensity         = as_float();
+            else if (key == "pcss_light_size")          s.pcss_light_size        = as_float();
+            else if (key == "pcss_max_radius")          s.pcss_max_radius        = as_float();
+            else if (key == "light_dir_x")              s.pcss_light_dir[0]      = as_float();
+            else if (key == "light_dir_y")              s.pcss_light_dir[1]      = as_float();
+            else if (key == "light_dir_z")              s.pcss_light_dir[2]      = as_float();
+            else if (key == "volumetric_fog_enabled")   s.volumetric_fog_enabled = as_bool();
+            else if (key == "fog_density")              s.fog_density            = as_float();
+            else if (key == "fog_height_falloff")       s.fog_height_falloff     = as_float();
+            else if (key == "fog_anisotropy_g")         s.fog_anisotropy_g       = as_float();
+            else if (key == "fog_shaft_intensity")      s.fog_shaft_intensity    = as_float();
+            else if (key == "fog_color_r")              s.fog_color_rgb[0]       = as_float();
+            else if (key == "fog_color_g")              s.fog_color_rgb[1]       = as_float();
+            else if (key == "fog_color_b")              s.fog_color_rgb[2]       = as_float();
+            else if (key == "bloom_enabled")            s.bloom_enabled          = as_bool();
+            else if (key == "bloom_intensity")          s.bloom_intensity        = as_float();
+            else if (key == "bloom_threshold")          s.bloom_threshold        = as_float();
+            else if (key == "bloom_soft_knee")          s.bloom_soft_knee        = as_float();
+            else if (key == "dlaa_enabled")             s.dlaa_enabled           = as_bool();
+            else if (key == "dlaa_temporal_weight")     s.dlaa_temporal_weight   = as_float();
+            else if (key == "dlaa_rcas_sharpness")      s.dlaa_rcas_sharpness    = as_float();
+            else if (key == "depth_near")               s.depth_near             = as_float();
+            else if (key == "depth_far")                s.depth_far              = as_float();
+            else if (key == "depth_fov_y_deg")          s.depth_fov_y_deg        = as_float();
+            else if (key == "auto_2d_depth_bypass")     s.auto_2d_depth_bypass   = as_bool();
+        } catch (...) {
+            // Skip malformed numeric value gracefully
+        }
+    }
+
+    // Clamp and sanitize loaded PostFX settings against out-of-range or NaN INI input
+    const ps2::host::PostFxConfig clean_pfx = s.to_postfx_config();
+    s.postfx_preset          = clean_pfx.preset;
+    s.gtao_intensity         = clean_pfx.gtao_intensity;
+    s.gtao_radius            = clean_pfx.gtao_radius;
+    s.ssgi_intensity         = clean_pfx.ssgi_intensity;
+    s.ssgi_radius            = clean_pfx.ssgi_radius;
+    s.ssgi_bounce_saturation = clean_pfx.ssgi_bounce_saturation;
+    s.ssgi_ambient_boost     = clean_pfx.ssgi_ambient_boost;
+    s.pcss_intensity         = clean_pfx.pcss_intensity;
+    s.pcss_light_size        = clean_pfx.pcss_light_size;
+    s.pcss_max_radius        = clean_pfx.pcss_max_radius;
+    s.pcss_light_dir[0]      = clean_pfx.light_dir[0];
+    s.pcss_light_dir[1]      = clean_pfx.light_dir[1];
+    s.pcss_light_dir[2]      = clean_pfx.light_dir[2];
+    s.fog_density            = clean_pfx.fog_density;
+    s.fog_height_falloff     = clean_pfx.fog_height_falloff;
+    s.fog_anisotropy_g       = clean_pfx.fog_anisotropy_g;
+    s.fog_shaft_intensity    = clean_pfx.fog_shaft_intensity;
+    s.fog_color_rgb[0]       = clean_pfx.fog_color_rgb[0];
+    s.fog_color_rgb[1]       = clean_pfx.fog_color_rgb[1];
+    s.fog_color_rgb[2]       = clean_pfx.fog_color_rgb[2];
+    s.bloom_intensity        = clean_pfx.bloom_intensity;
+    s.bloom_threshold        = clean_pfx.bloom_threshold;
+    s.bloom_soft_knee        = clean_pfx.bloom_soft_knee;
+    s.dlaa_temporal_weight   = clean_pfx.dlaa_temporal_weight;
+    s.dlaa_rcas_sharpness    = clean_pfx.dlaa_rcas_sharpness;
+    s.depth_near             = clean_pfx.depth_near;
+    s.depth_far              = clean_pfx.depth_far;
+    s.depth_fov_y_deg        = clean_pfx.depth_fov_y_deg;
     input.set_deadzone_pct(s.deadzone_pct);
     return true;
 }
@@ -883,6 +1208,7 @@ void NativeMenuKit::sync_to_host_cli(const PortSettings& s, ps2::host::HostCliOp
     cli.paper_white_nits = s.paper_white_nits;
     cli.peak_nits        = s.peak_nits;
     cli.smooth_motion    = s.smooth_motion;
+    cli.postfx_preset    = s.postfx_preset;
 }
 
 #if PS2_HAS_VULKAN_HEADERS
@@ -892,6 +1218,7 @@ void NativeMenuKit::sync_to_frame_graph(const PortSettings& s, ps2::host::VkFram
     else if (s.widescreen_mode == ps2::host::WidescreenMode::Aspect21_9) aspect = 21.0f / 9.0f;
     fg.set_runtime_options(s.hdr_mode, s.paper_white_nits, s.peak_nits,
                            s.smooth_motion, s.widescreen_mode, aspect);
+    fg.set_postfx_config(s.to_postfx_config());
 }
 #endif
 

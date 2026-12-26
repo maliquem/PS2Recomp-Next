@@ -11,13 +11,14 @@ layout(push_constant) uniform MePC {
     uint  height;
     int   search_radius;
     float sad_norm_scale;
+    uint  anchor_curr;    // 0 = midpoint (prev -0.5*mv, curr +0.5*mv) for Smooth Motion; 1 = t=1.0 (prev -mv, curr)
 } pc;
 
 shared float s_sad[64];
 
 float eval_candidate_sad(vec2 px_clamped, vec2 inv_size, vec2 mv, uint tid) {
-    vec2 uv_prev = (px_clamped - 0.5 * mv) * inv_size;
-    vec2 uv_curr = (px_clamped + 0.5 * mv) * inv_size;
+    vec2 uv_prev = ((pc.anchor_curr != 0u) ? (px_clamped - mv) : (px_clamped - 0.5 * mv)) * inv_size;
+    vec2 uv_curr = ((pc.anchor_curr != 0u) ? px_clamped        : (px_clamped + 0.5 * mv)) * inv_size;
 
     vec3 c_prev = textureLod(u_PrevScene, uv_prev, 0.0).rgb;
     vec3 c_curr = textureLod(u_CurrScene, uv_curr, 0.0).rgb;

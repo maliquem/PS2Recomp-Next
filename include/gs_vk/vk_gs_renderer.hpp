@@ -140,12 +140,24 @@ public:
 
 #if PS2_HAS_VULKAN_HEADERS
 
+struct PresentDepthInfo {
+    VkImage       depth_img  = VK_NULL_HANDLE;
+    VkImageView   depth_view = VK_NULL_HANDLE;
+    uint32_t      width      = 0u;
+    uint32_t      height     = 0u;
+    VkImageLayout layout     = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool          valid      = false;
+    bool          reversed_z = true;
+    bool          is_2d_only = false;
+};
+
 // Renderer Híbrido Vulkan 1.3:
 // - VK_KHR_dynamic_rendering, VK_KHR_timeline_semaphore, VK_KHR_buffer_device_address
 // - VK_EXT_descriptor_indexing (Bindless), VK_EXT_fragment_shader_interlock (ROV)
 // - VRAM de 4 MiB canônica em SSBO + Compute Swizzle/Unswizzle + Fast-Path / Interlock-Path
 class VkGsRenderer {
 public:
+    using PresentDepthInfo = ps2::gs_vk::PresentDepthInfo;
     struct RingBuffer {
         VkBuffer        buffer     = VK_NULL_HANDLE;
         VkDeviceMemory  memory     = VK_NULL_HANDLE;
@@ -290,6 +302,7 @@ public:
         bool          interlock       = false;
         bool          writes_color    = true;
         bool          writes_z        = false;
+        bool          has_reversed_z_write = false;
         bool          reads_dst_color = false;
         bool          reads_dst_z     = false;
         bool          reads_self_rtt  = false;
@@ -376,11 +389,17 @@ private:
             last_gpu_ms              = 0.0;
         }
         VkImage         present_img         = VK_NULL_HANDLE;
-        VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
-        VkImageView     present_view = VK_NULL_HANDLE;
-        uint32_t        present_w    = 0;
-        uint32_t        present_h    = 0;
-        bool            present_init = false;
+        VkDeviceMemory  present_mem         = VK_NULL_HANDLE;
+        VkImageView     present_view        = VK_NULL_HANDLE;
+        uint32_t        present_w           = 0;
+        uint32_t        present_h           = 0;
+        bool            present_init        = false;
+        VkImage         present_depth_img   = VK_NULL_HANDLE;
+        VkDeviceMemory  present_depth_mem   = VK_NULL_HANDLE;
+        VkImageView     present_depth_view  = VK_NULL_HANDLE;
+        uint32_t        present_depth_w     = 0;
+        uint32_t        present_depth_h     = 0;
+        bool            present_depth_init  = false;
     };
 
     struct ZbufTarget {
@@ -401,6 +420,8 @@ private:
         bool            rov_depth_dirty        = false;
         DirtyRect       rov_dirty_rect{};
         DirtyRect       fast_dirty_rect{};
+        FbKey           last_writer_fb_key{};
+        bool            has_writer_fb          = false;
     };
 
     struct HdFramebuffer {
@@ -422,6 +443,11 @@ private:
         uint64_t       write_gen          = 0;
         uint64_t       sampled_gen        = 0;
         uint64_t       last_drawn_frame   = 0;
+        uint64_t       last_zb_key          = UINT64_MAX;
+        bool           depth_written        = false;
+        bool           saw_reversed_z_write = false;
+        bool           last_reversed_z      = true;
+        bool           presented_since_draw = false;
     };
 
     struct RovPairKey {
@@ -511,6 +537,7 @@ private:
     bool                     interlock_supported_      = false;
     bool                     dual_src_blend_supported_ = false;
     bool                     bc7_supported_            = false;
+    bool                     d32_blit_supported_       = false;
     bool                     anisotropy_enabled_       = false;
     float                    max_sampler_anisotropy_   = 1.0f;
     uint32_t                 phys_vendor_id_           = 0u;
@@ -750,6 +777,7 @@ private:
                                      uint32_t w, uint32_t h,
                                      uint8_t& out_min, uint8_t& out_max) const noexcept;
     [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
+    [[nodiscard]] bool ensure_present_depth_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
     [[nodiscard]] bool create_host_rgba8_image(uint32_t w, uint32_t h,
                                                VkImage& out_img, VkDeviceMemory& out_mem,
                                                VkImageView& out_view) noexcept;
@@ -870,6 +898,12 @@ public:
                          uint32_t tex_w = 1u, uint32_t tex_h = 1u);
 
     // Ring-buffer de 2 frames-in-flight com Timeline Semaphore (sem vkQueueWaitIdle por frame!)
+    [[nodiscard]] bool prepare_present_frame_ex(
+        uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
+        uint32_t disp_w_1x, uint32_t disp_h_1x,
+        VkImage& out_img, VkImageView& out_view,
+        uint32_t& out_w, uint32_t& out_h,
+        PresentDepthInfo* out_depth = nullptr);
     [[nodiscard]] bool prepare_present_frame(
         uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
         uint32_t disp_w_1x, uint32_t disp_h_1x,

@@ -13,6 +13,7 @@
 #include "gif/semantic_tags.hpp"
 #include "gs_vk/gs_state.hpp"
 #include "gs_vk/vk_gs_renderer.hpp"
+#include "host/postfx_profile.hpp"
 #include "host/qa_dump.hpp"
 #include "host/vk_frame_graph.hpp"
 #include "iop_hle/mc_pad_hle.hpp"
@@ -23,10 +24,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -679,6 +682,198 @@ void test_native_menu_kit_6tab_mouse_ini_and_sync() {
 }
 
 // ============================================================================
+// Test 5B: Phase 8A PostFxProfile Presets, Graphics Tab Scroll, Custom-Switch & INI Roundtrip
+// ============================================================================
+void test_postfx_profile_menu_scroll_and_ini_roundtrip() {
+    using namespace ps2::host;
+    using namespace ps2::sdk;
+
+    // 1. Preset definitions, any_active(), needs_depth_passes(), name/parse roundtrips
+    const PostFxConfig p_off = make_postfx_preset(PostFxPreset::Off);
+    CHECK_TRUE(!p_off.any_active());
+    CHECK_TRUE(!p_off.needs_depth_passes());
+
+    const PostFxConfig p_auth = make_postfx_preset(PostFxPreset::AuthenticPlus);
+    CHECK_TRUE(p_auth.any_active());
+    CHECK_TRUE(p_auth.needs_depth_passes()); // GTAO enabled
+    CHECK_TRUE(p_auth.gtao_enabled && p_auth.bloom_enabled && p_auth.dlaa_enabled);
+    CHECK_TRUE(!p_auth.ssgi_enabled && !p_auth.pcss_enabled && !p_auth.volumetric_fog_enabled);
+
+    const PostFxConfig p_dung = make_postfx_preset(PostFxPreset::DungeonAtmospheric);
+    CHECK_TRUE(p_dung.gtao_enabled && p_dung.ssgi_enabled && p_dung.pcss_enabled &&
+               p_dung.volumetric_fog_enabled && p_dung.bloom_enabled && p_dung.dlaa_enabled);
+
+    const PostFxConfig p_out = make_postfx_preset(PostFxPreset::OutdoorCinematic);
+    CHECK_TRUE(p_out.any_active() && p_out.needs_depth_passes());
+
+    const PostFxConfig p_ultra = make_postfx_preset(PostFxPreset::UltraNextGen);
+    CHECK_TRUE(p_ultra.gtao_intensity > p_auth.gtao_intensity);
+    CHECK_TRUE(p_ultra.ssgi_enabled && p_ultra.pcss_enabled && p_ultra.volumetric_fog_enabled);
+
+    for (uint8_t i = 0u; i < kPostFxPresetCount; ++i) {
+        const auto preset = static_cast<PostFxPreset>(i);
+        PostFxPreset parsed = PostFxPreset::Off;
+        CHECK_TRUE(parse_postfx_preset(postfx_preset_name(preset), parsed));
+        CHECK_EQ(parsed, preset);
+    }
+    PostFxPreset alias_p = PostFxPreset::Off;
+    CHECK_TRUE(parse_postfx_preset("authentic+", alias_p));
+    CHECK_EQ(alias_p, PostFxPreset::AuthenticPlus);
+    CHECK_TRUE(parse_postfx_preset("DUNGEON", alias_p));
+    CHECK_EQ(alias_p, PostFxPreset::DungeonAtmospheric);
+    CHECK_TRUE(!parse_postfx_preset("invalid_preset_xyz", alias_p));
+
+    // 2. Sanitizer guards NaN/Inf, out-of-range floats, degenerate light_dir, and near/far ordering
+    PostFxConfig dirty{};
+    dirty.preset               = static_cast<PostFxPreset>(99u);
+    dirty.gtao_intensity       = std::numeric_limits<float>::quiet_NaN();
+    dirty.gtao_radius          = -5.0f;
+    dirty.ssgi_intensity       = std::numeric_limits<float>::infinity();
+    dirty.pcss_light_size      = 0.0f;
+    dirty.light_dir[0]         = 0.0f;
+    dirty.light_dir[1]         = 0.0f;
+    dirty.light_dir[2]         = 0.0f;
+    dirty.fog_anisotropy_g     = 2.0f;
+    dirty.dlaa_temporal_weight = 1.5f;
+    dirty.depth_near           = 8.0f;
+    dirty.depth_far            = 5.0f;
+    const PostFxConfig clean = sanitize_postfx_config(dirty);
+    CHECK_EQ(clean.preset, PostFxPreset::Off);
+    CHECK_TRUE(std::isfinite(clean.gtao_intensity) && clean.gtao_intensity >= 0.0f);
+    CHECK_TRUE(clean.gtao_radius >= 0.10f);
+    CHECK_TRUE(std::isfinite(clean.ssgi_intensity) && clean.ssgi_intensity <= 2.0f);
+    CHECK_TRUE(clean.pcss_light_size >= 0.01f);
+    const float lnorm = std::sqrt(clean.light_dir[0] * clean.light_dir[0] +
+                                  clean.light_dir[1] * clean.light_dir[1] +
+                                  clean.light_dir[2] * clean.light_dir[2]);
+    CHECK_TRUE(std::fabs(lnorm - 1.0f) < 1e-4f);
+    CHECK_TRUE(clean.fog_anisotropy_g <= 0.92f);
+    CHECK_TRUE(clean.dlaa_temporal_weight <= 0.96f);
+    CHECK_TRUE(clean.depth_far >= clean.depth_near + 1.0f);
+
+    // 3. NativeMenuKit Graphics tab scroll + Preset selection + Custom auto-switch
+    GameMenuPluginShowcase game{};
+    HostInputFrame rel{};
+    game.sdk.menu.open(false);
+    game.sdk.menu.set_active_tab(MenuTab::Graphics);
+    CHECK_EQ(game.sdk.menu.scroll_offset(), 0u);
+
+    // Navigate down 9 rows to Row 9 ("Post-FX Preset"), triggering scrolling past 9 visible rows
+    for (int step = 0; step < 9; ++step) {
+        HostInputFrame dn{};
+        dn.set_key(KeyCode::S, true);
+        game.tick(1.0f / 60.0f, dn, 1280.0f, 720.0f);
+        game.tick(1.0f / 60.0f, rel, 1280.0f, 720.0f);
+    }
+    CHECK_EQ(game.sdk.menu.selected_row(), 9u);
+    CHECK_TRUE(game.sdk.menu.scroll_offset() >= 1u);
+
+    // Step right twice: Off -> AuthenticPlus -> DungeonAtmospheric
+    for (int step = 0; step < 2; ++step) {
+        HostInputFrame rt{};
+        rt.set_key(KeyCode::D, true);
+        game.tick(1.0f / 60.0f, rt, 1280.0f, 720.0f);
+        game.tick(1.0f / 60.0f, rel, 1280.0f, 720.0f);
+    }
+    CHECK_EQ(game.sdk.menu.settings().postfx_preset, PostFxPreset::DungeonAtmospheric);
+    CHECK_TRUE(game.sdk.menu.settings().gtao_enabled);
+    CHECK_TRUE(game.sdk.menu.settings().volumetric_fog_enabled);
+
+    // Navigate down 2 rows to Row 11 ("GTAO Intensity") and bump it -> auto-switches to Custom
+    for (int step = 0; step < 2; ++step) {
+        HostInputFrame dn{};
+        dn.set_key(KeyCode::S, true);
+        game.tick(1.0f / 60.0f, dn, 1280.0f, 720.0f);
+        game.tick(1.0f / 60.0f, rel, 1280.0f, 720.0f);
+    }
+    CHECK_EQ(game.sdk.menu.selected_row(), 11u);
+    CHECK_TRUE(game.sdk.menu.scroll_offset() >= 3u);
+    const float prev_gtao = game.sdk.menu.settings().gtao_intensity;
+    HostInputFrame bump{};
+    bump.set_key(KeyCode::D, true);
+    game.tick(1.0f / 60.0f, bump, 1280.0f, 720.0f);
+    game.tick(1.0f / 60.0f, rel, 1280.0f, 720.0f);
+    CHECK_EQ(game.sdk.menu.settings().postfx_preset, PostFxPreset::Custom);
+    CHECK_TRUE(game.sdk.menu.settings().gtao_intensity > prev_gtao + 0.01f);
+
+    // Mouse wheel scroll down on Graphics tab advances scroll_offset further
+    const std::size_t scroll_before_wheel = game.sdk.menu.scroll_offset();
+    HostInputFrame wheel{};
+    wheel.mouse_x       = 640.0f;
+    wheel.mouse_y       = 360.0f;
+    wheel.mouse_wheel_y = -1.0f;
+    game.tick(1.0f / 60.0f, wheel, 1280.0f, 720.0f);
+    CHECK_TRUE(game.sdk.menu.scroll_offset() > scroll_before_wheel);
+
+    // 4. Full INI roundtrip of all Post-FX fields + to_postfx_config()
+    game.sdk.menu.settings().ssgi_bounce_saturation = 1.45f;
+    game.sdk.menu.settings().fog_anisotropy_g       = 0.77f;
+    game.sdk.menu.settings().bloom_threshold        = 1.10f;
+    game.sdk.menu.settings().dlaa_rcas_sharpness    = 0.60f;
+    game.sdk.menu.settings().auto_2d_depth_bypass   = false;
+
+    const std::string ini_text = NativeMenuKit::serialize_ini(game.sdk.menu.settings(), game.sdk.input);
+    CHECK_TRUE(ini_text.find("[PostFX]") != std::string::npos);
+
+    PortSettings rt_settings{};
+    PcInputKit   rt_input{};
+    CHECK_TRUE(NativeMenuKit::deserialize_ini(ini_text, rt_settings, rt_input));
+    CHECK_EQ(rt_settings.postfx_preset, PostFxPreset::Custom);
+    CHECK_TRUE(rt_settings.gtao_enabled && rt_settings.ssgi_enabled && rt_settings.pcss_enabled &&
+               rt_settings.volumetric_fog_enabled && rt_settings.bloom_enabled && rt_settings.dlaa_enabled);
+    CHECK_TRUE(std::fabs(rt_settings.gtao_intensity - game.sdk.menu.settings().gtao_intensity) < 1e-3f);
+    CHECK_TRUE(std::fabs(rt_settings.ssgi_bounce_saturation - 1.45f) < 1e-3f);
+    CHECK_TRUE(std::fabs(rt_settings.fog_anisotropy_g - 0.77f) < 1e-3f);
+    CHECK_TRUE(std::fabs(rt_settings.bloom_threshold - 1.10f) < 1e-3f);
+    CHECK_TRUE(std::fabs(rt_settings.dlaa_rcas_sharpness - 0.60f) < 1e-3f);
+    CHECK_TRUE(!rt_settings.auto_2d_depth_bypass);
+
+    const PostFxConfig rt_cfg = rt_settings.to_postfx_config();
+    CHECK_EQ(rt_cfg.preset, PostFxPreset::Custom);
+    CHECK_TRUE(rt_cfg.any_active() && rt_cfg.needs_depth_passes());
+    CHECK_TRUE(!rt_cfg.auto_2d_depth_bypass);
+
+    // 4B. Verify NativeMenuKit::sync_to_host_cli forwards postfx_preset
+    ps2::host::HostCliOptions synced_cli{};
+    NativeMenuKit::sync_to_host_cli(rt_settings, synced_cli);
+    CHECK_EQ(synced_cli.postfx_preset, PostFxPreset::Custom);
+    PortSettings ultra_s{};
+    ultra_s.apply_postfx_preset(PostFxPreset::UltraNextGen);
+    NativeMenuKit::sync_to_host_cli(ultra_s, synced_cli);
+    CHECK_EQ(synced_cli.postfx_preset, PostFxPreset::UltraNextGen);
+
+    // 5. Order-independent [PostFX] INI loading (preset= AFTER overrides must not clobber them,
+    //    and preset=Custom must not leak stale fields from a prior PortSettings)
+    const std::string reordered_ini =
+        "[PostFX]\n"
+        "gtao_intensity=1.75\n"
+        "fog_density=0.42\n"
+        "bloom_threshold=3.50\n"
+        "preset=DungeonAtmospheric\n";
+    PortSettings reord_s{};
+    PcInputKit   reord_i{};
+    CHECK_TRUE(NativeMenuKit::deserialize_ini(reordered_ini, reord_s, reord_i));
+    CHECK_EQ(reord_s.postfx_preset, PostFxPreset::DungeonAtmospheric);
+    CHECK_TRUE(reord_s.gtao_enabled && reord_s.volumetric_fog_enabled);
+    CHECK_TRUE(std::fabs(reord_s.gtao_intensity - 1.75f) < 1e-3f);
+    CHECK_TRUE(std::fabs(reord_s.fog_density - 0.42f) < 1e-3f);
+    CHECK_TRUE(std::fabs(reord_s.bloom_threshold - 3.50f) < 1e-3f);
+
+    const std::string partial_custom_ini =
+        "[PostFX]\n"
+        "preset=Custom\n"
+        "bloom_enabled=1\n";
+    PortSettings custom_s{};
+    custom_s.apply_postfx_preset(PostFxPreset::UltraNextGen); // Pre-populated stale state
+    CHECK_TRUE(NativeMenuKit::deserialize_ini(partial_custom_ini, custom_s, reord_i));
+    CHECK_EQ(custom_s.postfx_preset, PostFxPreset::Custom);
+    CHECK_TRUE(custom_s.bloom_enabled);
+    CHECK_TRUE(!custom_s.gtao_enabled && !custom_s.ssgi_enabled && !custom_s.volumetric_fog_enabled);
+
+    std::cout << "[INFO] Test 5B passed: PostFxProfile Presets, Graphics Scroll, Custom-Switch & INI Roundtrip\n";
+}
+
+// ============================================================================
 // Test 6: Headless VkGsRenderer + VkFrameGraph UI_2D Rendering Showcase
 // ============================================================================
 void test_headless_vk_gs_renderer_ui2d_showcase() {
@@ -723,15 +918,107 @@ void test_headless_vk_gs_renderer_ui2d_showcase() {
     VkImage     scene_img = VK_NULL_HANDLE;
     VkImageView scene_iv  = VK_NULL_HANDLE;
     uint32_t    sw = 0u, sh = 0u;
+    PresentDepthInfo clear_depth{};
+    CHECK_TRUE(gs.prepare_present_frame_ex(0u, 10u, 0x00u, 640u, 360u, scene_img, scene_iv, sw, sh, &clear_depth));
+    CHECK_TRUE(!clear_depth.valid); // Color-only clear without Z-writes must not export stale depth
+
+    // 1B. Render 3D triangle with Z-write (ZTST=GEQUAL -> reversed_z=true), plus a trailing
+    //     ZTST=ALWAYS sprite in the same frame — reversed_z must remain true!
+    CHECK_TRUE(gs.select_framebuffer(0u, 10u, 0x00u, 3000u, 640u, 360u, 0x31u));
+    CHECK_TRUE(gs.clear_active_framebuffer(0xFF883C18u));
+    GsContextRegs z_regs{};
+    z_regs.zte_enabled = true;
+    z_regs.ztst        = 2u; // GEQUAL -> Reverse-Z
+    z_regs.zmsk        = false;
+    GsVertexHighRes zv0{{180.0f, 80.0f}, 8000000.0f, 1.0f, {0.0f, 0.0f}, 0x803060C0u, 0u};
+    GsVertexHighRes zv1{{460.0f, 80.0f}, 8000000.0f, 1.0f, {1.0f, 0.0f}, 0x803060C0u, 0u};
+    GsVertexHighRes zv2{{320.0f, 280.0f}, 6000000.0f, 1.0f, {0.5f, 1.0f}, 0x803060C0u, 0u};
+    gs.submit_triangle(z_regs, zv0, zv1, zv2, 0.0f, 0.0f);
+    GsContextRegs overlay_regs{};
+    overlay_regs.zte_enabled = false;
+    overlay_regs.ztst        = 1u; // ALWAYS
+    overlay_regs.zmsk        = false;
+    GsVertexHighRes ov0{{10.0f, 10.0f}, 100.0f, 1.0f, {0.0f, 0.0f}, 0x80FFFFFFu, 0u};
+    GsVertexHighRes ov1{{30.0f, 30.0f}, 100.0f, 1.0f, {1.0f, 1.0f}, 0x80FFFFFFu, 0u};
+    gs.submit_sprite(overlay_regs, ov0, ov1, 0.0f, 0.0f);
+    PresentDepthInfo rev_depth{};
+    CHECK_TRUE(gs.prepare_present_frame_ex(0u, 10u, 0x00u, 640u, 360u, scene_img, scene_iv, sw, sh, &rev_depth));
+    CHECK_TRUE(rev_depth.valid);
+    CHECK_TRUE(rev_depth.reversed_z);
+    CHECK_TRUE(rev_depth.depth_img != VK_NULL_HANDLE && rev_depth.depth_view != VK_NULL_HANDLE);
+    CHECK_EQ(rev_depth.width, sw);
+    CHECK_EQ(rev_depth.height, sh);
+    CHECK_EQ(rev_depth.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // 1B2. Next frame on same FBP with ONLY ZMSK=1 2D sprite (no host clear) must NOT export stale depth
+    GsContextRegs noz_regs{};
+    noz_regs.zte_enabled = false;
+    noz_regs.zmsk        = true;
+    gs.submit_sprite(noz_regs, ov0, ov1, 0.0f, 0.0f);
+    PresentDepthInfo stale_depth{};
+    CHECK_TRUE(gs.prepare_present_frame_ex(0u, 10u, 0x00u, 640u, 360u, scene_img, scene_iv, sw, sh, &stale_depth));
+    CHECK_TRUE(!stale_depth.valid);
+
+    // 1C. Normal-Z only (ZTST=ALWAYS) + extent mismatch depth blit (VK_FILTER_NEAREST) with 0 validation errors
+    z_regs.ztst = 1u; // ALWAYS -> reversed_z = false
+    gs.submit_triangle(z_regs, zv0, zv1, zv2, 0.0f, 0.0f);
+    VkImage     scaled_img = VK_NULL_HANDLE;
+    VkImageView scaled_iv  = VK_NULL_HANDLE;
+    uint32_t    bsw = 0u, bsh = 0u;
+    PresentDepthInfo norm_depth{};
+    CHECK_TRUE(gs.prepare_present_frame_ex(0u, 10u, 0x00u, 704u, 400u, scaled_img, scaled_iv, bsw, bsh, &norm_depth));
+    CHECK_TRUE(norm_depth.valid);
+    CHECK_TRUE(!norm_depth.reversed_z);
+    CHECK_EQ(norm_depth.width, 704u);
+    CHECK_EQ(norm_depth.height, 400u);
+    CHECK_EQ(norm_depth.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // 1D. Mixed Fast-Path + ROV depth write -> ROV->D32 sync + export with 0 validation errors
+    if (gs.supports_fragment_interlock()) {
+        CHECK_TRUE(gs.select_framebuffer(0u, 10u, 0x00u, 3000u, 640u, 360u, 0x31u));
+        CHECK_TRUE(gs.clear_active_framebuffer(0xFF883C18u));
+        z_regs.ztst = 2u;
+        gs.submit_triangle(z_regs, zv0, zv1, zv2, 0.0f, 0.0f); // Fast-Path Z write
+        gs.set_fast_rop_enabled(false);
+        gs.submit_triangle(z_regs, zv0, zv1, zv2, 0.0f, 0.0f); // ROV Z write (sets fast_depth_dirty)
+        gs.set_fast_rop_enabled(true);
+        PresentDepthInfo rov_depth{};
+        CHECK_TRUE(gs.prepare_present_frame_ex(0u, 10u, 0x00u, 640u, 360u, scene_img, scene_iv, sw, sh, &rov_depth));
+        CHECK_TRUE(rov_depth.valid);
+        CHECK_TRUE(rov_depth.reversed_z);
+        CHECK_EQ(rov_depth.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(gs.validation_error_count(), 0u);
+    }
+
+    // Re-present pure blue 640x360 scene for UI_2D wing check below
+    CHECK_TRUE(gs.select_framebuffer(0u, 10u, 0x00u, 3000u, 640u, 360u, 0x31u));
+    CHECK_TRUE(gs.clear_active_framebuffer(0xFF883C18u));
     CHECK_TRUE(gs.prepare_present_frame(0u, 10u, 0x00u, 640u, 360u, scene_img, scene_iv, sw, sh));
 
-    // 2. Render NativeMenuKit + PT-BR VWF accented overlay + CursorKit onto UI_2D FB (blocks 4000..8999)
-    //    (Never call begin_batch() after clear_active_framebuffer()!)
+    // 2. Render scrolled NativeMenuKit (Post-FX rows 9..17 + DungeonAtmospheric preset + scrollbar)
+    //    + PT-BR VWF accented overlay + CursorKit onto UI_2D FB (blocks 4000..8999)
+    sdk.menu.settings().apply_postfx_preset(PostFxPreset::DungeonAtmospheric);
+    NativeMenuKit::sync_to_frame_graph(sdk.menu.settings(), fg);
+    CHECK_EQ(fg.postfx_config().preset, PostFxPreset::DungeonAtmospheric);
+    CHECK_TRUE(fg.postfx_config().gtao_enabled && fg.postfx_config().volumetric_fog_enabled);
+    sdk.menu.settings().apply_postfx_preset(PostFxPreset::Off);
+    NativeMenuKit::sync_to_frame_graph(sdk.menu.settings(), fg);
+    CHECK_EQ(fg.postfx_config().preset, PostFxPreset::Off);
+    sdk.menu.settings().apply_postfx_preset(PostFxPreset::DungeonAtmospheric);
+    auto backend = drawer.make_backend(&sdk.input);
+    for (int step = 0; step < 11; ++step) {
+        HostInputFrame dn{};
+        dn.set_key(KeyCode::S, true);
+        sdk.menu.update(1.0f / 60.0f, dn, 1280.0f, 720.0f, sdk.input, sdk.prompt_icons, sdk.cursor, backend);
+        HostInputFrame up{};
+        sdk.menu.update(1.0f / 60.0f, up, 1280.0f, 720.0f, sdk.input, sdk.prompt_icons, sdk.cursor, backend);
+    }
+    CHECK_TRUE(sdk.menu.scroll_offset() >= 3u);
+
     HostInputFrame ui_f{};
     ui_f.mouse_x  = 640.0f;
     ui_f.mouse_y  = 220.0f;
     ui_f.mouse_dx = 12.0f;
-    auto backend  = drawer.make_backend(&sdk.input);
     sdk.menu.update(1.0f / 60.0f, ui_f, 1280.0f, 720.0f, sdk.input, sdk.prompt_icons, sdk.cursor, backend);
 
     CHECK_TRUE(gs.select_framebuffer(4000u, 10u, 0x00u, 3000u, 640u, 448u, 0x31u));
@@ -768,6 +1055,21 @@ void test_headless_vk_gs_renderer_ui2d_showcase() {
     CHECK_TRUE(bright_ui_px > 200u);
     CHECK_EQ(gs.validation_error_count(), 0u);
 
+    if (const char* qa_dir = std::getenv("PS2_SDK_QA_DUMP_DIR"); qa_dir != nullptr && qa_dir[0] != '\0') {
+        QaDumper    dumper;
+        QaDumpConfig qcfg{};
+        qcfg.dump_dir          = qa_dir;
+        qcfg.project_id        = "ps2recomp_next";
+        qcfg.scene_id          = "phase8a_graphics_menu_scrolled";
+        qcfg.scene_static      = true;
+        qcfg.frame_graph_order = fg.pass_order();
+        std::string qerr;
+        CHECK_TRUE(dumper.begin_dump(qcfg, qerr));
+        CHECK_TRUE(fg.dump_frame_to_qa(dumper, 0u, 1.0f, nullptr, 0u, 0u, nullptr, qerr));
+        std::string mpath;
+        CHECK_TRUE(dumper.write_manifest(mpath, qerr));
+    }
+
     fg.shutdown();
     gs.shutdown();
     std::cout << "[INFO] Test 6 passed: Headless VkGsRenderer + VkFrameGraph UI_2D Showcase ("
@@ -785,10 +1087,11 @@ int main() {
     test_prompt_icons_and_cursor_kit();
     test_l10n_overlay_jsonl_and_vwf();
     test_native_menu_kit_6tab_mouse_ini_and_sync();
+    test_postfx_profile_menu_scroll_and_ini_roundtrip();
     test_headless_vk_gs_renderer_ui2d_showcase();
 
     if (g_failures == 0) {
-        std::cout << "[PASS] ps2_port_sdk_tests (6/6 tests passed)\n";
+        std::cout << "[PASS] ps2_port_sdk_tests (7/7 tests passed)\n";
         return 0;
     }
     std::cerr << "[FAIL] ps2_port_sdk_tests (" << g_failures << " failure(s))\n";

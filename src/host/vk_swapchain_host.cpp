@@ -1013,6 +1013,11 @@ bool VkSwapchainPresenter::present_frame(VkImage       src_img,
 
 bool VkSwapchainPresenter::present_frame_graph(const VkFrameGraph& fg, bool& out_needs_recreate) {
     if (!fg.is_initialized()) return false;
+    if (info_.active_hdr != HdrOutputMode::Sdr) {
+        if (!fg.ensure_final_hdr_ready()) return false;
+    } else {
+        if (!fg.ensure_final_sdr_ready()) return false;
+    }
     const VkImage src = (info_.active_hdr != HdrOutputMode::Sdr) ? fg.final_hdr_image() : fg.final_sdr_image();
     return present_frame(src, fg.width(), fg.height(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out_needs_recreate);
 }

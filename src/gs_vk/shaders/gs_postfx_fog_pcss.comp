@@ -1,0 +1,413 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_GiAoRaw;
+layout(set = 0, binding = 1) uniform sampler2D u_GiAoHistory;
+layout(set = 0, binding = 2) uniform sampler2D u_HalfLinearDepth;
+layout(set = 0, binding = 3) uniform sampler2D u_HalfNormal;
+layout(set = 0, binding = 4) uniform sampler2D u_MvField;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_GiAoDenoisedOut;
+layout(set = 0, binding = 6, r16f)    writeonly uniform image2D u_PcssShadowOut;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_VolFogOut;
+
+layout(push_constant) uniform FogPcssPC {
+    uint  half_w;
+    uint  half_h;
+    uint  mv_w;
+    uint  mv_h;
+    uint  flags; // bit0=denoise_giao, bit1=pcss, bit2=fog, bit3=reversed_z, bit4=auto_2d_bypass, bit5=has_history, bit6=has_mv
+    float depth_near;
+    float depth_far;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
+    float pcss_intensity;
+    float pcss_light_size;
+    float pcss_max_radius;
+    float light_dir_x;
+    float light_dir_y;
+    float light_dir_z;
+    float fog_density;
+    float fog_height_falloff;
+    float fog_anisotropy_g;
+    float fog_shaft_intensity;
+    float fog_color_r;
+    float fog_color_g;
+    float fog_color_b;
+    float temporal_weight;
+} pc;
+
+const float kTwoPi       = 6.28318530718;
+const float kGoldenAngle = 2.39996322973;
+
+const uint kFlagDenoiseGiAo  = 1u;
+const uint kFlagPcss         = 2u;
+const uint kFlagFog          = 4u;
+const uint kFlagAuto2dBypass = 16u;
+const uint kFlagHasHistory   = 32u;
+const uint kFlagHasMv        = 64u;
+
+float sanitize_f(float v, float fallback) {
+    return (isnan(v) || isinf(v)) ? fallback : v;
+}
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec4 sanitize_vec4(vec4 v) {
+    bvec4 bad = bvec4(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z),
+                      isnan(v.w) || isinf(v.w));
+    return mix(v, vec4(0.0, 0.0, 0.0, 1.0), bad);
+}
+
+float ign_temporal(vec2 p, uint frame) {
+    vec2 q = p + 5.588238 * float(frame & 63u);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 reconstruct_view_pos(vec2 uv, float z_view) {
+    float vx = (uv.x * 2.0 - 1.0) * pc.tan_half_fov_x * z_view;
+    float vy = (1.0 - uv.y * 2.0) * pc.tan_half_fov_y * z_view;
+    return vec3(vx, vy, -z_view);
+}
+
+vec2 project_view_to_uv(vec3 p_vs) {
+    float z = max(-p_vs.z, max(pc.depth_near, 0.01));
+    return vec2(
+        0.5 + 0.5 * (p_vs.x / max(pc.tan_half_fov_x * z, 1e-4)),
+        0.5 - 0.5 * (p_vs.y / max(pc.tan_half_fov_y * z, 1e-4))
+    );
+}
+
+float fetch_linear_z(ivec2 hpx) {
+    ivec2 c = clamp(hpx, ivec2(0), ivec2(int(pc.half_w) - 1, int(pc.half_h) - 1));
+    return max(sanitize_f(texelFetch(u_HalfLinearDepth, c, 0).r, pc.depth_far), pc.depth_near);
+}
+
+// Henyey-Greenstein phase ratio relative to isotropic 1/(4*pi)
+float henyey_greenstein_ratio(float cos_theta, float g) {
+    float gc    = clamp(g, -0.85, 0.92);
+    float g2    = gc * gc;
+    float denom = max(1.0 + g2 - 2.0 * gc * cos_theta, 0.04);
+    return clamp((1.0 - g2) / (denom * sqrt(denom)), 0.15, 6.0);
+}
+
+float median9(float v[9]) {
+    for (int i = 1; i < 9; ++i) {
+        float key = v[i];
+        int   j   = i - 1;
+        while (j >= 0 && v[j] > key) {
+            v[j + 1] = v[j];
+            --j;
+        }
+        v[j + 1] = key;
+    }
+    return v[4];
+}
+
+// 3x3 median texelFetch over 8x8-block u_MvField (prevents linear blending of discontinuous block edges)
+vec4 fetch_mv_median3x3(ivec2 full_px) {
+    ivec2 blk   = full_px / 8;
+    int   max_x = max(int(pc.mv_w) - 1, 0);
+    int   max_y = max(int(pc.mv_h) - 1, 0);
+    float mx[9];
+    float my[9];
+    float msad[9];
+    float mconf[9];
+    int   k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cblk = ivec2(clamp(blk.x + dx, 0, max_x), clamp(blk.y + dy, 0, max_y));
+            vec4  m    = texelFetch(u_MvField, cblk, 0);
+            mx[k]      = sanitize_f(m.x, 0.0);
+            my[k]      = sanitize_f(m.y, 0.0);
+            msad[k]    = sanitize_f(m.z, 0.0);
+            mconf[k]   = clamp(sanitize_f(m.w, 1.0), 0.0, 1.0);
+            ++k;
+        }
+    }
+    return vec4(median9(mx), median9(my), median9(msad), median9(mconf));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.half_w) || px.y >= int(pc.half_h)) {
+        return;
+    }
+
+    vec2  half_dims     = vec2(max(float(pc.half_w), 1.0), max(float(pc.half_h), 1.0));
+    vec2  inv_half_dims = vec2(1.0) / half_dims;
+    vec2  uv            = (vec2(px) + vec2(0.5)) * inv_half_dims;
+
+    float z_c           = fetch_linear_z(px);
+    vec4  n_pack        = texelFetch(u_HalfNormal, px, 0);
+    vec3  n_c           = sanitize_vec3(n_pack.xyz);
+    float n_len         = length(n_c);
+    n_c                 = (n_len > 1e-4) ? (n_c / n_len) : vec3(0.0, 0.0, 1.0);
+    bool  flat_2d       = ((pc.flags & kFlagAuto2dBypass) != 0u) && (n_pack.w > 0.5);
+    bool  is_sky        = (z_c >= pc.depth_far * 0.995);
+
+    // =========================================================================
+    // 1. 5x5 Depth/Normal Joint Bilateral Spatial + mv_field Temporal Denoiser
+    // =========================================================================
+    if (flat_2d || is_sky || ((pc.flags & kFlagDenoiseGiAo) == 0u)) {
+        vec4 pass_v = (flat_2d || is_sky) ? vec4(0.0, 0.0, 0.0, 1.0)
+                                          : sanitize_vec4(texelFetch(u_GiAoRaw, px, 0));
+        imageStore(u_GiAoDenoisedOut, px, vec4(max(pass_v.rgb, vec3(0.0)), clamp(pass_v.a, 0.0, 1.0)));
+    } else {
+        vec4  raw_c   = sanitize_vec4(texelFetch(u_GiAoRaw, px, 0));
+        vec4  sum_v   = raw_c;
+        float sum_w   = 1.0;
+        vec4  nb_min  = raw_c;
+        vec4  nb_max  = raw_c;
+
+        float inv_z_sigma = 1.0 / max(0.045 * z_c, 0.025);
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 spx = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(pc.half_w) - 1, int(pc.half_h) - 1));
+                vec4  ns  = texelFetch(u_HalfNormal, spx, 0);
+                if (ns.w > 0.5) continue;
+
+                float zs  = fetch_linear_z(spx);
+                if (zs >= pc.depth_far * 0.995) continue;
+                vec4  vs  = sanitize_vec4(texelFetch(u_GiAoRaw, spx, 0));
+
+                float r2  = float(dx * dx + dy * dy);
+                float ws  = exp(-r2 * (1.0 / 5.12));
+                float wz  = exp(-abs(zs - z_c) * inv_z_sigma);
+                float wn  = pow(max(dot(sanitize_vec3(ns.xyz), n_c), 0.0), 8.0);
+                float w   = ws * wz * wn;
+
+                sum_v += vs * w;
+                sum_w += w;
+
+                if (abs(dx) <= 1 && abs(dy) <= 1 && wz > 0.25) {
+                    nb_min = min(nb_min, vs);
+                    nb_max = max(nb_max, vs);
+                }
+            }
+        }
+
+        vec4 spatial = sum_v / max(sum_w, 1e-5);
+        vec4 denoised = spatial;
+
+        if ((pc.flags & kFlagHasHistory) != 0u && pc.temporal_weight > 1e-3) {
+            vec2  mv_uv   = vec2(0.0);
+            float mv_sad  = 0.0;
+            float mv_conf = 1.0;
+            if ((pc.flags & kFlagHasMv) != 0u && pc.mv_w > 0u && pc.mv_h > 0u) {
+                vec4 mv = fetch_mv_median3x3(px * 2);
+                // mv.xy is displacement in full-res pixels (curr_pos - prev_pos = +mv)
+                vec2 full_dims = max(half_dims * 2.0, vec2(1.0));
+                mv_uv   = mv.xy / full_dims;
+                mv_sad  = mv.z;
+                mv_conf = mv.w;
+            }
+
+            vec2 half_uv_min = 0.5 * inv_half_dims;
+            vec2 half_uv_max = vec2(1.0) - half_uv_min;
+            vec2 prev_uv     = uv - mv_uv;
+            if (mv_sad < 0.25 &&
+                prev_uv.x >= half_uv_min.x && prev_uv.x <= half_uv_max.x &&
+                prev_uv.y >= half_uv_min.y && prev_uv.y <= half_uv_max.y) {
+                vec4 hist_raw = (dot(mv_uv, mv_uv) < 1e-10)
+                                    ? texelFetch(u_GiAoHistory, px, 0)
+                                    : textureLod(u_GiAoHistory, prev_uv, 0.0);
+                vec4 hist = sanitize_vec4(hist_raw);
+                // Neighborhood AABB clamp eliminates trailing AO/GI ghosting on moving objects
+                // while containing `spatial` so static pixels converge in 1 frame with zero creep
+                vec4 pad          = vec4(0.04, 0.04, 0.04, 0.05);
+                vec4 clamp_min    = min(max(nb_min - pad, vec4(0.0)), spatial);
+                vec4 clamp_max    = max(nb_max + pad, spatial);
+                vec4 hist_clamped = clamp(hist, clamp_min, clamp_max);
+                float alpha = clamp(pc.temporal_weight * mv_conf, 0.0, 0.92);
+                denoised = mix(spatial, hist_clamped, alpha);
+            }
+        }
+
+        imageStore(u_GiAoDenoisedOut, px, vec4(max(denoised.rgb, vec3(0.0)), clamp(denoised.a, 0.0, 1.0)));
+    }
+
+    vec3  p_c       = reconstruct_view_pos(uv, z_c);
+    vec3  light_raw = vec3(pc.light_dir_x, pc.light_dir_y, pc.light_dir_z);
+    float light_len = length(light_raw);
+    vec3  light_dir = (light_len > 1e-4) ? (light_raw / light_len) : normalize(vec3(0.42, 0.82, 0.39));
+
+    // PCSS and Volumetric Fog have no dedicated temporal accumulation buffer;
+    // keep spatial IGN deterministic (phase 0) to prevent 60 Hz temporal stipple flicker.
+    float noise_a      = ign_temporal(vec2(px), 0u);
+    float noise_b      = ign_temporal(vec2(px) + vec2(23.0, 11.0), 0u);
+
+    // =========================================================================
+    // 2. Screen-Space PCSS Contact-Hardening Soft Shadows
+    //    8-tap Blocker Search -> Penumbra Ratio -> 12-tap Rotated Vogel PCF
+    //    Applies cast occlusion strictly from ray-marched blockers (never darkens unoccluded backfaces)
+    // =========================================================================
+    float shadow_vis = 1.0;
+    if ((pc.flags & kFlagPcss) != 0u && !flat_2d && !is_sky && pc.pcss_intensity > 1e-4) {
+        float ndotl = dot(n_c, light_dir);
+        if (ndotl > 0.0) {
+            float march_world = clamp(z_c * 0.35, 0.4, 16.0);
+            vec3  end_vs      = p_c + light_dir * march_world;
+            if (-end_vs.z < pc.depth_near) {
+                float tc = (p_c.z + pc.depth_near) / min(-light_dir.z, -1e-4);
+                end_vs   = p_c + light_dir * clamp(tc, 0.05, march_world);
+            }
+            vec2  end_uv      = project_view_to_uv(end_vs);
+            float end_z       = max(-end_vs.z, pc.depth_near);
+            vec2  ray_duv     = end_uv - uv;
+            float ray_px_len  = length(ray_duv * half_dims);
+            float max_search  = clamp(pc.pcss_max_radius * 2.5, 4.0, 48.0);
+            if (ray_px_len > max_search) {
+                float sc = max_search / max(ray_px_len, 1e-4);
+                ray_duv *= sc;
+                // Perspective-correct 1/z endpoint interpolation after screen-length clamp
+                float inv_z_clipped = mix(1.0 / max(z_c, 0.01), 1.0 / max(end_z, 0.01), sc);
+                end_z = 1.0 / max(inv_z_clipped, 1e-5);
+            }
+            float eff_march_world = max(length(reconstruct_view_pos(uv + ray_duv, end_z) - p_c), 1e-4);
+            vec2  perp_duv    = vec2(-ray_duv.y, ray_duv.x);
+            float bias        = max(0.015 * z_c, 0.012);
+            float thickness   = max(0.14 * z_c, 0.25);
+
+            // Stage 2A: 8-tap Blocker Search
+            float blocker_dist_sum = 0.0;
+            float blocker_count    = 0.0;
+            float rot0             = noise_a * kTwoPi;
+            vec2  uv_min           = 0.5 * inv_half_dims;
+            vec2  uv_max           = vec2(1.0) - uv_min;
+
+            for (int i = 0; i < 8; ++i) {
+                float t       = (float(i) + 0.2 + 0.8 * noise_b) / 8.0;
+                float angle   = float(i) * kGoldenAngle + rot0;
+                float spread  = (float(i) + 0.5) / 8.0 * pc.pcss_light_size * 0.65;
+                vec2  suv     = uv + ray_duv * t + perp_duv * (sin(angle) * spread);
+                if (suv.x < uv_min.x || suv.x > uv_max.x || suv.y < uv_min.y || suv.y > uv_max.y) {
+                    continue;
+                }
+                float z_s     = fetch_linear_z(ivec2(suv * half_dims));
+                float inv_zr  = mix(1.0 / max(z_c, 0.01), 1.0 / max(end_z, 0.01), t);
+                float z_ray   = 1.0 / max(inv_zr, 1e-5);
+                float dz      = z_ray - z_s;
+                if (dz > bias && dz < thickness) {
+                    blocker_dist_sum += t * eff_march_world;
+                    blocker_count    += 1.0;
+                }
+            }
+
+            if (blocker_count > 0.5) {
+                // Stage 2B: Contact-Hardening Penumbra Ratio
+                float avg_blocker_dist = blocker_dist_sum / blocker_count;
+                float penumbra_ratio   = clamp((avg_blocker_dist / max(z_c, pc.depth_near)) * pc.pcss_light_size * 10.0,
+                                               0.08, 1.0);
+                float filter_rad_px    = clamp(penumbra_ratio * pc.pcss_max_radius, 1.0, max(pc.pcss_max_radius, 1.0));
+
+                // Stage 2C: 12-tap Rotated Vogel-Disk PCF with Thickness Guard
+                float lit_sum  = 0.0;
+                float t_ref    = clamp(avg_blocker_dist / eff_march_world, 0.12, 0.92);
+                vec2  base_uv  = uv + ray_duv * t_ref;
+                float inv_zref = mix(1.0 / max(z_c, 0.01), 1.0 / max(end_z, 0.01), t_ref);
+                float z_ref    = 1.0 / max(inv_zref, 1e-5);
+
+                for (int k = 0; k < 12; ++k) {
+                    float r_frac  = sqrt((float(k) + 0.5) / 12.0);
+                    float theta   = float(k) * kGoldenAngle + rot0;
+                    vec2  disk_uv = vec2(cos(theta), sin(theta)) * (r_frac * filter_rad_px) * inv_half_dims;
+                    vec2  suv     = clamp(base_uv + disk_uv, uv_min, uv_max);
+                    float z_s     = fetch_linear_z(ivec2(suv * half_dims));
+                    float dz      = z_ref - z_s;
+                    float occ     = smoothstep(bias, bias * 2.5, dz) *
+                                    (1.0 - smoothstep(thickness * 0.65, thickness, dz));
+                    lit_sum      += (1.0 - occ);
+                }
+
+                float pcf_vis      = clamp(lit_sum * (1.0 / 12.0), 0.0, 1.0);
+                float grazing_fade = smoothstep(0.0, 0.18, ndotl);
+                shadow_vis         = mix(1.0, pcf_vis, clamp(pc.pcss_intensity, 0.0, 1.0) * grazing_fade);
+            }
+        }
+    }
+    imageStore(u_PcssShadowOut, px, vec4(clamp(sanitize_f(shadow_vis, 1.0), 0.0, 1.0), 0.0, 0.0, 0.0));
+
+    // =========================================================================
+    // 3. 12-Step IGN-Jittered Volumetric Fog & Light Shafts
+    //    Exponential Height Falloff + Beer-Lambert + Henyey-Greenstein + PCSS
+    // =========================================================================
+    if ((pc.flags & kFlagFog) == 0u || flat_2d || pc.fog_density <= 1e-5) {
+        imageStore(u_VolFogOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  ray_dir      = normalize(p_c);
+    float max_far      = max(pc.depth_far, pc.depth_near + 1.0);
+    float sky_cap      = min(max_far, 40.0);
+    float geom_cap     = min(max_far, 90.0);
+    float ray_len      = is_sky ? sky_cap : min(length(p_c), geom_cap);
+    float cos_theta    = dot(ray_dir, light_dir);
+    float phase_hg     = henyey_greenstein_ratio(cos_theta, pc.fog_anisotropy_g);
+    vec3  fog_color    = max(vec3(pc.fog_color_r, pc.fog_color_g, pc.fog_color_b), vec3(0.0));
+
+    const int kFogSteps = 12;
+    float transmittance = 1.0;
+    vec3  inscatter     = vec3(0.0);
+    float inv_steps     = 1.0 / float(kFogSteps);
+    vec2  fog_uv_min    = 0.5 * inv_half_dims;
+    vec2  fog_uv_max    = vec2(1.0) - fog_uv_min;
+
+    for (int s = 0; s < kFogSteps; ++s) {
+        // Quadratic step distribution concentrates samples nearer camera for smooth shafts
+        float f0    = float(s) * inv_steps;
+        float f1    = float(s + 1) * inv_steps;
+        float fj    = mix(f0, f1, noise_a);
+        float d0    = f0 * f0 * ray_len;
+        float d1    = f1 * f1 * ray_len;
+        float dm    = fj * fj * ray_len;
+        float ds    = max(d1 - d0, 1e-4);
+
+        vec3  p_m   = ray_dir * dm;
+        // Smooth C-infinity horizon-continuous height falloff (avoids hard curtain at uv.y = 0.5)
+        float h_rel = clamp(p_m.y * 0.18 + 0.65, -2.0, 12.0);
+        float h_pos = 0.5 * (h_rel + sqrt(h_rel * h_rel + 1.0));
+        float h_fac = exp(-h_pos * max(pc.fog_height_falloff, 0.0));
+        float sig_t = pc.fog_density * h_fac;
+        float stepT = exp(-sig_t * ds);
+
+        // PCSS-modulated volumetric light shaft occlusion probe (skip 12 depth fetches when shaft intensity == 0)
+        float scatter_gain = 1.0;
+        if (pc.fog_shaft_intensity > 1e-4) {
+            vec3  probe_vs = p_m + light_dir * clamp(dm * 0.22, 0.25, 6.0);
+            float shaft_v  = 1.0;
+            if (-probe_vs.z > pc.depth_near) {
+                vec2 puv = project_view_to_uv(probe_vs);
+                if (puv.x >= fog_uv_min.x && puv.x <= fog_uv_max.x &&
+                    puv.y >= fog_uv_min.y && puv.y <= fog_uv_max.y) {
+                    float z_probe_scene = fetch_linear_z(ivec2(puv * half_dims));
+                    float z_probe_ray   = -probe_vs.z;
+                    float occ_margin    = max(0.06 * z_probe_ray, 0.15);
+                    shaft_v = smoothstep(-occ_margin, occ_margin, z_probe_scene - z_probe_ray);
+                }
+            }
+            // Blend surface PCSS shadow visibility toward far end of the ray for contact consistency
+            float end_blend = is_sky ? 0.0 : smoothstep(0.6, 1.0, fj);
+            float eff_shaft = mix(shaft_v, shaft_v * shadow_vis, end_blend);
+
+            // Energy-conserving base ambient fog (1.0) + HG-modulated volumetric shaft boost
+            float phase_gain = phase_hg * 0.25;
+            scatter_gain     = 1.0 + clamp(pc.fog_shaft_intensity * eff_shaft * phase_gain, 0.0, 1.5);
+        }
+        vec3  step_scatter  = fog_color * scatter_gain * (1.0 - stepT);
+        inscatter          += transmittance * step_scatter;
+        transmittance      *= stepT;
+    }
+
+    vec4 fog_out = vec4(max(sanitize_vec3(inscatter), vec3(0.0)),
+                        clamp(sanitize_f(transmittance, 1.0), 0.0, 1.0));
+    imageStore(u_VolFogOut, px, fog_out);
+}

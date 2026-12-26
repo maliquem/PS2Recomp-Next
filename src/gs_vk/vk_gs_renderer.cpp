@@ -1058,8 +1058,14 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
     core_feats.samplerAnisotropy         = avail_core.samplerAnisotropy;
     core_feats.dualSrcBlend              = avail_core.dualSrcBlend;
     core_feats.textureCompressionBC      = avail_core.textureCompressionBC;
+    core_feats.shaderStorageImageExtendedFormats = avail_core.shaderStorageImageExtendedFormats;
     dual_src_blend_supported_            = (avail_core.dualSrcBlend == VK_TRUE);
     bc7_supported_                       = (avail_core.textureCompressionBC == VK_TRUE);
+    VkFormatProperties d32_fp{};
+    vkGetPhysicalDeviceFormatProperties(phys_dev_, VK_FORMAT_D32_SFLOAT, &d32_fp);
+    constexpr VkFormatFeatureFlags kDepthBlitFeats =
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    d32_blit_supported_ = (d32_fp.optimalTilingFeatures & kDepthBlitFeats) == kDepthBlitFeats;
     anisotropy_enabled_                  = (avail_core.samplerAnisotropy == VK_TRUE);
 
     float q_prio = 1.0f;
@@ -1177,6 +1183,19 @@ bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
     slot_rtt_fbp_.fill(UINT32_MAX);
     slot_hd_meta_.fill(SlotHdMeta{});
 
+    // Pre-reserve command-tape vectors once at init to eliminate steady-state frame reallocations
+    assembler_.vertices.reserve(65536u);
+    assembler_.indices.reserve(98304u);
+    states_.reserve(4096u);
+    preamble_ops_.reserve(256u);
+    body_ops_.reserve(1024u);
+    tape_cmds_.reserve(4096u);
+    body_copies_.reserve(256u);
+    body_kill_masks_.reserve(128u);
+    body_rtt_reads_.reserve(256u);
+    pre_img_barriers_.reserve(128u);
+    post_img_barriers_.reserve(128u);
+
     if (!bindless_.init(device_, anisotropy_enabled_, max_sampler_anisotropy_) ||
         !create_targets() || !init_pipeline_cache() || !create_pipelines()) {
         shutdown();
@@ -1251,9 +1270,10 @@ bool VkGsRenderer::create_targets() noexcept {
     ivci.format = VK_FORMAT_R32_UINT;
     if (vkCreateImageView(device_, &ivci, nullptr, &depth_view_r32ui_) != VK_SUCCESS) return false;
 
-    // Depth D32_SFLOAT para Fast-Path Hardware Early-Z (SAMPLED para sync D32->R32 em transicao Fast->ROV)
+    // Depth D32_SFLOAT para Fast-Path Hardware Early-Z (SAMPLED para sync D32->R32 e TRANSFER_SRC para depth export)
     ici.format = VK_FORMAT_D32_SFLOAT;
-    ici.usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (vkCreateImage(device_, &ici, nullptr, &fast_depth_img_) != VK_SUCCESS) return false;
     vkGetImageMemoryRequirements(device_, fast_depth_img_, &req);
     m_idx = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -1658,11 +1678,16 @@ void VkGsRenderer::destroy_hd_caches(bool destroy_present) noexcept {
 
     if (destroy_present) {
         for (auto& f : frames_) {
-            if (f.present_view != VK_NULL_HANDLE) { vkDestroyImageView(device_, f.present_view, nullptr); f.present_view = VK_NULL_HANDLE; }
-            if (f.present_img != VK_NULL_HANDLE)  { vkDestroyImage(device_, f.present_img, nullptr); f.present_img = VK_NULL_HANDLE; }
-            if (f.present_mem != VK_NULL_HANDLE)  { vkFreeMemory(device_, f.present_mem, nullptr); f.present_mem = VK_NULL_HANDLE; }
+            if (f.present_view != VK_NULL_HANDLE)       { vkDestroyImageView(device_, f.present_view, nullptr); f.present_view = VK_NULL_HANDLE; }
+            if (f.present_img != VK_NULL_HANDLE)        { vkDestroyImage(device_, f.present_img, nullptr); f.present_img = VK_NULL_HANDLE; }
+            if (f.present_mem != VK_NULL_HANDLE)        { vkFreeMemory(device_, f.present_mem, nullptr); f.present_mem = VK_NULL_HANDLE; }
             f.present_w = f.present_h = 0;
             f.present_init = false;
+            if (f.present_depth_view != VK_NULL_HANDLE) { vkDestroyImageView(device_, f.present_depth_view, nullptr); f.present_depth_view = VK_NULL_HANDLE; }
+            if (f.present_depth_img != VK_NULL_HANDLE)  { vkDestroyImage(device_, f.present_depth_img, nullptr); f.present_depth_img = VK_NULL_HANDLE; }
+            if (f.present_depth_mem != VK_NULL_HANDLE)  { vkFreeMemory(device_, f.present_depth_mem, nullptr); f.present_depth_mem = VK_NULL_HANDLE; }
+            f.present_depth_w = f.present_depth_h = 0;
+            f.present_depth_init = false;
         }
     }
 
@@ -2764,6 +2789,7 @@ void VkGsRenderer::emit_body_draw(
         op.interlock       = is_rov;
         op.writes_color    = access.writes_color;
         op.writes_z        = wz;
+        op.has_reversed_z_write = wz && (fds.depth_op == 2u || fds.depth_op == 3u);
         op.reads_dst_color = access.reads_dst_color;
         op.reads_dst_z     = access.reads_dst_z;
         op.reads_self_rtt  = access.reads_self_rtt;
@@ -2777,7 +2803,13 @@ void VkGsRenderer::emit_body_draw(
     } else {
         auto& prev = body_ops_.back();
         if (access.writes_color)    prev.writes_color    = true;
-        if (wz)                     prev.writes_z        = true;
+        if (wz) {
+            prev.writes_z      = true;
+            prev.fast.depth_op = fds.depth_op;
+            if (fds.depth_op == 2u || fds.depth_op == 3u) {
+                prev.has_reversed_z_write = true;
+            }
+        }
         if (access.reads_dst_color) prev.reads_dst_color = true;
         if (access.reads_dst_z)     prev.reads_dst_z     = true;
         if (access.reads_self_rtt)  prev.reads_self_rtt  = true;
@@ -3019,24 +3051,25 @@ void VkGsRenderer::prune_overwritten_body_ops() noexcept {
 
     if (live_count == body_ops_.size()) return;
 
-    std::vector<BodyOp> kept_ops;
-    kept_ops.reserve(live_count);
-    std::vector<VkDrawIndexedIndirectCommand> kept_cmds;
-    kept_cmds.reserve(tape_cmds_.size());
+    std::size_t write_op  = 0u;
+    std::size_t write_cmd = 0u;
     for (std::size_t i = 0u; i < body_ops_.size(); ++i) {
         if (!keep[i]) continue;
         BodyOp op = body_ops_[i];
         if (op.kind == BodyOp::Kind::Draw && op.cmd_count > 0u) {
-            const uint32_t new_first = static_cast<uint32_t>(kept_cmds.size());
-            kept_cmds.insert(kept_cmds.end(),
-                             tape_cmds_.begin() + static_cast<std::ptrdiff_t>(op.first_cmd),
-                             tape_cmds_.begin() + static_cast<std::ptrdiff_t>(op.first_cmd + op.cmd_count));
+            const uint32_t new_first = static_cast<uint32_t>(write_cmd);
+            if (write_cmd != op.first_cmd) {
+                std::memmove(tape_cmds_.data() + write_cmd,
+                             tape_cmds_.data() + op.first_cmd,
+                             static_cast<std::size_t>(op.cmd_count) * sizeof(VkDrawIndexedIndirectCommand));
+            }
+            write_cmd += op.cmd_count;
             op.first_cmd = new_first;
         }
-        kept_ops.push_back(op);
+        body_ops_[write_op++] = op;
     }
-    body_ops_.swap(kept_ops);
-    tape_cmds_.swap(kept_cmds);
+    body_ops_.resize(write_op);
+    tape_cmds_.resize(write_cmd);
 }
 
 void VkGsRenderer::begin_batch() noexcept {
@@ -3683,6 +3716,63 @@ bool VkGsRenderer::ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h)
     return true;
 }
 
+bool VkGsRenderer::ensure_present_depth_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept {
+    if (slot.present_depth_img != VK_NULL_HANDLE && slot.present_depth_w == w && slot.present_depth_h == h) {
+        return true;
+    }
+    if (slot.present_depth_img != VK_NULL_HANDLE) {
+        std::scoped_lock lk(queue_mutex_);
+        vkDeviceWaitIdle(device_);
+        if (slot.present_depth_view != VK_NULL_HANDLE) { vkDestroyImageView(device_, slot.present_depth_view, nullptr); slot.present_depth_view = VK_NULL_HANDLE; }
+        vkDestroyImage(device_, slot.present_depth_img, nullptr); slot.present_depth_img = VK_NULL_HANDLE;
+        if (slot.present_depth_mem != VK_NULL_HANDLE)  { vkFreeMemory(device_, slot.present_depth_mem, nullptr); slot.present_depth_mem = VK_NULL_HANDLE; }
+    }
+    slot.present_depth_init = false;
+
+    VkImageCreateInfo ici{};
+    ici.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType     = VK_IMAGE_TYPE_2D;
+    ici.format        = VK_FORMAT_D32_SFLOAT;
+    ici.extent        = {w, h, 1u};
+    ici.mipLevels     = 1u;
+    ici.arrayLayers   = 1u;
+    ici.samples       = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling        = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ici, nullptr, &slot.present_depth_img) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, slot.present_depth_img, &req);
+    const uint32_t m_idx = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (m_idx == UINT32_MAX) {
+        vkDestroyImage(device_, slot.present_depth_img, nullptr);
+        slot.present_depth_img = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, m_idx};
+    if (vkAllocateMemory(device_, &mai, nullptr, &slot.present_depth_mem) != VK_SUCCESS ||
+        vkBindImageMemory(device_, slot.present_depth_img, slot.present_depth_mem, 0) != VK_SUCCESS) {
+        if (slot.present_depth_mem != VK_NULL_HANDLE) { vkFreeMemory(device_, slot.present_depth_mem, nullptr); slot.present_depth_mem = VK_NULL_HANDLE; }
+        vkDestroyImage(device_, slot.present_depth_img, nullptr);
+        slot.present_depth_img = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, slot.present_depth_img,
+                               VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT, {},
+                               {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u}};
+    if (vkCreateImageView(device_, &ivci, nullptr, &slot.present_depth_view) != VK_SUCCESS) {
+        vkDestroyImage(device_, slot.present_depth_img, nullptr); slot.present_depth_img = VK_NULL_HANDLE;
+        vkFreeMemory(device_, slot.present_depth_mem, nullptr); slot.present_depth_mem = VK_NULL_HANDLE;
+        return false;
+    }
+    slot.present_depth_w = w;
+    slot.present_depth_h = h;
+    return true;
+}
+
 bool VkGsRenderer::ensure_frame_recording() noexcept {
     if (device_ == VK_NULL_HANDLE) return false;
     FrameSlot& slot = frames_[cur_frame_];
@@ -3757,6 +3847,7 @@ bool VkGsRenderer::select_framebuffer(
         if (!ensure_frame_recording()) return false;
         active_fb_->rtt_valid        = true;
         active_fb_->last_drawn_frame = frame_counter_;
+        active_fb_->last_zb_key      = active_zb_key_;
         return true;
     }
 
@@ -3953,7 +4044,8 @@ bool VkGsRenderer::select_framebuffer(
         if (vkCreateImageView(device_, &ivci, nullptr, &zb.depth_view_r32ui) != VK_SUCCESS) return false;
 
         ici.format = VK_FORMAT_D32_SFLOAT;
-        ici.usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         if (vkCreateImage(device_, &ici, nullptr, &zb.fast_depth_img) != VK_SUCCESS) return false;
         vkGetImageMemoryRequirements(device_, zb.fast_depth_img, &req);
         m_idx = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -4003,6 +4095,7 @@ bool VkGsRenderer::select_framebuffer(
     active_fb_hd_h_ = active_fb_->hd_height;
     active_fb_->rtt_valid        = true;
     active_fb_->last_drawn_frame = frame_counter_;
+    active_fb_->last_zb_key      = active_zb_key_;
     return true;
 }
 
@@ -4013,11 +4106,15 @@ bool VkGsRenderer::clear_active_framebuffer(uint32_t clear_rgba_u32) {
     BodyOp op{};
     op.kind       = BodyOp::Kind::ClearFb;
     op.fb_key     = active_fb_key_;
+    op.zb_key     = active_zb_key_;
     op.clear_rgba = clear_rgba_u32;
     body_ops_.push_back(op);
     ++active_fb_->write_gen;
     active_fb_->sampled_gen        = active_fb_->write_gen;
     active_fb_->cpu_needs_rtt_prep = false;
+    if (active_zb_key_ != UINT64_MAX) {
+        active_fb_->last_zb_key = active_zb_key_;
+    }
     invalidate_self_rtt_for(active_fb_key_);
     return true;
 }
@@ -4909,10 +5006,10 @@ void VkGsRenderer::submit_indexed(
     }
 
     FastDrawState fds{};
+    fds.depth_op = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
     if (!needs_interlock) {
         fds.depth_write = !regs.zmsk;
         fds.depth_test  = regs.zte_enabled ? true : !regs.zmsk;
-        fds.depth_op    = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
         fds.scissor_x   = regs.clamp_region[2];
         fds.scissor_y   = regs.clamp_region[3];
     }
@@ -5303,6 +5400,13 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
             vkCmdClearColorImage(cmd, fb.color_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &rng);
             ensure_color_layout(cmd, fb.color_img, fb.color_layout, VK_IMAGE_LAYOUT_GENERAL, true);
             fb.dirty_for_sample = false;
+            if (op.zb_key != UINT64_MAX) {
+                fb.last_zb_key = op.zb_key;
+            }
+            fb.depth_written        = false;
+            fb.saw_reversed_z_write = false;
+            fb.last_reversed_z      = true;
+            fb.presented_since_draw = false;
             continue;
         }
         if (op.kind == BodyOp::Kind::HdCopy) {
@@ -5596,7 +5700,26 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
         }
 
         if (fb != nullptr) {
+            if (fb->presented_since_draw) {
+                // First new draw after a present resets per-frame Z-write latches so subsequent
+                // 2D/FMV redraws without Z writes never export stale 3D depth.
+                fb->depth_written        = false;
+                fb->saw_reversed_z_write = false;
+                fb->presented_since_draw = false;
+            }
             fb->dirty_for_sample = true;
+            if (zb != nullptr && op.zb_key != UINT64_MAX) {
+                fb->last_zb_key = op.zb_key;
+                if (op.writes_z) {
+                    fb->depth_written      = true;
+                    zb->last_writer_fb_key = fb->key;
+                    zb->has_writer_fb      = true;
+                    if (op.has_reversed_z_write || op.fast.depth_op == 2u || op.fast.depth_op == 3u) {
+                        fb->saw_reversed_z_write = true;
+                    }
+                    fb->last_reversed_z = fb->saw_reversed_z_write;
+                }
+            }
         }
     }
 
@@ -5628,6 +5751,20 @@ bool VkGsRenderer::prepare_present_frame(
     VkImage& out_img, VkImageView& out_view,
     uint32_t& out_w, uint32_t& out_h)
 {
+    return prepare_present_frame_ex(disp_fbp, disp_fbw, disp_psm, disp_w_1x, disp_h_1x,
+                                    out_img, out_view, out_w, out_h, nullptr);
+}
+
+bool VkGsRenderer::prepare_present_frame_ex(
+    uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
+    uint32_t disp_w_1x, uint32_t disp_h_1x,
+    VkImage& out_img, VkImageView& out_view,
+    uint32_t& out_w, uint32_t& out_h,
+    PresentDepthInfo* out_depth)
+{
+    if (out_depth != nullptr) {
+        *out_depth = PresentDepthInfo{};
+    }
     if (device_ == VK_NULL_HANDLE) return false;
     if (!ensure_frame_recording()) return false;
     if (!flush_segment()) return false;
@@ -5645,6 +5782,92 @@ bool VkGsRenderer::prepare_present_frame(
     const uint32_t target_w = std::clamp(static_cast<uint32_t>(static_cast<float>(w1) * sc + 0.5f), 64u, 8192u);
     const uint32_t target_h = std::clamp(static_cast<uint32_t>(static_cast<float>(h1) * sc + 0.5f), 64u, 8192u);
     if (!ensure_present_image(slot, target_w, target_h)) return false;
+
+    // Optional Hardware 32-bit Depth Export (sync ROV->D32 before color blit if ROV wrote Z)
+    ZbufTarget* export_zb = nullptr;
+    if (out_depth != nullptr && disp_fb != nullptr && disp_fb->depth_written && disp_fb->last_zb_key != UINT64_MAX) {
+        if (auto zit = zb_cache_.find(disp_fb->last_zb_key);
+            zit != zb_cache_.end() && zit->second.fast_depth_img != VK_NULL_HANDLE &&
+            (!zit->second.has_writer_fb || zit->second.last_writer_fb_key == disp_fb->key)) {
+            export_zb = &zit->second;
+            // Note: in ZbufTarget, fast_depth_dirty + rov_dirty_rect indicates ROV wrote depth_img (R32_UINT)
+            // and fast_depth_img (D32_SFLOAT) must be synchronized via z_r32_to_d32_pipe_.
+            const bool need_rov_to_d32 =
+                export_zb->fast_depth_dirty && !export_zb->rov_dirty_rect.empty() &&
+                z_r32_to_d32_pipe_ != VK_NULL_HANDLE && export_zb->z_sync_set != VK_NULL_HANDLE &&
+                disp_fb->color_view_unorm != VK_NULL_HANDLE &&
+                export_zb->hd_width == disp_fb->hd_width && export_zb->hd_height == disp_fb->hd_height;
+            if (need_rov_to_d32) {
+                ensure_color_layout(slot.cmd_buf, disp_fb->color_img, disp_fb->color_layout,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true);
+                if (export_zb->fast_depth_layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+                    const VkPipelineStageFlags2 src_st =
+                        (export_zb->fast_depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL)
+                            ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+                            : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    cmd_image_barrier2(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                       src_st, 0,
+                                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                       export_zb->fast_depth_layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+                    export_zb->fast_depth_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                } else {
+                    cmd_image_barrier2(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+                }
+                cmd_image_barrier2(slot.cmd_buf, export_zb->depth_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+
+                const VkRect2D   full_area{{0, 0}, {export_zb->hd_width, export_zb->hd_height}};
+                const VkViewport vp{0.0f, 0.0f, static_cast<float>(export_zb->hd_width),
+                                    static_cast<float>(export_zb->hd_height), 0.0f, 1.0f};
+                VkRenderingAttachmentInfo color_att{};
+                color_att.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                color_att.imageView   = disp_fb->color_view_unorm;
+                color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                color_att.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_att.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+
+                VkRenderingAttachmentInfo depth_att{};
+                depth_att.sType                   = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                depth_att.imageView               = export_zb->fast_depth_view;
+                depth_att.imageLayout             = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                depth_att.loadOp                  = export_zb->fast_depth_needs_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth_att.storeOp                 = VK_ATTACHMENT_STORE_OP_STORE;
+                depth_att.clearValue.depthStencil = {0.0f, 0u};
+
+                VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, full_area, 1u, 0u, 1u, &color_att, &depth_att, nullptr};
+                vkCmdBeginRendering(slot.cmd_buf, &ri);
+                vkCmdSetViewport(slot.cmd_buf, 0u, 1u, &vp);
+                const uint32_t rx0 = std::min(export_zb->rov_dirty_rect.x0, export_zb->hd_width);
+                const uint32_t ry0 = std::min(export_zb->rov_dirty_rect.y0, export_zb->hd_height);
+                const uint32_t rx1 = std::min(export_zb->rov_dirty_rect.x1, export_zb->hd_width);
+                const uint32_t ry1 = std::min(export_zb->rov_dirty_rect.y1, export_zb->hd_height);
+                if (rx0 < rx1 && ry0 < ry1) {
+                    const VkRect2D dsc{{static_cast<int32_t>(rx0), static_cast<int32_t>(ry0)}, {rx1 - rx0, ry1 - ry0}};
+                    vkCmdSetScissor(slot.cmd_buf, 0u, 1u, &dsc);
+                    vkCmdBindPipeline(slot.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, z_r32_to_d32_pipe_);
+                    vkCmdBindDescriptorSets(slot.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, z_sync_pipe_layout_,
+                                            0u, 1u, &export_zb->z_sync_set, 0u, nullptr);
+                    vkCmdDraw(slot.cmd_buf, 3u, 1u, 0u, 0u);
+                }
+                vkCmdEndRendering(slot.cmd_buf);
+                export_zb->fast_depth_needs_clear = false;
+                export_zb->fast_depth_dirty       = false;
+                export_zb->rov_dirty_rect.reset();
+            } else if (export_zb->fast_depth_dirty) {
+                // ROV wrote depth but could not be synchronized into fast_depth_img; never export stale depth.
+                export_zb = nullptr;
+            }
+        }
+    }
 
     const VkImageLayout old_pl = slot.present_init ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     cmd_image_barrier2(slot.cmd_buf, slot.present_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -5727,6 +5950,87 @@ bool VkGsRenderer::prepare_present_frame(
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     slot.present_init = true;
 
+    bool exported_depth = false;
+    if (export_zb != nullptr && disp_fb != nullptr && export_zb->fast_depth_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        // Match color blit source crop exactly so depth and color remain pixel-aligned
+        const uint32_t d_src_w = std::min({disp_fb->hd_width, export_zb->hd_width, target_w});
+        const uint32_t d_src_h = std::min({disp_fb->hd_height, export_zb->hd_height, target_h});
+        const bool     exact_copy = (d_src_w == target_w && d_src_h == target_h);
+        if ((exact_copy || d32_blit_supported_) && ensure_present_depth_image(slot, target_w, target_h)) {
+            const VkImageLayout orig_zb_layout = export_zb->fast_depth_layout;
+            VkPipelineStageFlags2 zb_src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            VkAccessFlags2        zb_src_acc   = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+            if (orig_zb_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+                zb_src_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                zb_src_acc   = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            } else if (orig_zb_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) {
+                zb_src_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                zb_src_acc   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            }
+
+            cmd_image_barrier2(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                               zb_src_stage, zb_src_acc,
+                               VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
+                               VK_ACCESS_2_TRANSFER_READ_BIT,
+                               orig_zb_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+            const VkImageLayout old_dl = slot.present_depth_init
+                                             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_UNDEFINED;
+            cmd_image_barrier2(slot.cmd_buf, slot.present_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                               slot.present_depth_init
+                                   ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+                                   : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                               slot.present_depth_init
+                                   ? (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT)
+                                   : 0,
+                               VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
+                               VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               old_dl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+            if (exact_copy) {
+                VkImageCopy dcopy{};
+                dcopy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+                dcopy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+                dcopy.extent         = {target_w, target_h, 1u};
+                vkCmdCopyImage(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               slot.present_depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &dcopy);
+            } else {
+                VkImageBlit dblit{};
+                dblit.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+                dblit.srcOffsets[0]  = {0, 0, 0};
+                dblit.srcOffsets[1]  = {static_cast<int32_t>(d_src_w), static_cast<int32_t>(d_src_h), 1};
+                dblit.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+                dblit.dstOffsets[0]  = {0, 0, 0};
+                dblit.dstOffsets[1]  = {static_cast<int32_t>(target_w), static_cast<int32_t>(target_h), 1};
+                vkCmdBlitImage(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               slot.present_depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &dblit, VK_FILTER_NEAREST);
+            }
+
+            cmd_image_barrier2(slot.cmd_buf, slot.present_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                               VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
+                               VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            slot.present_depth_init = true;
+
+            VkPipelineStageFlags2 zb_dst_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            VkAccessFlags2        zb_dst_acc   = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            if (orig_zb_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) {
+                zb_dst_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                zb_dst_acc   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            }
+            cmd_image_barrier2(slot.cmd_buf, export_zb->fast_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                               VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
+                               VK_ACCESS_2_TRANSFER_READ_BIT,
+                               zb_dst_stage, zb_dst_acc,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, orig_zb_layout);
+            export_zb->fast_depth_layout = orig_zb_layout;
+            exported_depth               = true;
+        }
+    }
+
     if (slot.ts_pool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(slot.cmd_buf, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, slot.ts_pool, 1u);
         slot.ts_valid = true;
@@ -5781,6 +6085,21 @@ bool VkGsRenderer::prepare_present_frame(
     out_view = slot.present_view;
     out_w    = slot.present_w;
     out_h    = slot.present_h;
+    if (out_depth != nullptr && exported_depth) {
+        out_depth->depth_img  = slot.present_depth_img;
+        out_depth->depth_view = slot.present_depth_view;
+        out_depth->width      = slot.present_depth_w;
+        out_depth->height     = slot.present_depth_h;
+        out_depth->layout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        out_depth->valid      = true;
+        out_depth->reversed_z = disp_fb->last_reversed_z;
+        out_depth->is_2d_only = !disp_fb->saw_reversed_z_write;
+    }
+    if (disp_fb != nullptr) {
+        // Preserve depth_written across repeated presents of an unchanged 30 FPS / static frame;
+        // the next frame's first draw to disp_fb clears the latch before recording new Z writes.
+        disp_fb->presented_since_draw = true;
+    }
 
     vram_tracker_.flush_batch();
     cur_frame_ = (cur_frame_ + 1u) % kFramesInFlight;

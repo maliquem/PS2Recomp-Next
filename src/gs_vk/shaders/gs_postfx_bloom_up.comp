@@ -1,0 +1,63 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_SrcLowMip;
+layout(set = 0, binding = 1) uniform sampler2D u_SrcHighMip;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_DstOut;
+
+layout(push_constant) uniform BloomUpPC {
+    uint  src_w;
+    uint  src_h;
+    uint  dst_w;
+    uint  dst_h;
+    float filter_radius; // Tent filter radius in source texels (default 1.0)
+    float blend_weight;  // Progressive accumulation weight (default 1.0)
+    uint  add_high_mip;  // 1 = add u_SrcHighMip, 0 = upsample only
+    uint  _pad;
+} pc;
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h)) {
+        return;
+    }
+
+    vec2 dst_dims = vec2(max(float(pc.dst_w), 1.0), max(float(pc.dst_h), 1.0));
+    vec2 uv       = (vec2(px) + vec2(0.5)) / dst_dims;
+    vec2 d        = vec2(1.0 / max(float(pc.src_w), 1.0), 1.0 / max(float(pc.src_h), 1.0)) *
+                    max(pc.filter_radius, 0.5);
+
+    // 9-tap 3x3 tent filter (Jimenez SIGGRAPH 2014): [1,2,1; 2,4,2; 1,2,1] / 16
+    vec3 s00 = textureLod(u_SrcLowMip, uv + vec2(-d.x, -d.y), 0.0).rgb;
+    vec3 s10 = textureLod(u_SrcLowMip, uv + vec2( 0.0, -d.y), 0.0).rgb;
+    vec3 s20 = textureLod(u_SrcLowMip, uv + vec2( d.x, -d.y), 0.0).rgb;
+
+    vec3 s01 = textureLod(u_SrcLowMip, uv + vec2(-d.x,  0.0), 0.0).rgb;
+    vec3 s11 = textureLod(u_SrcLowMip, uv,                    0.0).rgb;
+    vec3 s21 = textureLod(u_SrcLowMip, uv + vec2( d.x,  0.0), 0.0).rgb;
+
+    vec3 s02 = textureLod(u_SrcLowMip, uv + vec2(-d.x,  d.y), 0.0).rgb;
+    vec3 s12 = textureLod(u_SrcLowMip, uv + vec2( 0.0,  d.y), 0.0).rgb;
+    vec3 s22 = textureLod(u_SrcLowMip, uv + vec2( d.x,  d.y), 0.0).rgb;
+
+    vec3 tent = ((s00 + s20 + s02 + s22) +
+                 (s10 + s01 + s21 + s12) * 2.0 +
+                 s11 * 4.0) * (1.0 / 16.0);
+    tent = max(sanitize_vec3(tent), vec3(0.0));
+
+    vec3 high_c = vec3(0.0);
+    if (pc.add_high_mip != 0u) {
+        high_c = max(sanitize_vec3(texelFetch(u_SrcHighMip, px, 0).rgb), vec3(0.0));
+    }
+
+    vec3 combined = high_c + tent * max(pc.blend_weight, 0.0);
+    imageStore(u_DstOut, px, vec4(max(sanitize_vec3(combined), vec3(0.0)), 1.0));
+}

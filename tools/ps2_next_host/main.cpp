@@ -61,6 +61,7 @@ void print_usage() {
         << "  --paper-white <nits>       HDR paper-white luminance for UI/diffuse (default: 200)\n"
         << "  --peak-nits <nits>         HDR display peak luminance (default: 1000)\n"
         << "  --smooth-motion <mode>     off | on | auto (default: off)\n"
+        << "  --postfx <preset>          off | authentic | dungeon | cinematic | ultra (default: off)\n"
         << "  --hd-pack <dir>            Mount HD texture pack (pack.toml + textures.tsv + BC7/PNG)\n"
         << "  --pss <file.pss>           Demux & decode Sony .PSS MPEG-2 FMV + PS-ADPCM audio\n"
         << "  --audio-backend <kind>     auto | sdl3 | wasapi | null (default: auto)\n"
@@ -304,13 +305,14 @@ void render_ps2_scene_and_ui(ps2::gs_vk::VkGsRenderer& gs,
                              uint32_t                  fmv_w,
                              uint32_t                  fmv_h,
                              float                     motion_dx_1x,
-                             VkImage&                  out_scene_img,
-                             uint32_t&                 out_scene_w,
-                             uint32_t&                 out_scene_h,
-                             VkImage&                  out_ui_img,
-                             uint32_t&                 out_ui_w,
-                             uint32_t&                 out_ui_h,
-                             FrameRenderStats&         out_stats) {
+                             VkImage&                       out_scene_img,
+                             uint32_t&                      out_scene_w,
+                             uint32_t&                      out_scene_h,
+                             ps2::gs_vk::PresentDepthInfo&  out_world_depth,
+                             VkImage&                       out_ui_img,
+                             uint32_t&                      out_ui_w,
+                             uint32_t&                      out_ui_h,
+                             FrameRenderStats&              out_stats) {
     using namespace ps2::gs_vk;
     using ps2::gif::RecompDrawTag;
 
@@ -411,8 +413,8 @@ void render_ps2_scene_and_ui(ps2::gs_vk::VkGsRenderer& gs,
     gs.submit_sprite(world_regs, spec0, spec1, 0.0f, 0.0f, 0u, 0u, world_tag);
 
     VkImageView scene_view = VK_NULL_HANDLE;
-    (void)gs.prepare_present_frame(0u, (vp.base_w + 63u) / 64u, 0x00u, vp.base_w, vp.base_h,
-                                   out_scene_img, scene_view, out_scene_w, out_scene_h);
+    (void)gs.prepare_present_frame_ex(0u, (vp.base_w + 63u) / 64u, 0x00u, vp.base_w, vp.base_h,
+                                      out_scene_img, scene_view, out_scene_w, out_scene_h, &out_world_depth);
     const auto st_world = gs.telemetry();
 
     // ------------------------------------------------------------------------
@@ -622,6 +624,7 @@ int main(int argc, char** argv) {
     fg_cfg.paper_white_nits  = opts.paper_white_nits;
     fg_cfg.peak_nits         = opts.peak_nits;
     fg_cfg.smooth_motion     = opts.smooth_motion;
+    fg_cfg.postfx            = make_postfx_preset(opts.postfx_preset);
     if (!frame_graph.init(gs.vk_device(), gs.vk_physical_device(), gs.vk_queue(),
                           gs.vk_queue_family(), &gs.queue_mutex(), fg_cfg)) {
         std::cerr << "[ps2_next_host] Failed to initialize VkFrameGraph.\n";
@@ -779,12 +782,13 @@ int main(int argc, char** argv) {
         // Dynamic motion offset only when scene_static == false
         const float motion_dx_1x = opts.qa_static ? 0.0f : static_cast<float>((frame_idx % 8u) * 6u) - 24.0f;
 
-        VkImage          scene_img = VK_NULL_HANDLE;
-        VkImage          ui_img    = VK_NULL_HANDLE;
-        uint32_t         scene_w = 0u, scene_h = 0u, ui_w = 0u, ui_h = 0u;
-        FrameRenderStats fstats{};
+        VkImage                      scene_img = VK_NULL_HANDLE;
+        VkImage                      ui_img    = VK_NULL_HANDLE;
+        ps2::gs_vk::PresentDepthInfo world_depth{};
+        uint32_t                     scene_w = 0u, scene_h = 0u, ui_w = 0u, ui_h = 0u;
+        FrameRenderStats             fstats{};
         render_ps2_scene_and_ui(gs, vp, scene_tex_id, 64u, 64u, fmv_tex_id, fmv_w, fmv_h, motion_dx_1x,
-                                scene_img, scene_w, scene_h, ui_img, ui_w, ui_h, fstats);
+                                scene_img, scene_w, scene_h, world_depth, ui_img, ui_w, ui_h, fstats);
         total_gif_packets += fstats.gif_packets;
 
         last_rp_per_frame = std::max<uint64_t>(fstats.render_passes, 1u);
@@ -792,12 +796,13 @@ int main(int argc, char** argv) {
         const uint64_t tot_draws = fstats.fast_rop_draws + fstats.rov_draws;
         last_hw_rop_ratio = (tot_draws > 0u) ? (static_cast<double>(fstats.fast_rop_draws) / static_cast<double>(tot_draws)) : 1.0;
 
-        // Execute Vulkan 1.3 Compute FrameGraph (Smooth Motion + HDR10/scRGB + Semantic UI)
-        const float interp_alpha = (opts.smooth_motion != SmoothMotionMode::Off) ? 0.5f : 1.0f;
-        if (!frame_graph.execute_frame(scene_img, scene_w, scene_h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       ui_img, ui_w, ui_h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       interp_alpha, true)) {
-            std::cerr << "[ps2_next_host] VkFrameGraph::execute_frame failed at frame " << frame_idx << "\n";
+        // Execute Vulkan 1.3 Compute FrameGraph (Smooth Motion + Next-Gen Post-FX + HDR10/scRGB + Semantic UI)
+        const float interp_alpha     = (opts.smooth_motion != SmoothMotionMode::Off) ? 0.5f : 1.0f;
+        const bool  write_qa_outputs = (qa_mode && frame_idx >= opts.qa_warmup);
+        if (!frame_graph.execute_frame_ex(scene_img, scene_w, scene_h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          ui_img, ui_w, ui_h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          interp_alpha, true, &world_depth, write_qa_outputs)) {
+            std::cerr << "[ps2_next_host] VkFrameGraph::execute_frame_ex failed at frame " << frame_idx << "\n";
             exit_code = 1;
             break;
         }

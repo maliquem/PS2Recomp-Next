@@ -1,6 +1,7 @@
 // include/sdk/native_menu_kit.hpp
 #pragma once
 
+#include "host/postfx_profile.hpp"
 #include "host/qa_dump.hpp"
 #include "host/vk_frame_graph.hpp"
 #include "sdk/cursor_kit.hpp"
@@ -67,6 +68,43 @@ struct PortSettings {
     float                      peak_nits        = 1000.0f;
     ps2::host::SmoothMotionMode smooth_motion   = ps2::host::SmoothMotionMode::Off;
     bool                       safe_ui_4_3      = true;
+
+    // Graphics — Universal Post-FX Profile (Phase 8A)
+    ps2::host::PostFxPreset postfx_preset          = ps2::host::PostFxPreset::Off;
+    bool                    gtao_enabled           = false;
+    float                   gtao_intensity         = 0.85f;
+    float                   gtao_radius            = 0.85f;
+    bool                    gtao_multi_bounce      = true;
+    bool                    ssgi_enabled           = false;
+    float                   ssgi_intensity         = 0.70f;
+    float                   ssgi_radius            = 2.20f;
+    float                   ssgi_bounce_saturation = 1.15f;
+    float                   ssgi_ambient_boost     = 0.08f;
+    bool                    pcss_enabled           = false;
+    float                   pcss_intensity         = 0.65f;
+    float                   pcss_light_size        = 0.08f;
+    float                   pcss_max_radius        = 10.0f;
+    float                   pcss_light_dir[3]      = {0.42f, 0.82f, 0.39f};
+    bool                    volumetric_fog_enabled = false;
+    float                   fog_density            = 0.025f;
+    float                   fog_height_falloff     = 0.35f;
+    float                   fog_anisotropy_g       = 0.62f;
+    float                   fog_shaft_intensity    = 0.45f;
+    float                   fog_color_rgb[3]       = {0.58f, 0.66f, 0.78f};
+    bool                    bloom_enabled          = false;
+    float                   bloom_intensity        = 0.22f;
+    float                   bloom_threshold        = 0.85f;
+    float                   bloom_soft_knee        = 0.45f;
+    bool                    dlaa_enabled           = false;
+    float                   dlaa_temporal_weight   = 0.85f;
+    float                   dlaa_rcas_sharpness    = 0.35f;
+    float                   depth_near             = 0.15f;
+    float                   depth_far              = 250.0f;
+    float                   depth_fov_y_deg        = 58.0f;
+    bool                    auto_2d_depth_bypass   = true;
+
+    void apply_postfx_preset(ps2::host::PostFxPreset preset) noexcept;
+    [[nodiscard]] ps2::host::PostFxConfig to_postfx_config() const noexcept;
 
     // Audio
     int32_t master_vol = 100;
@@ -143,6 +181,7 @@ public:
     void set_active_tab(MenuTab tab);
     [[nodiscard]] MenuTab     active_tab() const noexcept { return active_tab_; }
     [[nodiscard]] std::size_t selected_row() const noexcept { return selected_row_; }
+    [[nodiscard]] std::size_t scroll_offset() const noexcept { return scroll_offset_; }
     [[nodiscard]] ModalKind   active_modal() const noexcept { return modal_; }
 
     [[nodiscard]] PortSettings&       settings() noexcept { return settings_; }

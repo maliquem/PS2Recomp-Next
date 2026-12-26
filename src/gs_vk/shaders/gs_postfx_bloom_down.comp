@@ -1,0 +1,117 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_SrcTex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_DstOut;
+
+layout(push_constant) uniform BloomDownPC {
+    uint  src_w;
+    uint  src_h;
+    uint  dst_w;
+    uint  dst_h;
+    uint  mip_level; // 0 = soft-knee prefilter + Karis 5-group firefly suppression; >0 = 13-tap Jimenez
+    float threshold;
+    float soft_knee;
+    float clamp_max; // e.g. 16.0 HDR firefly cap (negative sign bit NOT used; bit31 of mip_level encodes sRGB->linear)
+} pc;
+
+const uint kMipFlagSrcSrgb = 0x80000000u;
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * (1.0 / 12.92);
+    vec3 hi = pow((cl + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, greaterThan(cl, vec3(0.04045)));
+}
+
+float luma_rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float karis_weight(vec3 c) {
+    return 1.0 / (1.0 + max(luma_rec709(c), 0.0));
+}
+
+vec3 fetch_tap(vec2 uv, bool decode_srgb, bool apply_prefilter) {
+    vec3 col = textureLod(u_SrcTex, uv, 0.0).rgb;
+    col      = decode_srgb ? srgb_to_linear(col) : max(sanitize_vec3(col), vec3(0.0));
+    float cap = max(pc.clamp_max, 1.0);
+    col      = min(col, vec3(cap));
+    if (!apply_prefilter) {
+        return col;
+    }
+    float br   = max(col.r, max(col.g, col.b));
+    float thr  = max(pc.threshold, 0.0);
+    float knee = max(thr * clamp(pc.soft_knee, 0.0, 1.0), 1e-4);
+    float rq   = clamp(br - thr + knee, 0.0, 2.0 * knee);
+    rq         = (rq * rq) / (4.0 * knee + 1e-5);
+    float gain = max(rq, br - thr) / max(br, 1e-5);
+    return col * max(gain, 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h)) {
+        return;
+    }
+
+    vec2 dst_dims  = vec2(max(float(pc.dst_w), 1.0), max(float(pc.dst_h), 1.0));
+    vec2 src_texel = vec2(1.0 / max(float(pc.src_w), 1.0), 1.0 / max(float(pc.src_h), 1.0));
+    vec2 uv        = (vec2(px) + vec2(0.5)) / dst_dims;
+
+    bool decode_srgb = (pc.mip_level & kMipFlagSrcSrgb) != 0u;
+    uint level       = pc.mip_level & ~kMipFlagSrcSrgb;
+    bool is_mip0     = (level == 0u);
+
+    // 13-tap Jimenez bilinear downsample pattern (SIGGRAPH 2014)
+    vec3 a = fetch_tap(uv + src_texel * vec2(-2.0, -2.0), decode_srgb, is_mip0);
+    vec3 b = fetch_tap(uv + src_texel * vec2( 0.0, -2.0), decode_srgb, is_mip0);
+    vec3 c = fetch_tap(uv + src_texel * vec2( 2.0, -2.0), decode_srgb, is_mip0);
+
+    vec3 d = fetch_tap(uv + src_texel * vec2(-2.0,  0.0), decode_srgb, is_mip0);
+    vec3 e = fetch_tap(uv,                                decode_srgb, is_mip0);
+    vec3 f = fetch_tap(uv + src_texel * vec2( 2.0,  0.0), decode_srgb, is_mip0);
+
+    vec3 g = fetch_tap(uv + src_texel * vec2(-2.0,  2.0), decode_srgb, is_mip0);
+    vec3 h = fetch_tap(uv + src_texel * vec2( 0.0,  2.0), decode_srgb, is_mip0);
+    vec3 i = fetch_tap(uv + src_texel * vec2( 2.0,  2.0), decode_srgb, is_mip0);
+
+    vec3 j = fetch_tap(uv + src_texel * vec2(-1.0, -1.0), decode_srgb, is_mip0);
+    vec3 k = fetch_tap(uv + src_texel * vec2( 1.0, -1.0), decode_srgb, is_mip0);
+    vec3 l = fetch_tap(uv + src_texel * vec2(-1.0,  1.0), decode_srgb, is_mip0);
+    vec3 m = fetch_tap(uv + src_texel * vec2( 1.0,  1.0), decode_srgb, is_mip0);
+
+    vec3 out_rgb;
+    if (is_mip0) {
+        // Karis 5-group partial luma average eliminates sub-pixel firefly flickering
+        vec3 g0 = (j + k + l + m) * 0.25;
+        vec3 g1 = (a + b + d + e) * 0.25;
+        vec3 g2 = (b + c + e + f) * 0.25;
+        vec3 g3 = (d + e + g + h) * 0.25;
+        vec3 g4 = (e + f + h + i) * 0.25;
+
+        float w0 = 0.500 * karis_weight(g0);
+        float w1 = 0.125 * karis_weight(g1);
+        float w2 = 0.125 * karis_weight(g2);
+        float w3 = 0.125 * karis_weight(g3);
+        float w4 = 0.125 * karis_weight(g4);
+        float ws = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+
+        out_rgb = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / ws;
+    } else {
+        out_rgb  = e * 0.125;
+        out_rgb += (a + c + g + i) * 0.03125;
+        out_rgb += (b + d + f + h) * 0.0625;
+        out_rgb += (j + k + l + m) * 0.125;
+    }
+
+    imageStore(u_DstOut, px, vec4(max(sanitize_vec3(out_rgb), vec3(0.0)), 1.0));
+}

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "host/audio_sink.hpp"
+#include "host/postfx_profile.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -124,6 +125,7 @@ struct HostCliOptions {
     float            paper_white_nits   = 200.0f;
     float            peak_nits          = 1000.0f;
     SmoothMotionMode smooth_motion      = SmoothMotionMode::Off;
+    PostFxPreset     postfx_preset      = PostFxPreset::Off;
     std::string      hd_pack_dir{};
     std::string      pss_path{};
     AudioBackendKind audio_backend      = AudioBackendKind::Auto;

@@ -1,0 +1,637 @@
+#version 460
+
+// 16x16 workgroup (256 threads):
+// - Stages 20x20 current linear pixels (DLAA on 18x18 = 1.26x overhead, fast 1-tap on outermost ring)
+// - Runs exact 3x3 YCoCg variance-clipped TAA on 18x18 into s_taa[18][18] (zero workgroup seam for RCAS!)
+// - Runs 5-tap HDR-safe RCAS + HDR10/scRGB tonemapping + centered 4:3 UI_2D compose on 16x16 interior.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Sampled inputs (bindings 0..7)
+layout(set = 0, binding = 0) uniform sampler2D u_SceneIn;
+layout(set = 0, binding = 1) uniform sampler2D u_UiIn;
+layout(set = 0, binding = 2) uniform sampler2D u_GiAoTex;
+layout(set = 0, binding = 3) uniform sampler2D u_PcssTex;
+layout(set = 0, binding = 4) uniform sampler2D u_VolFogTex;
+layout(set = 0, binding = 5) uniform sampler2D u_BloomTex;
+layout(set = 0, binding = 6) uniform sampler2D u_HistorySceneIn;
+layout(set = 0, binding = 7) uniform sampler2D u_MvField;
+
+// Storage outputs (bindings 8..15)
+layout(set = 0, binding = 8,  rgba16f) writeonly uniform image2D u_HistorySceneOut;
+layout(set = 0, binding = 9,  rgba8)   writeonly uniform image2D u_ScenePostFxSdrOut;
+layout(set = 0, binding = 10, rgba8)   writeonly uniform image2D u_UiPlaneAlignedOut;
+layout(set = 0, binding = 11, rgba8)   writeonly uniform image2D u_FinalSdrOut;
+layout(set = 0, binding = 12, rgba16f) writeonly uniform image2D u_FinalHdrOut;
+layout(set = 0, binding = 13, rgba16f) writeonly uniform image2D u_QaScenePostFxHdrOut;
+layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D u_QaUiPlaneHdrOut;
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_QaFinalHdrOut;
+
+layout(push_constant) uniform DlaaComposePC {
+    uint  out_w;
+    uint  out_h;
+    uint  ui_w;
+    uint  ui_h;
+    uint  hdr_mode;             // 0 = SDR, 1 = HDR10 (ST.2084 PQ Rec.2020), 2 = scRGB Extended Linear
+    uint  output_flags;         // bit0 = write FinalSdr, bit1 = write FinalHdr, bit2 = write Qa* + ScenePostFx/UiAligned
+    uint  effect_flags;         // bit0=gtao, bit1=gtao_mb, bit2=ssgi, bit3=pcss, bit4=fog, bit5=bloom, bit6=dlaa, bit7=has_hist, bit8=has_mv, bit9=has_depth
+    uint  mv_w;
+    uint  mv_h;
+    float paper_white_nits;
+    float peak_nits;
+    float ui_x_scale;
+    float gtao_intensity;
+    float ssgi_intensity;
+    float pcss_intensity;
+    float bloom_intensity;
+    float dlaa_temporal_weight;
+    float dlaa_rcas_sharpness;
+    float scene_cut_thresh;
+    float fog_blend;
+    float depth_mv_shift;       // (1 - interp_alpha) when Smooth Motion active (warps t=1.0 depth FX onto t=alpha_t scene)
+} pc;
+
+const uint kOutSdr         = 1u;
+const uint kOutHdr         = 2u;
+const uint kOutQa          = 4u;
+
+const uint kFxGtao         = 1u;
+const uint kFxGtaoMultiB   = 2u;
+const uint kFxSsgi         = 4u;
+const uint kFxPcss         = 8u;
+const uint kFxFog          = 16u;
+const uint kFxBloom        = 32u;
+const uint kFxDlaa         = 64u;
+const uint kFxHasHistory   = 128u;
+const uint kFxHasMv        = 256u;
+const uint kFxHasDepth     = 512u;
+
+// Total LDS = 4800 + 3888 = 8688 bytes (<9 KiB, fits >3 resident workgroups/SM)
+shared vec3 s_curr[20][20];
+shared vec3 s_taa[18][18];
+
+float sanitize_f(float v, float fallback) {
+    return (isnan(v) || isinf(v)) ? fallback : v;
+}
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec4 sanitize_vec4(vec4 v) {
+    bvec4 bad = bvec4(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z),
+                      isnan(v.w) || isinf(v.w));
+    return mix(v, vec4(0.0, 0.0, 0.0, 1.0), bad);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * (1.0 / 12.92);
+    vec3 hi = pow((cl + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, greaterThan(cl, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(lo, hi, greaterThan(cl, vec3(0.0031308)));
+}
+
+vec3 linear_to_pq_st2084(vec3 rgb2020_nits) {
+    vec3 Y   = clamp(sanitize_vec3(rgb2020_nits) * (1.0 / 10000.0), 0.0, 1.0);
+    vec3 Ym1 = pow(Y, vec3(0.1593017578125));
+    vec3 num = vec3(0.8359375) + 18.8515625 * Ym1;
+    vec3 den = vec3(1.0) + 18.6875 * Ym1;
+    return clamp(pow(num / den, vec3(78.84375)), 0.0, 1.0);
+}
+
+float luma_rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Jimenez et al. 2016 Multi-Bounce Colored AO approximation
+vec3 gtao_multi_bounce(float vis, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return clamp(max(vec3(vis), ((vis * a + b) * vis + c) * vis), vec3(0.0), vec3(1.0));
+}
+
+vec3 rgb_to_ycocg(vec3 rgb) {
+    float co =  0.50 * rgb.r - 0.50 * rgb.b;
+    float t  =  0.50 * rgb.r + 0.50 * rgb.b;
+    float cg =  0.50 * rgb.g - 0.50 * t;
+    float y  =  0.50 * rgb.g + 0.50 * t;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z;
+    float g = ycc.x + ycc.z;
+    float r = t + ycc.y;
+    float b = t - ycc.y;
+    return vec3(r, g, b);
+}
+
+// Karis/Salvi ray-to-AABB clip toward target inside box (zero ghosting, immune to flat-axis luma collapse)
+vec3 clip_aabb(vec3 aabb_min, vec3 aabb_max, vec3 target, vec3 hist) {
+    vec3 p_clip = clamp(target, aabb_min, aabb_max);
+    vec3 v_clip = hist - p_clip;
+    // Exact parametric ray-box exit t in [0, 1] from p_clip to hist along v_clip
+    vec3 t_lo   = (aabb_min - p_clip) / mix(v_clip, vec3(1.0), lessThan(abs(v_clip), vec3(1e-6)));
+    vec3 t_hi   = (aabb_max - p_clip) / mix(v_clip, vec3(1.0), lessThan(abs(v_clip), vec3(1e-6)));
+    vec3 t_axis = vec3(1.0);
+    if (hist.x < aabb_min.x) t_axis.x = t_lo.x; else if (hist.x > aabb_max.x) t_axis.x = t_hi.x;
+    if (hist.y < aabb_min.y) t_axis.y = t_lo.y; else if (hist.y > aabb_max.y) t_axis.y = t_hi.y;
+    if (hist.z < aabb_min.z) t_axis.z = t_lo.z; else if (hist.z > aabb_max.z) t_axis.z = t_hi.z;
+    float t_min = clamp(min(t_axis.x, min(t_axis.y, t_axis.z)), 0.0, 1.0);
+    return p_clip + v_clip * t_min;
+}
+
+float median9(float v[9]) {
+    for (int i = 1; i < 9; ++i) {
+        float key = v[i];
+        int   j   = i - 1;
+        while (j >= 0 && v[j] > key) {
+            v[j + 1] = v[j];
+            --j;
+        }
+        v[j + 1] = key;
+    }
+    return v[4];
+}
+
+// 3x3 median texelFetch over 8x8-block u_MvField (never linearly blends discontinuous block motion)
+vec4 fetch_mv_median3x3(ivec2 px) {
+    ivec2 blk   = px / 8;
+    int   max_x = max(int(pc.mv_w) - 1, 0);
+    int   max_y = max(int(pc.mv_h) - 1, 0);
+    float mx[9];
+    float my[9];
+    float msad[9];
+    float mconf[9];
+    int   k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cblk = ivec2(clamp(blk.x + dx, 0, max_x), clamp(blk.y + dy, 0, max_y));
+            vec4  m    = texelFetch(u_MvField, cblk, 0);
+            mx[k]      = sanitize_f(m.x, 0.0);
+            my[k]      = sanitize_f(m.y, 0.0);
+            msad[k]    = sanitize_f(m.z, 0.0);
+            mconf[k]   = clamp(sanitize_f(m.w, 1.0), 0.0, 1.0);
+            ++k;
+        }
+    }
+    return vec4(median9(mx), median9(my), median9(msad), median9(mconf));
+}
+
+vec3 sample_scene_srgb(vec2 uv, vec2 half_texel) {
+    return clamp(sanitize_vec3(textureLod(u_SceneIn, clamp(uv, half_texel, vec2(1.0) - half_texel), 0.0).rgb), 0.0, 1.0);
+}
+
+// Full-res Dmitry Andreev (GDC 2011) Short-Edge + Long-Edge Directional DLAA in sRGB perceptual space
+vec3 eval_andreev_dlaa_srgb(ivec2 px, vec2 inv_dims, ivec2 scene_sz) {
+    vec2 uv         = (vec2(px) + vec2(0.5)) * inv_dims;
+    vec2 half_texel = 0.5 * inv_dims;
+    vec3 center     = (scene_sz.x == int(pc.out_w) && scene_sz.y == int(pc.out_h))
+                          ? clamp(sanitize_vec3(texelFetch(u_SceneIn, px, 0).rgb), 0.0, 1.0)
+                          : sample_scene_srgb(uv, half_texel);
+
+    // 1. Short-edge high-pass detection using 1.5-px bilinear offsets
+    vec3 s_left  = sample_scene_srgb(uv + vec2(-1.5,  0.0) * inv_dims, half_texel);
+    vec3 s_right = sample_scene_srgb(uv + vec2( 1.5,  0.0) * inv_dims, half_texel);
+    vec3 s_top   = sample_scene_srgb(uv + vec2( 0.0, -1.5) * inv_dims, half_texel);
+    vec3 s_bot   = sample_scene_srgb(uv + vec2( 0.0,  1.5) * inv_dims, half_texel);
+
+    vec3 sum_h   = s_left + s_right;
+    vec3 sum_v   = s_top  + s_bot;
+    vec3 diff_h  = abs(sum_h - 2.0 * center);
+    vec3 diff_v  = abs(sum_v - 2.0 * center);
+
+    float edge_h = luma_rec709(diff_h);
+    float edge_v = luma_rec709(diff_v);
+
+    // Andreev contrast-normalized short-edge blend factors (blur across detected edge)
+    const float kLambda  = 3.0;
+    const float kEpsilon = 0.08;
+
+    float blur_h = clamp((kLambda * edge_h - kEpsilon) / max(edge_v + kEpsilon, 1e-4), 0.0, 1.0);
+    float blur_v = clamp((kLambda * edge_v - kEpsilon) / max(edge_h + kEpsilon, 1e-4), 0.0, 1.0);
+
+    vec3 avg_h   = (sum_h + center) * (1.0 / 3.0);
+    vec3 avg_v   = (sum_v + center) * (1.0 / 3.0);
+
+    vec3 short_aa = center;
+    short_aa      = mix(short_aa, avg_h, blur_h * 0.65);
+    short_aa      = mix(short_aa, avg_v, blur_v * 0.65);
+
+    // 2. Long-edge directional search (gated by edge threshold to skip 12 fetches/px on flat surfaces)
+    float long_edge_h = clamp((edge_v - edge_h * 1.25 - 0.04) * 4.5, 0.0, 1.0);
+    float long_edge_v = clamp((edge_h - edge_v * 1.25 - 0.04) * 4.5, 0.0, 1.0);
+
+    vec3 result = short_aa;
+    if (long_edge_h > 0.02 || long_edge_v > 0.02) {
+        float l_center = luma_rec709(center);
+        if (long_edge_h > 0.02) {
+            vec3 h0 = sample_scene_srgb(uv + vec2(-5.5, 0.0) * inv_dims, half_texel);
+            vec3 h1 = sample_scene_srgb(uv + vec2(-3.5, 0.0) * inv_dims, half_texel);
+            vec3 h4 = sample_scene_srgb(uv + vec2( 3.5, 0.0) * inv_dims, half_texel);
+            vec3 h5 = sample_scene_srgb(uv + vec2( 5.5, 0.0) * inv_dims, half_texel);
+            vec3 long_h_avg = (h0 + h1 + s_left + s_right + h4 + h5) * (1.0 / 6.0);
+
+            vec3  c_top  = sample_scene_srgb(uv + vec2(0.0, -1.0) * inv_dims, half_texel);
+            vec3  c_bot  = sample_scene_srgb(uv + vec2(0.0,  1.0) * inv_dims, half_texel);
+            float l_top  = luma_rec709(c_top);
+            float l_bot  = luma_rec709(c_bot);
+            float l_avg  = luma_rec709(long_h_avg);
+            float d_top  = abs(l_top - l_center);
+            float d_bot  = abs(l_bot - l_center);
+            vec3  perp_c = (d_top > d_bot) ? c_top : c_bot;
+            float l_perp = (d_top > d_bot) ? l_top : l_bot;
+            float denom  = max(abs(l_perp - l_center), 1e-4);
+            float ratio  = clamp(abs(l_avg - l_center) / denom, 0.0, 1.0);
+            result       = mix(result, mix(center, perp_c, ratio * 0.5), long_edge_h * 0.75);
+        }
+        if (long_edge_v > 0.02) {
+            vec3 v0 = sample_scene_srgb(uv + vec2(0.0, -5.5) * inv_dims, half_texel);
+            vec3 v1 = sample_scene_srgb(uv + vec2(0.0, -3.5) * inv_dims, half_texel);
+            vec3 v4 = sample_scene_srgb(uv + vec2(0.0,  3.5) * inv_dims, half_texel);
+            vec3 v5 = sample_scene_srgb(uv + vec2(0.0,  5.5) * inv_dims, half_texel);
+            vec3 long_v_avg = (v0 + v1 + s_top + s_bot + v4 + v5) * (1.0 / 6.0);
+
+            vec3  c_left  = sample_scene_srgb(uv + vec2(-1.0, 0.0) * inv_dims, half_texel);
+            vec3  c_right = sample_scene_srgb(uv + vec2( 1.0, 0.0) * inv_dims, half_texel);
+            float l_left  = luma_rec709(c_left);
+            float l_right = luma_rec709(c_right);
+            float l_avg   = luma_rec709(long_v_avg);
+            float d_left  = abs(l_left  - l_center);
+            float d_right = abs(l_right - l_center);
+            vec3  perp_c  = (d_left > d_right) ? c_left : c_right;
+            float l_perp  = (d_left > d_right) ? l_left : l_right;
+            float denom   = max(abs(l_perp - l_center), 1e-4);
+            float ratio   = clamp(abs(l_avg - l_center) / denom, 0.0, 1.0);
+            result        = mix(result, mix(center, perp_c, ratio * 0.5), long_edge_v * 0.75);
+        }
+    }
+    return clamp(result, 0.0, 1.0);
+}
+
+// Evaluate linear scene with optional Andreev DLAA + GTAO + SSGI + PCSS + Volumetric Fog + 5-Mip Bloom
+vec3 eval_scene_linear_with_postfx(ivec2 px, vec2 inv_dims, ivec2 scene_sz, bool run_dlaa) {
+    vec2 uv         = (vec2(px) + vec2(0.5)) * inv_dims;
+    vec2 half_texel = 0.5 * inv_dims;
+
+    vec3 scene_srgb;
+    if (run_dlaa) {
+        scene_srgb = eval_andreev_dlaa_srgb(px, inv_dims, scene_sz);
+    } else if (scene_sz.x == int(pc.out_w) && scene_sz.y == int(pc.out_h)) {
+        scene_srgb = clamp(sanitize_vec3(texelFetch(u_SceneIn, px, 0).rgb), 0.0, 1.0);
+    } else {
+        scene_srgb = sample_scene_srgb(uv, half_texel);
+    }
+
+    vec3 scene_lin  = srgb_to_linear(scene_srgb);
+    vec3 albedo_est = clamp(scene_lin / max(max(scene_lin.r, max(scene_lin.g, scene_lin.b)), 0.15), vec3(0.05), vec3(1.0));
+    bool has_depth  = (pc.effect_flags & kFxHasDepth) != 0u;
+
+    // When Smooth Motion interpolates to t=alpha_t, warp t=1.0 depth-buffer lighting lookup by +(1-alpha_t)*mv
+    // so GTAO/SSGI/PCSS/VolFog stay locked onto moving silhouettes (gated against scene cuts).
+    vec2 uv_depth = uv;
+    if (has_depth && pc.depth_mv_shift > 1e-4 &&
+        (pc.effect_flags & kFxHasMv) != 0u && pc.mv_w > 0u && pc.mv_h > 0u) {
+        vec4 mv = fetch_mv_median3x3(px);
+        if (mv.z < max(pc.scene_cut_thresh, 0.05)) {
+            uv_depth = clamp(uv + (mv.xy * pc.depth_mv_shift) * inv_dims, half_texel, vec2(1.0) - half_texel);
+        }
+    }
+
+    // 1. PCSS Contact-Hardening Soft Shadow
+    if (has_depth && (pc.effect_flags & kFxPcss) != 0u && pc.pcss_intensity > 1e-4) {
+        float shadow = clamp(sanitize_f(textureLod(u_PcssTex, uv_depth, 0.0).r, 1.0), 0.0, 1.0);
+        scene_lin   *= shadow;
+    }
+
+    // 2. GTAO (with Jimenez Multi-Bounce) + 3. SSGI 1-Bounce Indirect Light
+    if (has_depth && ((pc.effect_flags & (kFxGtao | kFxSsgi)) != 0u)) {
+        vec4 giao = sanitize_vec4(textureLod(u_GiAoTex, uv_depth, 0.0));
+        if ((pc.effect_flags & kFxGtao) != 0u && pc.gtao_intensity > 1e-4) {
+            float ao = clamp(giao.a, 0.0, 1.0);
+            if ((pc.effect_flags & kFxGtaoMultiB) != 0u) {
+                scene_lin *= gtao_multi_bounce(ao, albedo_est);
+            } else {
+                scene_lin *= ao;
+            }
+        }
+        if ((pc.effect_flags & kFxSsgi) != 0u && pc.ssgi_intensity > 1e-4) {
+            vec3 gi   = max(giao.rgb, vec3(0.0));
+            scene_lin += gi * (0.25 + 0.75 * albedo_est);
+        }
+    }
+
+    // 4. Volumetric Fog (Beer-Lambert transmittance + additive inscatter)
+    if (has_depth && (pc.effect_flags & kFxFog) != 0u && pc.fog_blend > 1e-4) {
+        vec4  fog = sanitize_vec4(textureLod(u_VolFogTex, uv_depth, 0.0));
+        float T   = clamp(fog.a, 0.0, 1.0);
+        vec3  ins = max(fog.rgb, vec3(0.0));
+        vec3  fogged = scene_lin * T + ins;
+        scene_lin = mix(scene_lin, fogged, clamp(pc.fog_blend, 0.0, 1.0));
+    }
+
+    // 5. 5-Mip Physical HDR Bloom
+    if ((pc.effect_flags & kFxBloom) != 0u && pc.bloom_intensity > 1e-4) {
+        vec3 bloom = max(sanitize_vec3(textureLod(u_BloomTex, uv, 0.0).rgb), vec3(0.0));
+        scene_lin += bloom * pc.bloom_intensity;
+    }
+
+    return max(sanitize_vec3(scene_lin), vec3(0.0));
+}
+
+// Compute YCoCg 3x3 variance-clipped Temporal AA for tile index (tx, ty) in [0..17] (reads s_curr[ty..ty+2][tx..tx+2])
+vec3 eval_taa_from_tile(uint tx, uint ty, ivec2 world_px, vec2 inv_dims) {
+    vec3 curr_lin = s_curr[ty + 1u][tx + 1u];
+    if ((pc.effect_flags & kFxHasHistory) == 0u || pc.dlaa_temporal_weight <= 1e-3) {
+        return curr_lin;
+    }
+
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    for (int dy = 0; dy <= 2; ++dy) {
+        for (int dx = 0; dx <= 2; ++dx) {
+            vec3 ycc = rgb_to_ycocg(s_curr[int(ty) + dy][int(tx) + dx]);
+            m1 += ycc;
+            m2 += ycc * ycc;
+        }
+    }
+    m1 *= (1.0 / 9.0);
+    m2 *= (1.0 / 9.0);
+    vec3  curr_ycc = rgb_to_ycocg(curr_lin);
+    float fp16_eps = max(1e-3, 2.5e-3 * max(curr_lin.r, max(curr_lin.g, curr_lin.b)));
+    vec3  sigma    = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+    vec3  aabb_min = min(m1 - 1.25 * sigma, curr_ycc) - vec3(fp16_eps);
+    vec3  aabb_max = max(m1 + 1.25 * sigma, curr_ycc) + vec3(fp16_eps);
+
+    vec2  mv_px   = vec2(0.0);
+    float mv_sad  = 0.0;
+    float mv_conf = 1.0;
+    if ((pc.effect_flags & kFxHasMv) != 0u && pc.mv_w > 0u && pc.mv_h > 0u) {
+        vec4 mv = fetch_mv_median3x3(world_px);
+        mv_px   = mv.xy;
+        mv_sad  = mv.z;
+        mv_conf = mv.w;
+    }
+
+    vec2  uv         = (vec2(world_px) + vec2(0.5)) * inv_dims;
+    vec2  half_texel = 0.5 * inv_dims;
+    vec2  prev_uv    = uv - mv_px * inv_dims;
+    float cut_thresh = max(pc.scene_cut_thresh, 0.05);
+    float speed = length(mv_px);
+    if (mv_sad < cut_thresh &&
+        prev_uv.x >= half_texel.x && prev_uv.x <= (1.0 - half_texel.x) &&
+        prev_uv.y >= half_texel.y && prev_uv.y <= (1.0 - half_texel.y)) {
+        // Exact texelFetch at zero motion eliminates sub-texel linear resampling drift on static cameras
+        vec3  hist_raw = (speed < 1e-4)
+                             ? texelFetch(u_HistorySceneIn, world_px, 0).rgb
+                             : textureLod(u_HistorySceneIn, prev_uv, 0.0).rgb;
+        vec3  hist_rgb = max(sanitize_vec3(hist_raw), vec3(0.0));
+        // Static zero-motion pixel within FP16 quantization tolerance: lock cleanly to curr_lin (0.0 flicker under HDR slope)
+        if (speed < 1e-4 && mv_sad < 0.001 && all(lessThanEqual(abs(hist_rgb - curr_lin), vec3(fp16_eps)))) {
+            return curr_lin;
+        }
+        vec3  hist_ycc = rgb_to_ycocg(hist_rgb);
+        vec3  clip_ycc = clip_aabb(aabb_min, aabb_max, curr_ycc, hist_ycc);
+        vec3  clip_rgb = max(ycocg_to_rgb(clip_ycc), vec3(0.0));
+
+        float vel_att = 1.0 / (1.0 + speed * 0.08);
+        float alpha   = clamp(pc.dlaa_temporal_weight * mv_conf * vel_att, 0.0, 0.96);
+        return mix(curr_lin, clip_rgb, alpha);
+    }
+    return curr_lin;
+}
+
+// HDR-safe FidelityFX-style RCAS crispening (invertible Reinhard-luma space)
+vec3 apply_rcas_hdr_safe(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, float sharpness) {
+    float sh = clamp(sharpness, 0.0, 1.0);
+    if (sh <= 1e-4) {
+        return c;
+    }
+    float lc = max(luma_rec709(c), 0.0);
+    float ln = max(luma_rec709(n), 0.0);
+    float ls = max(luma_rec709(s), 0.0);
+    float le = max(luma_rec709(e), 0.0);
+    float lw = max(luma_rec709(w), 0.0);
+
+    vec3 pc_t = c / (1.0 + lc);
+    vec3 pn_t = n / (1.0 + ln);
+    vec3 ps_t = s / (1.0 + ls);
+    vec3 pe_t = e / (1.0 + le);
+    vec3 pw_t = w / (1.0 + lw);
+
+    float plc = luma_rec709(pc_t);
+    float pln = luma_rec709(pn_t);
+    float pls = luma_rec709(ps_t);
+    float ple = luma_rec709(pe_t);
+    float plw = luma_rec709(pw_t);
+
+    float mn4 = min(min(pln, pls), min(ple, plw));
+    float mx4 = max(max(pln, pls), max(ple, plw));
+    float mn  = min(mn4, plc);
+    float mx  = max(mx4, plc);
+
+    // Exact non-negative upper bounds on |lobe| preventing undershoot <0 and overshoot >=1
+    float hit_min  = mn / max(4.0 * mx, 1e-5);
+    float hit_max  = (1.0 - mx) / max(4.0 * (1.0 - mn), 1e-5);
+    float lobe_mag = clamp(min(hit_min, hit_max), 0.0, 0.20) * sh;
+    float lobe     = -lobe_mag;
+
+    float local_contrast = mx - mn;
+    lobe *= (1.0 - smoothstep(0.45, 0.85, local_contrast) * 0.5);
+
+    vec3 p_out = (pc_t + lobe * (pn_t + ps_t + pe_t + pw_t)) / max(1.0 + 4.0 * lobe, 0.20);
+    p_out      = max(p_out, vec3(0.0));
+    float pl_o = clamp(luma_rec709(p_out), 0.0, 0.999);
+    return max(sanitize_vec3(p_out / max(1.0 - pl_o, 1e-3)), vec3(0.0));
+}
+
+void main() {
+    ivec2 px        = ivec2(gl_GlobalInvocationID.xy);
+    bool  in_bounds = (px.x < int(pc.out_w) && px.y < int(pc.out_h));
+    vec2  dims      = vec2(max(float(pc.out_w), 1.0), max(float(pc.out_h), 1.0));
+    vec2  inv_dims  = vec2(1.0) / dims;
+    vec2  uv        = (vec2(px) + vec2(0.5)) * inv_dims;
+    ivec2 scene_sz  = textureSize(u_SceneIn, 0);
+
+    vec3 scene_lin  = vec3(0.0);
+    bool dlaa_on    = (pc.effect_flags & kFxDlaa) != 0u;
+
+    // Dynamically uniform branch across entire dispatch (safe for workgroup barrier())
+    if (dlaa_on) {
+        uint  lid          = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+        ivec2 group_origin = ivec2(gl_WorkGroupID.xy) * 16;
+        ivec2 max_px       = ivec2(max(int(pc.out_w) - 1, 0), max(int(pc.out_h) - 1, 0));
+
+        // 1. Load 20x20 current tile: full Andreev DLAA on inner 18x18 (1.26x), fast 1-tap on outer 1-px variance apron
+        for (uint idx = lid; idx < 400u; idx += 256u) {
+            uint  sy       = idx / 20u;
+            uint  sx       = idx % 20u;
+            bool  in_18x18 = (sx >= 1u && sx <= 18u && sy >= 1u && sy <= 18u);
+            ivec2 spx      = clamp(group_origin + ivec2(int(sx) - 2, int(sy) - 2), ivec2(0), max_px);
+            s_curr[sy][sx] = eval_scene_linear_with_postfx(spx, inv_dims, scene_sz, in_18x18);
+        }
+        barrier();
+
+        // 2. Run exact 3x3 YCoCg variance-clipped TAA on all 18x18 pixels (1.26x) so RCAS has 100% TAA neighbors
+        for (uint idx = lid; idx < 324u; idx += 256u) {
+            uint  ty  = idx / 18u;
+            uint  tx  = idx % 18u;
+            ivec2 spx = clamp(group_origin + ivec2(int(tx) - 1, int(ty) - 1), ivec2(0), max_px);
+            s_taa[ty][tx] = eval_taa_from_tile(tx, ty, spx, inv_dims);
+        }
+        barrier();
+
+        if (!in_bounds) {
+            return;
+        }
+
+        uint lx = gl_LocalInvocationID.x + 1u;
+        uint ly = gl_LocalInvocationID.y + 1u;
+        vec3 taa_center = s_taa[ly][lx];
+
+        // Write pre-RCAS temporal history strictly for 16x16 interior (zero cross-workgroup write races)
+        imageStore(u_HistorySceneOut, px, vec4(max(sanitize_vec3(taa_center), vec3(0.0)), 1.0));
+
+        // 3. Seam-free HDR-Safe RCAS crispening strictly on 3D scene (NEVER on UI)
+        scene_lin = apply_rcas_hdr_safe(
+            taa_center,
+            s_taa[ly - 1u][lx],
+            s_taa[ly + 1u][lx],
+            s_taa[ly][lx + 1u],
+            s_taa[ly][lx - 1u],
+            pc.dlaa_rcas_sharpness
+        );
+    } else {
+        if (!in_bounds) {
+            return;
+        }
+        scene_lin = eval_scene_linear_with_postfx(px, inv_dims, scene_sz, false);
+    }
+
+    // =========================================================================
+    // 4. Semantic Widescreen UI_2D Sampling (Centered 4:3 HUD, Zero UI Bleed)
+    // =========================================================================
+    float ui_scale  = clamp(pc.ui_x_scale, 0.05, 1.0);
+    float ui_offset = 0.5 * (1.0 - ui_scale);
+    vec2  ui_uv     = vec2((uv.x - ui_offset) / ui_scale, uv.y);
+
+    vec4 ui_srgb = vec4(0.0);
+    if (pc.ui_w > 0u && pc.ui_h > 0u && ui_uv.x >= 0.0 && ui_uv.x <= 1.0) {
+        float expected_ui_w = float(pc.out_w) * ui_scale;
+        if (pc.ui_h == pc.out_h && abs(float(pc.ui_w) - expected_ui_w) < 1.5) {
+            ivec2 ui_px = ivec2(floor(ui_uv * vec2(float(pc.ui_w), float(pc.ui_h))));
+            ui_px = clamp(ui_px, ivec2(0), ivec2(int(pc.ui_w) - 1, int(pc.ui_h) - 1));
+            ui_srgb = texelFetch(u_UiIn, ui_px, 0);
+        } else {
+            ui_srgb = textureLod(u_UiIn, ui_uv, 0.0);
+        }
+        ui_srgb = clamp(sanitize_vec4(ui_srgb), 0.0, 1.0);
+    }
+
+    vec3  ui_lin   = srgb_to_linear(ui_srgb.rgb);
+    float ui_alpha = clamp(ui_srgb.a, 0.0, 1.0);
+
+    // =========================================================================
+    // 5. SDR Output Path (C1-Smooth Shoulder Anchored at 0.85 When Additive PostFX Active)
+    // =========================================================================
+    bool  has_additive_fx = ((pc.effect_flags & (kFxBloom | kFxSsgi | kFxFog)) != 0u);
+    vec3  scene_sdr_lin   = scene_lin;
+    float sdr_peak        = max(scene_sdr_lin.r, max(scene_sdr_lin.g, scene_sdr_lin.b));
+    if (has_additive_fx && sdr_peak > 0.85) {
+        // C1 continuous at 0.85: f(0.85)=0.85, f'(0.85)=1.0, monotonically approaches 1.0
+        float t      = (sdr_peak - 0.85) * (1.0 / 0.15);
+        float mapped = 0.85 + 0.15 * (t / (1.0 + t));
+        scene_sdr_lin *= (mapped / sdr_peak);
+    }
+    scene_sdr_lin = clamp(sanitize_vec3(scene_sdr_lin), 0.0, 1.0);
+
+    vec3 sdr_final_lin  = ui_lin * ui_alpha + scene_sdr_lin * (1.0 - ui_alpha);
+    vec4 sdr_final_srgb = vec4(linear_to_srgb(sdr_final_lin), 1.0);
+
+    bool write_sdr = (pc.output_flags & kOutSdr) != 0u;
+    bool write_hdr = (pc.output_flags & kOutHdr) != 0u;
+    bool write_qa  = (pc.output_flags & kOutQa)  != 0u;
+
+    if (write_sdr) {
+        imageStore(u_FinalSdrOut, px, sdr_final_srgb);
+    }
+    if (write_qa) {
+        imageStore(u_ScenePostFxSdrOut, px, vec4(linear_to_srgb(scene_sdr_lin), 1.0));
+        imageStore(u_UiPlaneAlignedOut, px, vec4(ui_srgb.rgb, ui_alpha));
+    }
+
+    if (!write_hdr && !write_qa) {
+        return;
+    }
+
+    if (pc.hdr_mode == 0u) {
+        if (write_qa) {
+            imageStore(u_QaScenePostFxHdrOut, px, vec4(sanitize_vec3(scene_sdr_lin), 1.0));
+            imageStore(u_QaUiPlaneHdrOut,     px, vec4(sanitize_vec3(ui_lin), ui_alpha));
+            imageStore(u_QaFinalHdrOut,       px, vec4(sanitize_vec3(sdr_final_lin), 1.0));
+        }
+        if (write_hdr) {
+            imageStore(u_FinalHdrOut, px, vec4(sanitize_vec3(sdr_final_lin), 1.0));
+        }
+        return;
+    }
+
+    // =========================================================================
+    // 6. HDR10 (ST.2084 PQ Rec.2020) / scRGB Extended Linear Path
+    //    C1-smooth monotonic curve over [0.85, +inf) approaching max_ratio (zero cliff at 1.0);
+    //    UI_2D composited strictly AFTER scene HDR expansion at 1.0 (= paper_white_nits).
+    // =========================================================================
+    float paper_white = max(pc.paper_white_nits, 1.0);
+    float peak        = max(pc.peak_nits, paper_white);
+    float max_ratio   = clamp(peak / paper_white, 1.0, 8.0);
+
+    vec3  scene_hdr_rel = scene_lin;
+    float peak_ch       = max(scene_lin.r, max(scene_lin.g, scene_lin.b));
+    if (peak_ch > 0.85) {
+        float h = max(max_ratio - 0.85, 0.15);
+        float s = peak_ch - 0.85;
+        // f(0.85)=0.85, f'(0.85)=1.0, f(1.0)≈0.99*max_ratio, smoothly approaches max_ratio as peak_ch->+inf
+        float alpha       = max(2.65 * h - 0.15, 0.0) * (1.0 / (0.15 * 0.15));
+        float u           = s + alpha * (s * s);
+        // Clamp tanh argument to 10.0 (tanh(10.0) == 1.0 in FP32) to prevent exp(2x) overflow -> NaN
+        float target_peak = 0.85 + h * tanh(min(u / h, 10.0));
+        scene_hdr_rel     = scene_lin * (target_peak / peak_ch);
+    }
+    scene_hdr_rel = max(sanitize_vec3(scene_hdr_rel), vec3(0.0));
+
+    vec3 comp_paper_rel = max(sanitize_vec3(ui_lin * ui_alpha + scene_hdr_rel * (1.0 - ui_alpha)), vec3(0.0));
+
+    if (write_qa) {
+        imageStore(u_QaScenePostFxHdrOut, px, vec4(scene_hdr_rel, 1.0));
+        imageStore(u_QaUiPlaneHdrOut,     px, vec4(ui_lin, ui_alpha));
+        imageStore(u_QaFinalHdrOut,       px, vec4(comp_paper_rel, 1.0));
+    }
+
+    if (write_hdr) {
+        if (pc.hdr_mode == 2u) {
+            vec3 scrgb = (comp_paper_rel * paper_white) * (1.0 / 80.0);
+            imageStore(u_FinalHdrOut, px, vec4(max(sanitize_vec3(scrgb), vec3(0.0)), 1.0));
+        } else {
+            vec3 nits    = clamp(comp_paper_rel * paper_white, 0.0, peak);
+            vec3 rgb2020 = vec3(
+                0.6274040 * nits.r + 0.3292820 * nits.g + 0.0433136 * nits.b,
+                0.0690970 * nits.r + 0.9195400 * nits.g + 0.0113612 * nits.b,
+                0.0163916 * nits.r + 0.0880132 * nits.g + 0.8955950 * nits.b
+            );
+            vec3 pq = linear_to_pq_st2084(rgb2020);
+            imageStore(u_FinalHdrOut, px, vec4(sanitize_vec3(pq), 1.0));
+        }
+    }
+}

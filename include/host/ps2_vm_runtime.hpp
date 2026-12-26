@@ -107,6 +107,7 @@ struct VmBootConfig {
     float            paper_white_nits  = 200.0f;
     float            peak_nits         = 1000.0f;
     SmoothMotionMode smooth_motion     = SmoothMotionMode::Off;
+    PostFxConfig     postfx{};
     bool             headless          = true;
     bool             hidden_window     = false;
     bool             enable_vulkan     = true;
@@ -235,6 +236,10 @@ public:
     // QA dump capture & final SDR readback helpers
     [[nodiscard]] bool capture_qa_dump(const QaDumpConfig& qcfg, uint32_t num_frames, std::string& out_error);
     [[nodiscard]] bool readback_final_sdr_rgba8(std::vector<uint8_t>& out_rgba) const;
+
+    // Runtime Next-Gen Post-FX configuration (propagates immediately to VkFrameGraph)
+    void set_postfx_config(const PostFxConfig& postfx) noexcept;
+    [[nodiscard]] const PostFxConfig& postfx_config() const noexcept { return cfg_.postfx; }
 
     // Subsystem accessors
     [[nodiscard]] ps2::ee::FastMemArena&           arena() noexcept { return arena_; }

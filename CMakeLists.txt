@@ -149,7 +149,11 @@ set(PS2_CANONICAL_SHADERS
     "src/gs_vk/shaders/gs_z_r32_to_d32.frag"
     "src/gs_vk/shaders/gs_smooth_motion_me.comp"
     "src/gs_vk/shaders/gs_smooth_motion_interp.comp"
-    "src/gs_vk/shaders/gs_postfx_hdr_ui.comp"
+    "src/gs_vk/shaders/gs_postfx_gtao_ssgi.comp"
+    "src/gs_vk/shaders/gs_postfx_fog_pcss.comp"
+    "src/gs_vk/shaders/gs_postfx_bloom_down.comp"
+    "src/gs_vk/shaders/gs_postfx_bloom_up.comp"
+    "src/gs_vk/shaders/gs_postfx_dlaa_compose.comp"
 )
 
 set(_PS2_COMPILED_SPV_FILES "")
@@ -415,6 +419,13 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
     endif()
     ps2_register_test_suite(ps2_port_sdk_tests "ps2_port_sdk_tests.cpp" "Phase6;PortSDK;Hooks;NativeMenu;PcInput;PromptIcons;Cursor;L10nVWF")
     ps2_register_test_suite(ps2_vm_runtime_tests "ps2_vm_runtime_tests.cpp" "Phase7;VmRuntime;EeKernel;Dmac10Ch;IopHooks;Spu2Bus;SifRpc;Vif1Vu1Gif;MpegHle")
+    ps2_register_test_suite(ps2_nextgen_postfx_tests "ps2_nextgen_postfx_tests.cpp" "Phase8;PostFX;GTAO;SSGI;PCSS;VolFog;Bloom;DLAA;RCAS;BandwidthOpt;AgyVision")
+    if(TARGET ps2_nextgen_postfx_tests AND TARGET ps2_next_host)
+        target_compile_definitions(ps2_nextgen_postfx_tests PRIVATE
+            PS2_HOST_EXE="$<TARGET_FILE:ps2_next_host>"
+        )
+        add_dependencies(ps2_nextgen_postfx_tests ps2_next_host)
+    endif()
 endif()
 
 # ============================================================================

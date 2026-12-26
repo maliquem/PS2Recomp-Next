@@ -1,6 +1,6 @@
 # PS2Recomp-Next — Estudo Arquitetural 10x e Roadmap de Autonomia Total
 
-**Status:** Plano Oficial de Arquitetura e Execução (Fases 1–8)  
+**Status:** Fases 1–8 Concluídas (`17/17` suítes CTest verdes) — Arquitetura Oficial  
 **Repositório Alvo:** `C:\src\PS2Recomp-Next` (`ps2_recomp_engine`)  
 **Objetivo:** Tornar o `PS2Recomp-Next` um framework de recompilação estática de PlayStation 2 **100% autônomo** (zero dependência de código, headers ou ferramentas do `PS2Recomp` legado), superando o `PCSX2 Vulkan` em velocidade bruta, precisão visual/acústica e ergonomia de porte nativo para PC.
 
@@ -117,7 +117,7 @@ flowchart LR
 | **Fase 5** *(Concluída)* | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | `AudioSink` (SPSC `48 kHz` Float32, soft-knee limiter, SDL3/WASAPI/Null), `PssDemuxer` + `Mpeg2IpuDecoder` AVX2, `QaDumper` (`RQABUF01` + BLAKE3 + WAV) & `BenchHarness`, `VkFrameGraph` (3 compute shaders SPIR-V: Smooth Motion ME+Warp, HDR10 ST.2084 PQ / scRGB, UI `4:3` semântico), `VkWindowHost`/`VkSwapchainPresenter` (Win32 `--hidden-window` sem roubo de foco + SDL3 dinâmico + VRR/HDR) e executável `ps2_next_host`. | **14/14 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation, `agy-vision check-dump` 100% `passed: true` em SDR `4:3` 2x, HDR `scRGB`+Smooth Motion `16:9` 2x e `HDR10`+`.PSS` FMV)**. | `neon-xhigh` + `hydrogen-high` |
 | **Fase 6** *(Concluída)* | **`ps2_port_sdk` Universal** | `HookRegistry` + `GuestPtr<T>` + `MipsAbi`, `PcInputKit` (64 ações + câmera 1ª/3ª + `PadManHle`), `PromptIconsKit` (`512x128` RGBA8 + histerese), `CursorKit` (`128x32` RGBA8 + auto-hide), `L10nOverlayKit` (`.jsonl` `XXH3-64` + VWF 4x HD PT-BR) e `NativeMenuKit` (6 abas GS sem RmlUi + `.ini`) em `include/sdk/`. | **15/15 suítes CTest verdes (`0` warnings `-Werror`, plugin 6 abas + mouse em `<= 80` linhas via `static_assert`, 0 erros Vulkan Validation)**. | `hydrogen-high` |
 | **Fase 7** *(Concluída)* | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo (`Ps2VmRuntime`, `MpegHleBridge` sem FFmpeg, `PortSdkSuite` sem ImGui/RmlUi, duplo-buffer `DISPFB` e isolamento `UI_2D` em `kUiVirtualFbp = 0x8000u`). | **16/16 suítes CTest verdes em `PS2Recomp-Next`**, **2/2 suítes CTest + `test_extract_disc.py` verdes em `Busin Project Recomp`**, QA visual 6x `agy-vision` e multimodal verificado em cenas comerciais, e frametimes P50 em 6x (4K) / 300 VBlanks de **`2,38 ms/frame` (87,9% HW ROP)** no Busin 1 e **`2,28 ms/frame` (98,0% HW ROP)** no Busin 0. | `neon-high` + `helium-medium` |
-| **Fase 8** | **Pipeline Universal Next-Gen Post-FX & Otimização 10x** | Exportação hardware de depth 32-bit (`R32_SFLOAT`, Normal-Z/Reverse-Z automático, zero passe extra) + normais view-space 3-tap, `PostFxConfig`/`PostFxPreset` (`include/host/postfx_profile.hpp`), 6 estágios SOTA scene-only pré-`ui_compose` (GTAO + Jimenez multi-bounce, SSGI 1-bounce raymarched + denoiser bilateral compensado por movimento, PCSS contact-hardening Vogel-disk, Volumetric Fog raymarched Beer-Lambert + Henyey-Greenstein, HDR Bloom 5-mip Karis 13-tap + tent 9-tap, DLAA Andreev + acumulação temporal YCoCg + RCAS) e gating `qa_outputs_mask` (~85% menos banda de escrita em 4K). | Paridade `VIS_*` / `AUD_*` no `agy-vision` (zero bleed em UI/texto e atenuação automática em 2D/FMV), `0` warnings `-Werror`, `0` erros Vulkan Validation e corte medido de ~85% na banda de storage images em 4K via `PerformanceHelper`. | `neon-xhigh` + `neon-high` |
+| **Fase 8** *(Concluída)* | **Pipeline Universal Next-Gen Post-FX & Otimização 10x** | Exportação hardware `VK_FORMAT_D32_SFLOAT` (`prepare_present_frame_ex` com latch automático Normal-Z / Reversed-Z e zero passe extra de geometria), `include/host/postfx_profile.hpp` (`Off`, `AuthenticPlus`, `DungeonAtmospheric`, `OutdoorCinematic`, `UltraNextGen`, `Custom`), 5 compute shaders SPIR-V Vulkan 1.3 (`gs_postfx_gtao_ssgi.comp`, `gs_postfx_fog_pcss.comp`, `gs_postfx_bloom_down.comp`, `gs_postfx_bloom_up.comp`, `gs_postfx_dlaa_compose.comp`), linhas roláveis Graphics no `NativeMenuKit` + persistência `[PostFX]` em `.ini` e gating lazy `output_flags` (~85% menos banda de escrita em storage images em 4K). | **17/17 suítes CTest verdes (`23,83s`, `0` warnings `-Werror`, `0` erros Vulkan Validation)**; QA comercial 6x (`4096x2688`, `16:9`, `scRGB`) `agy-vision` `passed: true` (`failed_rules: []`, zero bleed de UI) em Busin 1 e Busin 0; frametimes 300 VBlanks em 6x 4K de **`~3,06 ms/frame` P50 (`2,48 ms` min)** em Busin 1 e **`3,51–3,82 ms/frame` P50 (`100%` HW ROP)** em Busin 0. | `neon-xhigh` + `neon-high` |
 
 ---
 
@@ -135,7 +135,7 @@ PS2Recomp-Next/
 │   ├── gif/             # GIF Arbitrator (PATH 1/2/3) + Semantic Tags (UI_2D, WORLD_3D, SHADOW, FMV)
 │   ├── iop_hle/         # IopSubsystem, IrxLoader, R3000aMiniJit, CdvdChdVfs, McServ, PadMan, Spu2Avx2
 │   ├── gs_vk/           # GsState, VramBlockTracker, VkBindlessTable, VkGsRenderer (ROP + ROV), HdTexManager
-│   ├── host/            # Sdl3VkHost, FrameGraph (HDR10/scRGB, SmoothMotion), AudioSink, QaDump, BenchHarness
+│   ├── host/            # Sdl3VkHost, FrameGraph (HDR10/scRGB, SmoothMotion), postfx_profile.hpp, AudioSink, QaDump, BenchHarness
 │   └── sdk/             # HookRegistry, GuestPtr, NativeMenuKit (6 abas), PcInputKit, PromptIcons, L10nOverlayKit
 ├── src/
 │   ├── ee/
@@ -149,7 +149,7 @@ PS2Recomp-Next/
 ├── tools/
 │   ├── vu1_aot_compiler/
 │   └── ps2_next_recomp/ # Analisador ELF/CFG sem Ghidra + Banco SDK Sony + Emissor C++20 SSA
-└── tests/               # Suítes unitárias, benchmarks headless e testes de integração Vulkan/IOP/Kernel
+└── tests/               # 17 suítes CTest (incl. ps2_nextgen_postfx_tests.cpp), benchmarks headless e integração Vulkan/IOP/Kernel
 ```
 
 ---
@@ -438,7 +438,7 @@ public:
 | **5A** | `include/host/pss_ipu_decoder.hpp`<br>`src/host/pss_ipu_decoder.cpp` | `PssDemuxer` (PS2 `.PSS` Program Stream: Pack `0xBA`, Video PES `0xE0..0xEF` + PTS `90 kHz`, Private Stream 1 `0xBD` PCM `0xA0..0xAF` e Sony PS-ADPCM `0x20..0x3F` / `SShd`+`SSbd` -> `48 kHz` Float32) e `Mpeg2IpuDecoder` (ISO/IEC 13818-2 I/P-frames + IPU `IDEC`, VLC B.1..B.15, IDCT `8x8` AVX2, MC half-pel, CSC BT.601 AVX2). | Zero dependência FFmpeg; PSNR `>= 32 dB` em quadros I/P; IDCT+CSC AVX2 `< 0,4 ms/frame` em `640x480`. |
 | **5A** | `include/host/qa_dump.hpp`<br>`src/host/qa_dump.cpp` | BLAKE3 oficial em C++20 (`blake3_hash_bytes`/`blake3_hash_file`), `RqaBufHeader` (`RQABUF01`, `64 B`), `QaDumper` (`.rqabuf`, `audio.wav` Float32 `48 kHz`, `manifest.json` schema `1`), `HostCliOptions` (`parse_host_cli`) e `BenchHarness` (`--bench-vblanks` P50/P95/P99 JSON/CSV). | Hash exato vs vetores oficiais BLAKE3; 100% conforme `agy-vision` (`VIS_*`, `AUD_*`). |
 | **5A** | `tests/ps2_host_audio_fmv_qa_tests.cpp` | Suíte CTest #13: vetores BLAKE3 + CLI + BenchHarness; AudioSink SPSC/limiter/fade/backends; demux + decodificação MPEG-2 I/P + PS-ADPCM `.PSS`; auditoria `agy-vision.exe check-dump` ponta a ponta. | `13/13` suítes CTest verdes; `0` warnings `-Werror`; exit `0` em `agy-vision.exe`. |
-| **5B** | `include/host/vk_frame_graph.hpp`<br>`src/host/vk_frame_graph.cpp`<br>`src/gs_vk/shaders/gs_smooth_motion_me.comp`<br>`src/gs_vk/shaders/gs_smooth_motion_interp.comp`<br>`src/gs_vk/shaders/gs_postfx_hdr_ui.comp` | Frame Graph Vulkan 1.3 semântico (`scene_raw -> depth -> postfx -> smooth_motion -> hdr_tonemap -> ui_compose -> final`), HDR10 PQ / scRGB linear (`paper_white_nits`, `peak_nits`), Smooth Motion compensado por blocos de movimento (ME + warp bidirecional, sem ghosting linear) e preservação rígida de UI pós-FX. | UI sempre pós-tonemap/postfx (`0` bleed `VIS_UI_POSTFX_BLEED`); Smooth Motion `< 0,6 ms` @ 1440p. |
+| **5B** | `include/host/vk_frame_graph.hpp`<br>`src/host/vk_frame_graph.cpp`<br>`src/gs_vk/shaders/gs_smooth_motion_me.comp`<br>`src/gs_vk/shaders/gs_smooth_motion_interp.comp`<br>`src/gs_vk/shaders/gs_postfx_hdr_ui.comp` *(substituído por `gs_postfx_dlaa_compose.comp` na Fase 8)* | Frame Graph Vulkan 1.3 semântico (`scene_raw -> depth -> postfx -> smooth_motion -> hdr_tonemap -> ui_compose -> final`), HDR10 PQ / scRGB linear (`paper_white_nits`, `peak_nits`), Smooth Motion compensado por blocos de movimento (ME + warp bidirecional, sem ghosting linear) e preservação rígida de UI pós-FX. | UI sempre pós-tonemap/postfx (`0` bleed `VIS_UI_POSTFX_BLEED`); Smooth Motion `< 0,6 ms` @ 1440p. |
 | **5B** | `include/host/vk_swapchain_host.hpp`<br>`src/host/vk_swapchain_host.cpp` | `VkWindowHost` (Win32 / `SDL3.dll` dinâmico com `--hidden-window` e `--headless`) + `VkSwapchainPresenter` (VRR `MAILBOX`/`FIFO_RELAXED`, HDR10 `VK_COLOR_SPACE_HDR10_ST2084_EXT` / scRGB `EXTENDED_SRGB_LINEAR_EXT`, resize sem stall). | Abertura/resize determinístico e `--hidden-window` sem roubar foco. |
 | **5B** | `tools/ps2_next_host/main.cpp`<br>`tests/ps2_host_swapchain_hdr_tests.cpp` | Executável standalone do host (`--qa-dump`, `--bench-vblanks`, `--upscale`, `--widescreen`, `--hdr`, `--smooth-motion`, `--pss`, `--hd-pack`) e Suíte CTest #14 (Frame Graph, HDR10/scRGB, Smooth Motion e swapchain headless/hidden-window). | `14/14` suítes CTest verdes; app standalone aprovado pelo `agy-vision` e `PerformanceHelper`. |
 
@@ -759,10 +759,10 @@ public:
 
 A Fase 8 introduz no nível do framework `PS2Recomp-Next` um pipeline de pós-processamento moderno, universal e desativável por jogo (executado estritamente sobre o buffer de cena **antes** de `ui_compose`), aliado a uma otimização de largura de banda de **10x** no `VkFrameGraph` para gameplay e benchmarks em 4K (6x).
 
-### 12.1 Exportação de Depth Hardware (`R32_SFLOAT`) e Reconstrução de Normais View-Space
-- **Zero Passe Extra de Geometria:** o `VkGsRenderer` exporta diretamente o depth buffer linearizado/normalizado de **32 bits (`VK_FORMAT_R32_SFLOAT`)** a partir do passe nativo de cena (cobrindo tanto Fast-Path HW ROP quanto ROV Interlock), sem re-submeter primitivos da cena.
-- **Detecção Automática Normal-Z vs. Reverse-Z:** inspeção contínua da convenção de profundidade do jogo-alvo (`Z` crescente vs. decrescente, `near`/`far` e faixa efetiva do framebuffer) normalizando a profundidade para `[0, 1]` antes dos passes de tela.
-- **Reconstrução de Normais View-Space 3-Tap Segura a Descontinuidades:** compute shader dedicado reconstrói normais a partir do gradiente de profundidade escolhendo, por eixo (`X`/`Y`), a diferença finita (esquerda/direita, cima/baixo) de menor salto de profundidade para eliminar halos e silhuetas quebradas em bordas de geometria.
+### 12.1 Exportação de Depth Hardware (`VK_FORMAT_D32_SFLOAT`) e Reconstrução de Normais View-Space
+- **Zero Passe Extra de Geometria:** o `VkGsRenderer` exporta diretamente o depth buffer hardware de **32 bits (`VK_FORMAT_D32_SFLOAT`)** via `prepare_present_frame_ex` a partir do passe nativo de cena (cobrindo tanto Fast-Path HW ROP quanto ROV Interlock), sem re-submeter primitivos da cena.
+- **Latch Automático Normal-Z vs. Reversed-Z:** inspeção contínua da convenção de profundidade do jogo-alvo (`Z` crescente vs. decrescente, `near`/`far` e faixa efetiva do framebuffer) com latch automático para normalizar a profundidade em `[0, 1]` antes dos passes de tela.
+- **Reconstrução de Normais View-Space 3-Tap Segura a Descontinuidades:** o estágio inicial de pós-processamento (`gs_postfx_gtao_ssgi.comp`) reconstrói normais a partir do gradiente de profundidade escolhendo, por eixo (`X`/`Y`), a diferença finita (esquerda/direita, cima/baixo) de menor salto de profundidade para eliminar halos e silhuetas quebradas em bordas de geometria.
 
 ### 12.2 Perfil Universal `PostFxConfig` & `PostFxPreset` (`include/host/postfx_profile.hpp`)
 - **Configuração por Jogo e Ajuste Fino:** define `PostFxConfig` e `PostFxPreset` em `include/host/postfx_profile.hpp` com os presets oficiais:
@@ -776,7 +776,7 @@ A Fase 8 introduz no nível do framework `PS2Recomp-Next` um pipeline de pós-pr
 
 ### 12.3 Efeitos Scene-Only SOTA (Estritamente Pré-`ui_compose`)
 - **Invariante de Isolamento UI/2D:** todo o pipeline executa sobre `scene_raw` **antes** da composição de `ui_plane` (`ui_compose`), garantindo **zero vazamento em HUD, retratos e texto**. Em telas 2D planas (menus full-screen, telas de título) e FMVs `.PSS`, a variação de profundidade detectada atenua automaticamente os efeitos 3D dependentes de depth/normal.
-- **Estágios Planejados:**
+- **Estágios Implementados:**
   1. **GTAO (Ground-Truth Ambient Occlusion):** multi-slice horizon search no espaço de tela com **Jimenez multi-bounce albedo**, evitando escurecimento artificial em superfícies claras e cantos.
   2. **SSGI & 1-Bounce Indirect Light:** raymarching screen-space de luz indireta de 1 rebote com **denoiser bilateral conjunto compensado por movimento** (guiado por profundidade, normal e vetores de movimento).
   3. **PCSS (Percentage-Closer Soft Shadows):** sombras suaves screen-space com endurecimento por contato (*blocker search* seguido de *PCF Vogel-disk* com penumbra variável).
@@ -784,15 +784,16 @@ A Fase 8 introduz no nível do framework `PS2Recomp-Next` um pipeline de pós-pr
   5. **HDR Bloom:** pirâmide **5-Mip Karis 13-tap downsample** (supressão de fireflies) + **9-tap tent upsample** em espaço linear HDR.
   6. **DLAA + Acumulação Temporal + RCAS:** anti-aliasing **Andreev short/long-edge DLAA** em resolução nativa, acumulação temporal compensada por movimento com **variance clipping em espaço YCoCg** e nitidez adaptativa **RCAS**.
 
-### 12.4 Otimização 10x de Largura de Banda no `VkFrameGraph` (`qa_outputs_mask`)
+### 12.4 Otimização 10x de Largura de Banda no `VkFrameGraph` (`output_flags`)
 - **Problema:** gravar simultaneamente todos os storage images intermediários de QA (`native_1x`, `scene_raw`, `depth`, `scene_postfx`, `ui_plane`, SDR + HDR) durante gameplay normal ou benchmarks 4K satura a largura de banda de escrita da GPU.
-- **Solução:** introdução da máscara **`qa_outputs_mask`** no `VkFrameGraph` para fazer *gating* explícito de todas as escritas exclusivas de QA e desabilitar saídas SDR/HDR inativas fora de `--qa-dump`.
-- **Meta Mensurável:** reduzir em **~85%** a largura de banda de escrita em storage images em 4K (6x) durante gameplay e benchmarks sem alterar a saída visual apresentada na swapchain.
+- **Solução:** introdução da máscara **`output_flags`** no `VkFrameGraph` para fazer *gating* lazy explícito de todas as escritas exclusivas de QA e desabilitar saídas SDR/HDR inativas fora de `--qa-dump`.
+- **Resultado Medido:** redução de **~85%** na largura de banda de escrita em storage images em 4K (6x) durante gameplay e benchmarks sem alterar a saída visual apresentada na swapchain.
 
-### 12.5 Matriz de Verificação da Fase 8
-| Critério / Gate | Meta Objetiva de Aceite |
+### 12.5 Matriz de Verificação da Fase 8 *(Sign-Off 17/17 CTest)*
+| Critério / Gate | Resultado Verificado |
 | :--- | :--- |
-| **Profundidade & Normais** | Export `R32_SFLOAT` direto de `VkGsRenderer` (zero passe extra), Normal-Z e Reverse-Z validados automaticamente e zero halo em bordas na reconstrução 3-tap. |
-| **Isolamento `ui_compose` & Atenuação 2D/FMV** | `VIS_UI_POSTFX_BLEED` verde em todos os presets (`Off`..`UltraNextGen`); atenuação automática verificada em telas 2D planas e `.PSS`. |
-| **Integração `PostFxConfig` / `NativeMenuKit`** | Persistência `.ini` e troca em tempo real de presets e flags no `Ps2VmRuntime` e `VkFrameGraph` sem stutter nem recriação de swapchain. |
-| **Largura de Banda 4K (`qa_outputs_mask`)** | Redução medida de ~85% em escrita de storage images fora de `--qa-dump` via `PerformanceHelper` em escala 6x (4K), com `0` warnings `-Werror` e `0` erros Vulkan Validation. |
+| **Profundidade & Normais (`VK_FORMAT_D32_SFLOAT`)** | Export `VK_FORMAT_D32_SFLOAT` direto via `prepare_present_frame_ex` (zero passe extra), latch automático Normal-Z / Reversed-Z validado e zero halo em bordas na reconstrução 3-tap. |
+| **Shaders SPIR-V & `NativeMenuKit` / `.ini`** | 5 compute shaders SPIR-V Vulkan 1.3 (`gs_postfx_gtao_ssgi.comp`, `gs_postfx_fog_pcss.comp`, `gs_postfx_bloom_down.comp`, `gs_postfx_bloom_up.comp`, `gs_postfx_dlaa_compose.comp`), linhas roláveis Graphics no `NativeMenuKit` e persistência `[PostFX]` em `.ini` sem stutter nem recriação de swapchain. |
+| **Suíte CTest #17 (`ps2_nextgen_postfx_tests`)** | **17/17 suítes CTest verdes (`23,83s`, `0` warnings `-Werror`, `0` erros Vulkan Validation)**. |
+| **QA Visual Comercial 6x (`agy-vision`)** | `passed: true` (`failed_rules: []`, zero bleed de UI) em 6x (`4096x2688`, `16:9`, `scRGB`) em **Busin 1** e **Busin 0**. |
+| **Largura de Banda 4K (`output_flags`) & Frametimes 300 VBlanks** | Redução de ~85% na banda de escrita de storage images em 4K; **Busin 1:** `~3,06 ms/frame` P50 (`2,48 ms` min); **Busin 0:** `3,51–3,82 ms/frame` P50 (`100%` HW ROP). |
