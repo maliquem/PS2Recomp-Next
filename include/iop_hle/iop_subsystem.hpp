@@ -76,6 +76,18 @@ public:
                                               bool                            execute_start = true);
     [[nodiscard]] IoprpLoadResult apply_ioprp_image(const uint8_t* img_data, std::size_t img_size);
 
+    // Deterministic FNV-1a module PC code hooks (resolved automatically on load and retroactive to loaded modules)
+    void add_code_hook(uint64_t module_fnv1a_hash, uint32_t offset, IopCodeHookFn hook);
+    void clear_code_hooks() noexcept;
+
+    // SPU2 4-Bus Audio Routing forwarders
+    void set_voice_bus(uint32_t core, uint32_t voice, Spu2AudioBus bus) noexcept { spu2_.set_voice_bus(core, voice, bus); }
+    [[nodiscard]] Spu2AudioBus voice_bus(uint32_t core, uint32_t voice) const noexcept { return spu2_.voice_bus(core, voice); }
+    void set_input_bus(uint32_t core, Spu2AudioBus bus) noexcept { spu2_.set_input_bus(core, bus); }
+    void set_bus_gain(Spu2AudioBus bus, float gain) noexcept { spu2_.set_bus_gain(bus, gain); }
+    [[nodiscard]] float bus_gain(Spu2AudioBus bus) const noexcept { return spu2_.bus_gain(bus); }
+    [[nodiscard]] uint64_t bus_samples(Spu2AudioBus bus) const noexcept { return spu2_.bus_samples(bus); }
+
     // Unified SIF RPC dispatcher (guest .IRX registered servers first, Fast-HLE services second)
     [[nodiscard]] SifRpcCompletion dispatch_sif_rpc(const SifRpcRequest& req) noexcept;
 
@@ -85,6 +97,9 @@ public:
                    std::size_t audio_frames   = 800u,
                    int16_t*    out_pcm16_lr   = nullptr,
                    float*      out_float32_lr = nullptr) noexcept;
+
+    // Cooperatively pumps runnable IOP threads (e.g. newly spawned IRX RPC server threads)
+    void step_threads(uint32_t slice_cycles = 65536u, uint32_t max_slices = 8u) noexcept;
 
     // Subsystem component accessors
     [[nodiscard]] IopCore&       core() noexcept { return core_; }
@@ -116,7 +131,16 @@ public:
     [[nodiscard]] bool deserialize_spu2_chunk(const uint8_t* data, std::size_t size);
 
 private:
+    struct PendingCodeHook {
+        uint64_t      module_hash = 0u;
+        uint32_t      offset      = 0u;
+        IopCodeHookFn fn{};
+    };
+
     void wire_callbacks() noexcept;
+    void bind_hooks_for_module(const LoadedIrxModule& mod);
+    void resolve_all_code_hooks();
+    static void on_irx_relocated_trampoline(void* user, const LoadedIrxModule& mod);
     [[nodiscard]] uint32_t find_module_gp(uint32_t func_addr) const noexcept;
 
     static void on_dmac_channel_start(void* user, IopCore& core, uint32_t channel) noexcept;
@@ -135,6 +159,7 @@ private:
 
     R3000aState                  active_state_{};
     std::vector<LoadedIrxModule> loaded_modules_{};
+    std::vector<PendingCodeHook> pending_code_hooks_{};
 };
 
 } // namespace ps2::iop

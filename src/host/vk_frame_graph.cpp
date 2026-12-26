@@ -907,12 +907,13 @@ bool VkFrameGraph::execute_frame(VkImage       curr_scene_img,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, curr_scene_layout);
     }
 
-    // 2. Copy external ui_plane_img -> internal ui_src_ (or clear 1x1 transparent)
-    cmd_image_barrier2(cmd_buf_, ui_src_.image,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       ui_src_.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    // 2. Copy external ui_plane_img -> internal ui_src_ (seed initial UNDEFINED ui_src_ once;
+    //    skip full-resolution idle clears since gs_postfx_hdr_ui.comp skips u_UiIn when pc.ui_w == 0)
     if (has_ui) {
+        cmd_image_barrier2(cmd_buf_, ui_src_.image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           ui_src_.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         cmd_image_barrier2(cmd_buf_, ui_plane_img,
                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -930,16 +931,25 @@ bool VkFrameGraph::execute_frame(VkImage       curr_scene_img,
                                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ui_layout);
         }
-    } else {
+        cmd_image_barrier2(cmd_buf_, ui_src_.image,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ui_src_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    } else if (ui_src_.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        cmd_image_barrier2(cmd_buf_, ui_src_.image,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0u,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue zero{};
         VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         vkCmdClearColorImage(cmd_buf_, ui_src_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1u, &rng);
+        cmd_image_barrier2(cmd_buf_, ui_src_.image,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ui_src_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-    cmd_image_barrier2(cmd_buf_, ui_src_.image,
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    ui_src_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     // 3. Seed prev_scene_ from curr_scene_ on first frame so frame 0 has exact zero motion
     if (!has_prev_scene_) {

@@ -138,6 +138,15 @@ enum class AdsrStage : uint8_t {
     Release = 4
 };
 
+// 4-Bus Logical Audio Routing for Per-Voice / Per-Core-ADMA Mixing & MusicTickGate Pacing
+enum class Spu2AudioBus : uint8_t {
+    Master  = 0,
+    Music   = 1,
+    Effects = 2,
+    Voice   = 3,
+    Count   = 4
+};
+
 // ============================================================================
 // Spu2VoiceBankSoA: 32-Byte-Aligned Structure-of-Arrays for 48 SPU2 Voices
 // (Core 0: voices 0..23, Core 1: voices 24..47)
@@ -299,6 +308,15 @@ public:
 
     [[nodiscard]] bool has_active_audio() const noexcept;
 
+    // 4-Bus Per-Voice & Per-Core ADMA Audio Routing + Per-Bus Gain & Sample Counters
+    void set_voice_bus(uint32_t core, uint32_t voice, Spu2AudioBus bus) noexcept;
+    [[nodiscard]] Spu2AudioBus voice_bus(uint32_t core, uint32_t voice) const noexcept;
+    void set_input_bus(uint32_t core, Spu2AudioBus bus) noexcept;
+    [[nodiscard]] Spu2AudioBus input_bus(uint32_t core) const noexcept;
+    void set_bus_gain(Spu2AudioBus bus, float gain) noexcept;
+    [[nodiscard]] float bus_gain(Spu2AudioBus bus) const noexcept;
+    [[nodiscard]] uint64_t bus_samples(Spu2AudioBus bus) const noexcept;
+
     void set_qa_tap_enabled(bool enabled) noexcept;
     [[nodiscard]] bool qa_tap_enabled() const noexcept { return qa_tap_enabled_; }
     void clear_qa_tap() noexcept;
@@ -448,6 +466,12 @@ private:
 
     Spu2IrqCallback irq_cb_{};
     uint64_t        irq_count_ = 0u;
+
+    // 4-Bus Per-Voice / Per-Core ADMA Routing, Linear Gain & Active Sample Counters
+    std::array<uint8_t, Spu2VoiceBankSoA::kTotalVoices> voice_bus_{};
+    std::array<uint8_t, 2u>                             input_bus_{};
+    std::array<float, 4u>                               bus_gain_{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<uint64_t, 4u>                            bus_samples_{0u, 0u, 0u, 0u};
 
     // Pre-limiter 48 kHz IEEE Float32 stereo QA tap ring
     bool               qa_tap_enabled_   = false;

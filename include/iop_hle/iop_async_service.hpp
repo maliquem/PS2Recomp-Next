@@ -18,6 +18,7 @@ class IopSubsystem;
 enum class SifServiceId : uint32_t {
     CdvdInit   = 0x80000592u,
     CdvdRead   = 0x80000593u,
+    CdvdNCmd   = 0x80000595u,
     CdvdSearch = 0x80000597u,
     PadMan     = 0x80000100u,
     McServ     = 0x80000400u,

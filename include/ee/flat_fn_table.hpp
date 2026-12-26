@@ -74,6 +74,8 @@ public:
         return lookup(guest_pc) != unmapped_handler_;
     }
 
+    [[nodiscard]] const RecompFn* const* l1_pages() const noexcept { return l1_.data(); }
+
     void set_unmapped_handler(RecompFn handler) noexcept {
         const RecompFn old_h = unmapped_handler_;
         const RecompFn new_h = (handler != nullptr) ? handler : &default_unmapped_handler;

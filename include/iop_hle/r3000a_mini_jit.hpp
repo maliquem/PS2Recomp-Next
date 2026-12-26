@@ -6,9 +6,32 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace ps2::iop {
+
+class IopSubsystem;
+
+struct IopCodeHookContext {
+    IopSubsystem* iop         = nullptr;
+    uint32_t*     gpr         = nullptr; // 32 GPRs of active R3000aState
+    uint32_t      pc          = 0u;      // modifiable: if changed by hook, redirects execution immediately!
+    uint32_t      module_base = 0u;
+    uint64_t      module_hash = 0u;
+};
+
+using IopCodeHookFn = std::function<void(IopCodeHookContext&)>;
+
+struct ResolvedIopCodeHook {
+    uint32_t      phys_pc     = 0u;
+    uint32_t      module_base = 0u;
+    uint64_t      module_hash = 0u;
+    IopSubsystem* iop         = nullptr;
+    IopCodeHookFn fn{};
+};
 
 enum class JitMode : uint8_t {
     ForceInterpreter = 0,
@@ -78,6 +101,15 @@ public:
     void reset_stats() noexcept { stats_ = JitStats{}; }
     [[nodiscard]] bool has_executable_buffer() const noexcept { return code_buf_ != nullptr; }
 
+    // O(1) page-masked IOP PC code hooks (zero overhead on unhooked pages, deterministic in JIT & Interpreter)
+    void add_resolved_code_hook(uint32_t phys_pc, ResolvedIopCodeHook hook);
+    void clear_code_hooks() noexcept;
+    [[nodiscard]] bool has_code_hook_on_page(uint32_t page_idx) const noexcept {
+        return (page_idx < IopCore::kPageCount) && (hooked_page_mask_[page_idx] != 0u);
+    }
+    [[nodiscard]] bool has_code_hook_at(uint32_t phys_pc) const noexcept;
+    [[nodiscard]] std::size_t resolved_code_hook_count() const noexcept { return code_hooks_.size(); }
+
 private:
     struct BlockEntry {
         JitBlockFn fn                     = nullptr;
@@ -95,12 +127,15 @@ private:
 
     BlockEntry* get_or_alloc_entry(uint32_t phys_pc);
     bool compile_block(IopCore& core, uint32_t start_pc, BlockEntry& entry) noexcept;
+    bool try_fire_code_hook(R3000aState& state) noexcept;
 
     JitMode   mode_      = JitMode::TieredX64;
     uint8_t*  code_buf_  = nullptr;
     std::size_t code_cap_  = 0u;
     std::size_t code_used_ = 0u;
     std::array<std::unique_ptr<BlockPage>, IopCore::kPageCount> pages_{};
+    std::array<uint8_t, IopCore::kPageCount>                    hooked_page_mask_{};
+    std::unordered_map<uint32_t, std::vector<ResolvedIopCodeHook>> code_hooks_{};
     JitStats  stats_{};
 };
 

@@ -313,7 +313,9 @@ public:
         VkImageBlit   blit{};
     };
 
-    static constexpr uint32_t kFramesInFlight = 2u;
+    static constexpr uint32_t kFramesInFlight  = 2u;
+    static constexpr uint32_t kGuestVramBlocks = 16384u; // 4 MiB guest GS VRAM = 0x0000..0x3FFF (virtual FBs >= 0x4000u)
+    using PreSubmitHook = void (*)(void* user);
 
 private:
     struct FrameSlot {
@@ -337,6 +339,42 @@ private:
         uint64_t        frame_segments        = 0;
         uint64_t        frame_self_rtt_copies = 0;
         uint64_t        frame_hd_copies       = 0;
+        uint64_t        reported_draws        = 0;
+        uint64_t        reported_cmds         = 0;
+        uint64_t        reported_fast_draws   = 0;
+        uint64_t        reported_rov_draws    = 0;
+        uint64_t        reported_transitions  = 0;
+        uint64_t        reported_render_passes = 0;
+        uint64_t        reported_segments     = 0;
+        uint64_t        reported_self_rtt_copies = 0;
+        uint64_t        reported_hd_copies    = 0;
+        VkDeviceSize    flushed_upload_bytes  = 0;
+        double          last_wait_ms          = 0.0;
+        double          last_gpu_ms           = 0.0;
+
+        void reset_pass_telemetry() noexcept {
+            frame_draws              = 0;
+            frame_cmds               = 0;
+            frame_fast_draws         = 0;
+            frame_rov_draws          = 0;
+            frame_transitions        = 0;
+            frame_render_passes      = 0;
+            frame_segments           = 0;
+            frame_self_rtt_copies    = 0;
+            frame_hd_copies          = 0;
+            reported_draws           = 0;
+            reported_cmds            = 0;
+            reported_fast_draws      = 0;
+            reported_rov_draws       = 0;
+            reported_transitions     = 0;
+            reported_render_passes   = 0;
+            reported_segments        = 0;
+            reported_self_rtt_copies = 0;
+            reported_hd_copies       = 0;
+            flushed_upload_bytes     = 0;
+            last_wait_ms             = 0.0;
+            last_gpu_ms              = 0.0;
+        }
         VkImage         present_img         = VK_NULL_HANDLE;
         VkDeviceMemory  present_mem  = VK_NULL_HANDLE;
         VkImageView     present_view = VK_NULL_HANDLE;
@@ -436,6 +474,16 @@ private:
         uint8_t has_texa_ovr = 0u;
     };
 
+    struct HostTexture {
+        VkImage        img     = VK_NULL_HANDLE;
+        VkDeviceMemory mem     = VK_NULL_HANDLE;
+        VkImageView    view    = VK_NULL_HANDLE;
+        uint32_t       width   = 0u;
+        uint32_t       height  = 0u;
+        uint32_t       slot    = 0u;
+        SlotHdMeta     hd_meta{};
+    };
+
     static constexpr std::size_t kMaxCachedTextures = 2560u;
 
     VkGsRendererConfig       cfg_{};
@@ -504,6 +552,7 @@ private:
     std::unordered_map<uint64_t, ZbufTarget>                        zb_cache_{};
     std::unordered_map<RovPairKey, VkDescriptorSet, RovPairKeyHash> rov_pair_cache_{};
     std::unordered_map<BindlessTextureKey, CachedTextureGroup, BindlessTextureKeyHash> tex_cache_{};
+    std::unordered_map<uint32_t, HostTexture>                       host_textures_{};
     HdFramebuffer*           active_fb_       = nullptr;
     ZbufTarget*              active_zb_       = nullptr;
     FbKey                    active_fb_key_{UINT32_MAX, 0u, 0u};
@@ -624,7 +673,9 @@ private:
     std::vector<uint64_t>                     twopass_dirty_bits_{};
     std::vector<VkImageMemoryBarrier2>        pre_img_barriers_{};
     std::vector<VkImageMemoryBarrier2>        post_img_barriers_{};
-    HlePostProcessShader*                     hle_postfx_ = nullptr;
+    HlePostProcessShader*                     hle_postfx_           = nullptr;
+    PreSubmitHook                             pre_submit_hook_      = nullptr;
+    void*                                     pre_submit_hook_user_ = nullptr;
 
     [[nodiscard]] uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const noexcept;
     [[nodiscard]] bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -699,8 +750,14 @@ private:
                                      uint32_t w, uint32_t h,
                                      uint8_t& out_min, uint8_t& out_max) const noexcept;
     [[nodiscard]] bool ensure_present_image(FrameSlot& slot, uint32_t w, uint32_t h) noexcept;
+    [[nodiscard]] bool create_host_rgba8_image(uint32_t w, uint32_t h,
+                                               VkImage& out_img, VkDeviceMemory& out_mem,
+                                               VkImageView& out_view) noexcept;
+    [[nodiscard]] bool submit_host_rgba8_copy(VkBuffer src_buf, VkImage dst_img,
+                                              uint32_t w, uint32_t h, bool reuse_image) noexcept;
+    void destroy_host_textures() noexcept;
     void destroy_hd_caches(bool destroy_present = true) noexcept;
-    void destroy_tex_cache() noexcept;
+    void destroy_tex_cache(bool destroy_host_textures = false) noexcept;
 
 public:
     VkGsRenderer();
@@ -733,6 +790,15 @@ public:
     [[nodiscard]] std::mutex&      queue_mutex() noexcept { return queue_mutex_; }
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] const VkGsTelemetry& telemetry() const noexcept { return telemetry_; }
+    void merge_frame_telemetry(const VkGsTelemetry& prev_pass) noexcept;
+    void set_pre_submit_hook(PreSubmitHook fn, void* user) noexcept {
+        pre_submit_hook_      = fn;
+        pre_submit_hook_user_ = user;
+    }
+    [[nodiscard]] bool has_display_surface(
+        uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
+        uint32_t disp_w_1x, uint32_t disp_h_1x,
+        uint32_t* out_fb_w_1x = nullptr, uint32_t* out_fb_h_1x = nullptr) const noexcept;
     [[nodiscard]] float            upscale_factor() const noexcept { return cfg_.upscale_factor; }
 
     void set_upscale_factor(float factor) noexcept;
@@ -785,6 +851,13 @@ public:
         bool& out_is_rtt,
         uint32_t* out_rtt_off_x = nullptr, uint32_t* out_rtt_off_y = nullptr,
         uint32_t* out_rtt_w = nullptr, uint32_t* out_rtt_h = nullptr);
+
+    // Host-owned RGBA8 bindless texture upload (SDK UI atlases / overlays without touching guest 4 MiB vram_ssbo_)
+    [[nodiscard]] uint32_t upload_host_rgba8_texture(uint32_t    width,
+                                                     uint32_t    height,
+                                                     const void* rgba8_bytes,
+                                                     bool        ps2_alpha_range = false,
+                                                     uint32_t    existing_slot   = 0u);
 
     // Submete primitiva (expansão SPRITE / TRIANGLE) selecionando automaticamente Fast-Path vs Interlock
     void begin_batch() noexcept;

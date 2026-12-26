@@ -1228,10 +1228,17 @@ void test_mcserv_ecc_and_padman_lockfree() {
     CHECK_EQ(ps2::iop::McServHle::verify_page_ecc(page0), ps2::iop::McEccStatus::Ok);
 
     // 2. Directory + multi-cluster save file write / seek / read / wildcard getdir / remove
+    //    Verify 0-based reusable FDs (FD 0, FD 1, reuse of FD 0 after close, and rejection of fd < 0)
     CHECK_EQ(mc.mkdir(0u, 0u, "/BISLPS-62098"), 0);
+    CHECK_EQ(mc.close(-1), -9);
+    CHECK_EQ(mc.seek(-1, 0, 0), -9);
+    uint8_t dummy_b = 0u;
+    CHECK_EQ(mc.read(-1, &dummy_b, 1u), -9);
+    CHECK_EQ(mc.write(-1, &dummy_b, 1u), -9);
+
     const int32_t wfd = mc.open(0u, 0u, "/BISLPS-62098/SAVE01.BIN",
                                 ps2::iop::McServHle::kFlagWrite | ps2::iop::McServHle::kFlagCreate);
-    CHECK_TRUE(wfd > 0);
+    CHECK_EQ(wfd, 0);
     std::vector<uint8_t> save_payload(3500u);
     for (std::size_t i = 0u; i < save_payload.size(); ++i) {
         save_payload[i] = static_cast<uint8_t>((i * 29u + 17u) & 0xFFu);
@@ -1239,8 +1246,9 @@ void test_mcserv_ecc_and_padman_lockfree() {
     CHECK_EQ(mc.write(wfd, save_payload.data(), static_cast<uint32_t>(save_payload.size())), 3500);
     CHECK_EQ(mc.close(wfd), 0);
 
+    // Re-opening after closing FD 0 MUST reuse FD 0
     const int32_t rfd = mc.open(0u, 0u, "/BISLPS-62098/SAVE01.BIN", ps2::iop::McServHle::kFlagRead);
-    CHECK_TRUE(rfd > 0);
+    CHECK_EQ(rfd, 0);
     std::vector<uint8_t> save_read(3500u, 0u);
     CHECK_EQ(mc.read(rfd, save_read.data(), 3500u), 3500);
     CHECK_EQ(std::memcmp(save_read.data(), save_payload.data(), save_payload.size()), 0);
@@ -1248,12 +1256,15 @@ void test_mcserv_ecc_and_padman_lockfree() {
     uint8_t mid_byte = 0u;
     CHECK_EQ(mc.read(rfd, &mid_byte, 1u), 1);
     CHECK_EQ(mid_byte, save_payload[1024]);
-    CHECK_EQ(mc.close(rfd), 0);
 
-    // Second file + wildcard getdir + remove
+    // Second concurrent open gets FD 1; closing FD 0 then opening reuses FD 0 while FD 1 stays valid
     const int32_t wfd2 = mc.open(0u, 0u, "/BISLPS-62098/SAVE02.BIN",
                                  ps2::iop::McServHle::kFlagWrite | ps2::iop::McServHle::kFlagCreate);
-    CHECK_TRUE(wfd2 > 0);
+    CHECK_EQ(wfd2, 1);
+    CHECK_EQ(mc.close(rfd), 0);
+    const int32_t rfd_reuse = mc.open(0u, 0u, "/BISLPS-62098/SAVE01.BIN", ps2::iop::McServHle::kFlagRead);
+    CHECK_EQ(rfd_reuse, 0);
+    CHECK_EQ(mc.close(rfd_reuse), 0);
     const char tag[] = "SLOT2";
     CHECK_EQ(mc.write(wfd2, tag, 5u), 5);
     CHECK_EQ(mc.close(wfd2), 0);
@@ -1274,7 +1285,7 @@ void test_mcserv_ecc_and_padman_lockfree() {
     CHECK_EQ(mc.mkdir(0u, 1u, "/BISLPS-62098"), 0);
     const int32_t b1_fd = mc.open(0u, 1u, "/BISLPS-62098/BUSIN1.SAV",
                                   ps2::iop::McServHle::kFlagWrite | ps2::iop::McServHle::kFlagCreate);
-    CHECK_TRUE(b1_fd > 0);
+    CHECK_EQ(b1_fd, 0);
     const std::string b1_party = "BUSIN1_PARTY_LV99_IMPORT";
     CHECK_EQ(mc.write(b1_fd, b1_party.data(), static_cast<uint32_t>(b1_party.size())),
              static_cast<int32_t>(b1_party.size()));
@@ -1284,7 +1295,7 @@ void test_mcserv_ecc_and_padman_lockfree() {
     ps2::iop::McServHle mc_busin0{};
     CHECK_TRUE(mc_busin0.mount_folder_card(0u, 0u, mc_dir));
     const int32_t b0_fd = mc_busin0.open(0u, 0u, "/BISLPS-62098/BUSIN1.SAV", ps2::iop::McServHle::kFlagRead);
-    CHECK_TRUE(b0_fd > 0);
+    CHECK_EQ(b0_fd, 0);
     std::string b0_read(b1_party.size(), '\0');
     CHECK_EQ(mc_busin0.read(b0_fd, b0_read.data(), static_cast<uint32_t>(b0_read.size())),
              static_cast<int32_t>(b1_party.size()));

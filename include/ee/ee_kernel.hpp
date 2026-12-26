@@ -1,6 +1,7 @@
 // include/ee/ee_kernel.hpp
 #pragma once
 
+#include "ee/dmac_walker.hpp"
 #include "ee/ee_context.hpp"
 #include "ee/fastmem_arena.hpp"
 #include "ee/flat_fn_table.hpp"
@@ -171,10 +172,25 @@ public:
     static constexpr std::size_t kNumHwTimers     = 4u;
     static constexpr std::size_t kNumIntcCauses   = 16u;
     static constexpr std::size_t kNumDmacChannels = 16u;
+    static constexpr std::size_t kNumEeDmacChannels = 10u;
+    static constexpr uint32_t    kMaxGuestHeapEnd   = 0x01FE0000u; // ~31.875 MiB (fits Busin 1 25.5 MiB & Busin 0 26.125 MiB)
     static constexpr uint64_t    kDefaultTimesliceCycles = 4096ULL;
 
-    using HostIrqCallback   = int32_t (*)(EeKernel& kernel, int32_t cause_or_ch, uint32_t arg, void* user);
-    using HostAlarmCallback = void (*)(EeKernel& kernel, int32_t alarm_id, uint16_t time, uint32_t common, void* user);
+    using HostIrqCallback      = int32_t (*)(EeKernel& kernel, int32_t cause_or_ch, uint32_t arg, void* user);
+    using HostAlarmCallback    = void (*)(EeKernel& kernel, int32_t alarm_id, uint16_t time, uint32_t common, void* user);
+    using SifSetDChainCallback = void (*)(void* user);
+
+    struct DmacStartCallbacks {
+        void* user = nullptr;
+        bool (*on_channel_start)(void* user, EeKernel& kernel, DmaChannelId ch, DmaChannelRegs& regs) = nullptr;
+    };
+
+    struct SifBridgeCallbacks {
+        void*    user = nullptr;
+        int32_t  (*on_sif_set_dma)(void* user, EeKernel& kernel, EEContext& ctx, uint32_t sdd_addr, uint32_t count, bool from_irq) = nullptr;
+        int32_t  (*on_sif_set_reg)(void* user, uint32_t reg, uint32_t val) = nullptr;
+        uint32_t (*on_sif_get_reg)(void* user, uint32_t reg) = nullptr;
+    };
 
     struct HwTimer {
         uint16_t count           = 0;
@@ -242,6 +258,7 @@ public:
     // Called from recompiled superblocks at back-edges / call boundaries.
     // Returns true if a fiber yield / preemption occurred.
     bool consume_cycles(uint32_t superblock_cycles, uint32_t resume_pc);
+    void reset_current_spin_streak() noexcept;
 
     [[nodiscard]] uint64_t global_cycles() const noexcept { return global_cycles_; }
     [[nodiscard]] uint64_t vblank_count() const noexcept  { return vblank_count_; }
@@ -257,6 +274,32 @@ public:
     [[nodiscard]] FlatFnTable&        fn_table() noexcept       { return fn_table_; }
     [[nodiscard]] const FlatFnTable&  fn_table() const noexcept { return fn_table_; }
 
+    // Custom runtime opaque passed to FlatFnTable::dispatch (defaults to `this` when null)
+    void set_dispatch_opaque(void* opaque) noexcept { dispatch_opaque_ = opaque; }
+    [[nodiscard]] void* dispatch_opaque() noexcept { return (dispatch_opaque_ != nullptr) ? dispatch_opaque_ : this; }
+
+    // External DMAC channel start & SIF EE<->IOP bridge hooks
+    void set_dmac_start_callbacks(DmacStartCallbacks cb) noexcept { dmac_start_cb_ = cb; }
+    void set_sif_bridge_callbacks(SifBridgeCallbacks cb) noexcept { sif_bridge_cb_ = cb; }
+    void set_sif_set_dchain_callback(SifSetDChainCallback fn, void* user) noexcept {
+        sif_set_dchain_cb_   = fn;
+        sif_set_dchain_user_ = user;
+    }
+
+    [[nodiscard]] DmaChannelRegs& dmac_channel(DmaChannelId ch) noexcept {
+        return dmac_channels_[static_cast<std::size_t>(ch)];
+    }
+    [[nodiscard]] const DmaChannelRegs& dmac_channel(DmaChannelId ch) const noexcept {
+        return dmac_channels_[static_cast<std::size_t>(ch)];
+    }
+    [[nodiscard]] uint32_t dmac_ctrl() const noexcept   { return d_ctrl_; }
+    [[nodiscard]] uint32_t dmac_pcr() const noexcept    { return d_pcr_; }
+    [[nodiscard]] uint32_t dmac_sqwc() const noexcept   { return d_sqwc_; }
+    [[nodiscard]] uint32_t dmac_rbsr() const noexcept   { return d_rbsr_; }
+    [[nodiscard]] uint32_t dmac_rbor() const noexcept   { return d_rbor_; }
+    [[nodiscard]] uint32_t dmac_stadr() const noexcept  { return d_stadr_; }
+    [[nodiscard]] uint32_t dmac_enable() const noexcept { return d_enable_; }
+
     [[nodiscard]] EEContext*       thread_context(int32_t tid) noexcept;
     [[nodiscard]] const EEContext* thread_context(int32_t tid) const noexcept;
     [[nodiscard]] EEContext*       current_context() noexcept { return thread_context(current_tid_); }
@@ -266,7 +309,8 @@ public:
     // ========================================================================
     uint32_t setup_thread(uint32_t gp, uint32_t stack, int32_t stack_size, uint32_t args, uint32_t root_func);
     uint32_t setup_heap(uint32_t heap_start, int32_t heap_size) noexcept;
-    uint32_t end_of_heap() const noexcept { return heap_end_; }
+    [[nodiscard]] uint32_t end_of_heap() const noexcept { return heap_end_; }
+    [[nodiscard]] uint32_t alloc_heap_bytes(uint32_t bytes, uint32_t align = 64u) noexcept;
 
     int32_t create_thread(const EeGuestThreadParam& param);
     int32_t delete_thread(int32_t tid);
@@ -333,6 +377,13 @@ public:
     int32_t enable_dmac(int32_t channel);
     int32_t disable_dmac(int32_t channel) noexcept;
     void    raise_dmac_irq(int32_t channel);
+    [[nodiscard]] bool has_dmac_handler(int32_t channel) const noexcept {
+        if (channel < 0 || channel >= static_cast<int32_t>(kNumDmacChannels)) return false;
+        for (const auto& h : dmac_handlers_[static_cast<std::size_t>(channel)]) {
+            if (h.active && h.enabled) return true;
+        }
+        return false;
+    }
 
     int32_t enable_interrupts();
     int32_t disable_interrupts() noexcept;
@@ -393,6 +444,12 @@ private:
         uint32_t            suspend_count    = 0;
         bool                pending_syscall_result_apply = false;
         bool                has_saved_budget = false;
+        uint32_t            last_consume_pc  = 0u;
+        uint32_t            prev_consume_pc  = 0u;
+        uint32_t            spin_streak      = 0u;
+        uint32_t            spin_checked_pc0 = 0u;
+        uint32_t            spin_checked_pc1 = 0u;
+        bool                spin_has_store   = false;
         int32_t             next_in_queue    = 0;
         int32_t             prev_in_queue    = 0;
         ThreadTrampolineArg trampoline_arg{};
@@ -465,16 +522,25 @@ private:
     // MMIO static bridge callbacks
     static uint64_t mmio_timers_read(uint32_t phys, uint8_t width, void* user) noexcept;
     static void     mmio_timers_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
+    static uint64_t mmio_ipu_gif_vif_read(uint32_t phys, uint8_t width, void* user) noexcept;
+    static void     mmio_ipu_gif_vif_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
     static uint64_t mmio_intc_read(uint32_t phys, uint8_t width, void* user) noexcept;
     static void     mmio_intc_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
     static uint64_t mmio_dmac_read(uint32_t phys, uint8_t width, void* user) noexcept;
     static void     mmio_dmac_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
+    static uint64_t mmio_sbus_misc_read(uint32_t phys, uint8_t width, void* user) noexcept;
+    static void     mmio_sbus_misc_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
     static uint64_t mmio_gs_priv_read(uint32_t phys, uint8_t width, void* user) noexcept;
     static void     mmio_gs_priv_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept;
 
     FastMemArena& arena_;
     FlatFnTable&  fn_table_;
-    bool          mmio_attached_ = false;
+    bool          mmio_attached_   = false;
+    void*         dispatch_opaque_ = nullptr;
+    DmacStartCallbacks   dmac_start_cb_{};
+    SifBridgeCallbacks   sif_bridge_cb_{};
+    SifSetDChainCallback sif_set_dchain_cb_   = nullptr;
+    void*                sif_set_dchain_user_ = nullptr;
 
     // Scheduler & Fiber Driver
     MicroFiberContext host_ctx_{};
@@ -514,10 +580,24 @@ private:
     std::array<HwTimer, kNumHwTimers> timers_{};
 
     // INTC & DMAC hardware state + handler chains
-    uint32_t i_stat_ = 0;
-    uint32_t i_mask_ = 0;
-    uint32_t d_stat_ = 0;
-    uint32_t d_ctrl_ = 0;
+    uint32_t i_stat_   = 0;
+    uint32_t i_mask_   = 0;
+    uint32_t d_stat_   = 0;
+    uint32_t d_ctrl_   = 0;
+    uint32_t d_pcr_    = 0;
+    uint32_t d_sqwc_   = 0;
+    uint32_t d_rbsr_   = 0;
+    uint32_t d_rbor_   = 0;
+    uint32_t d_stadr_  = 0;
+    uint32_t d_enable_ = 0x1201u;
+    std::array<DmaChannelRegs, kNumEeDmacChannels> dmac_channels_{};
+    uint32_t gif_mode_  = 0u;
+    uint32_t vif0_mark_ = 0u;
+    uint32_t vif1_mark_ = 0u;
+    uint32_t ipu_cmd_   = 0u;
+    uint32_t ipu_ctrl_  = 0u;
+    uint32_t sbus_f240_ = 0u;
+    uint32_t sbus_f260_ = 0u;
     int32_t  next_irq_handler_id_ = 1;
     std::array<std::vector<IrqHandlerEntry>, kNumIntcCauses>   intc_handlers_{};
     std::array<std::vector<IrqHandlerEntry>, kNumDmacChannels> dmac_handlers_{};
@@ -528,7 +608,8 @@ private:
 
     // Heap, VSync Flag, OSD Config, Syscall Overrides & SIF registers
     uint32_t heap_base_          = 0x00100000u;
-    uint32_t heap_end_           = 0x01F00000u;
+    uint32_t heap_cursor_        = 0x00100000u;
+    uint32_t heap_end_           = kMaxGuestHeapEnd;
     uint32_t vsync_counter_addr_ = 0;
     uint32_t vsync_flag_addr_    = 0;
     int32_t  next_sif_dma_id_    = 1;

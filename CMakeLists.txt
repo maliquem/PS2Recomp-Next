@@ -218,6 +218,7 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/host/qa_dump.cpp"
     "src/host/vk_frame_graph.cpp"
     "src/host/vk_swapchain_host.cpp"
+    "src/host/ps2_vm_runtime.cpp"
     "src/sdk/hook_registry.cpp"
     "src/sdk/pc_input_kit.cpp"
     "src/sdk/prompt_icons.cpp"
@@ -413,6 +414,7 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
         add_dependencies(ps2_host_swapchain_hdr_tests ps2_next_host)
     endif()
     ps2_register_test_suite(ps2_port_sdk_tests "ps2_port_sdk_tests.cpp" "Phase6;PortSDK;Hooks;NativeMenu;PcInput;PromptIcons;Cursor;L10nVWF")
+    ps2_register_test_suite(ps2_vm_runtime_tests "ps2_vm_runtime_tests.cpp" "Phase7;VmRuntime;EeKernel;Dmac10Ch;IopHooks;Spu2Bus;SifRpc;Vif1Vu1Gif;MpegHle")
 endif()
 
 # ============================================================================

@@ -13,6 +13,7 @@ namespace ps2::iop {
 
 struct LoadedIrxModule {
     std::string name{};
+    uint64_t    fnv1a_hash        = 0u;
     uint16_t    version           = 0x0101u;
     uint32_t    base_addr         = 0u;
     uint32_t    image_size        = 0u;
@@ -66,6 +67,11 @@ public:
     static constexpr uint32_t kShtSceIopMod     = 0x70000080u;
     static constexpr uint32_t kShtSceIopModRel  = 0x700000A0u;
 
+    using PreStartCallback = void (*)(void* user, const LoadedIrxModule& mod);
+
+    // 64-bit FNV-1a hash over raw .IRX ELF bytes (for deterministic module code hooks)
+    [[nodiscard]] static uint64_t compute_fnv1a_64(const uint8_t* data, std::size_t size) noexcept;
+
     // Loads an ELF32-MIPS .IRX binary from memory into IopCore, applies MIPS relocations,
     // scans & links 0x41C00000 export tables and 0x41E00000 import tables, and executes
     // module_start(argc, argv) via R3000aMiniJit (unless entry == 0xFFFFFFFF).
@@ -75,15 +81,19 @@ public:
         const uint8_t*                  elf_data,
         std::size_t                     elf_size,
         const std::vector<std::string>& args = {},
-        bool                            execute_start = true);
+        bool                            execute_start = true,
+        PreStartCallback                on_relocated = nullptr,
+        void*                           on_relocated_user = nullptr);
 
     // Parses a Sony IOPRP*.IMG ROMDIR image: marks standard BIOS drivers as satisfied
     // by native Fast-HLE and automatically extracts & loads any custom embedded .IRX modules.
     [[nodiscard]] static IoprpLoadResult load_ioprp(
-        IopCore&       core,
-        R3000aMiniJit& jit,
-        const uint8_t* img_data,
-        std::size_t    img_size);
+        IopCore&         core,
+        R3000aMiniJit&   jit,
+        const uint8_t*   img_data,
+        std::size_t      img_size,
+        PreStartCallback on_relocated = nullptr,
+        void*            on_relocated_user = nullptr);
 
     [[nodiscard]] static bool is_standard_bios_hle_module(std::string_view upper_name) noexcept;
 };

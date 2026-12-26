@@ -150,7 +150,53 @@ void Spu2Avx2::reset() noexcept {
     irq_cb_guest_addr_ = 0u;
     irq_count_        = 0u;
 
+    voice_bus_.fill(static_cast<uint8_t>(Spu2AudioBus::Effects));
+    input_bus_.fill(static_cast<uint8_t>(Spu2AudioBus::Music));
+    bus_gain_    = {1.0f, 1.0f, 1.0f, 1.0f};
+    bus_samples_ = {0u, 0u, 0u, 0u};
+
     clear_qa_tap();
+}
+
+void Spu2Avx2::set_voice_bus(uint32_t core, uint32_t voice, Spu2AudioBus bus) noexcept {
+    if (core >= 2u || voice >= Spu2VoiceBankSoA::kVoicesPerCore) return;
+    const uint8_t b = static_cast<uint8_t>(bus);
+    if (b >= static_cast<uint8_t>(Spu2AudioBus::Count)) return;
+    voice_bus_[core * Spu2VoiceBankSoA::kVoicesPerCore + voice] = b;
+}
+
+Spu2AudioBus Spu2Avx2::voice_bus(uint32_t core, uint32_t voice) const noexcept {
+    if (core >= 2u || voice >= Spu2VoiceBankSoA::kVoicesPerCore) return Spu2AudioBus::Effects;
+    return static_cast<Spu2AudioBus>(voice_bus_[core * Spu2VoiceBankSoA::kVoicesPerCore + voice]);
+}
+
+void Spu2Avx2::set_input_bus(uint32_t core, Spu2AudioBus bus) noexcept {
+    if (core >= 2u) return;
+    const uint8_t b = static_cast<uint8_t>(bus);
+    if (b >= static_cast<uint8_t>(Spu2AudioBus::Count)) return;
+    input_bus_[core] = b;
+}
+
+Spu2AudioBus Spu2Avx2::input_bus(uint32_t core) const noexcept {
+    if (core >= 2u) return Spu2AudioBus::Music;
+    return static_cast<Spu2AudioBus>(input_bus_[core]);
+}
+
+void Spu2Avx2::set_bus_gain(Spu2AudioBus bus, float gain) noexcept {
+    const std::size_t idx = static_cast<std::size_t>(bus);
+    if (idx >= bus_gain_.size()) return;
+    if (!std::isfinite(gain)) return;
+    bus_gain_[idx] = (gain < 0.0f) ? 0.0f : gain;
+}
+
+float Spu2Avx2::bus_gain(Spu2AudioBus bus) const noexcept {
+    const std::size_t idx = static_cast<std::size_t>(bus);
+    return (idx < bus_gain_.size()) ? bus_gain_[idx] : 1.0f;
+}
+
+uint64_t Spu2Avx2::bus_samples(Spu2AudioBus bus) const noexcept {
+    const std::size_t idx = static_cast<std::size_t>(bus);
+    return (idx < bus_samples_.size()) ? bus_samples_[idx] : 0u;
 }
 
 float Spu2Avx2::decode_vol15_to_float(uint16_t raw, int16_t& out_volx) noexcept {
@@ -844,10 +890,13 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
 #endif
 
     std::size_t frame_off = 0u;
+    const float master_bus_gain = bus_gain_[static_cast<std::size_t>(Spu2AudioBus::Master)];
+
     while (frame_off < num_frames) {
         const std::size_t n = std::min<std::size_t>(kChunk, num_frames - frame_off);
         std::memset(out_l, 0, n * sizeof(float));
         std::memset(out_r, 0, n * sizeof(float));
+        uint8_t chunk_bus_active = 0u;
 
         for (uint32_t c_idx = 0u; c_idx < 2u; ++c_idx) {
             CoreState& core = cores_[c_idx];
@@ -902,10 +951,16 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
                     const bool wet_l_en = reverb_active && (((core.vmixe_l >> lv) & 1u) != 0u);
                     const bool wet_r_en = reverb_active && (((core.vmixe_r >> lv) & 1u) != 0u);
 
-                    const float vl_dry  = dry_l_en ? voices_.vol_l[v] : 0.0f;
-                    const float vr_dry  = dry_r_en ? voices_.vol_r[v] : 0.0f;
-                    const float vl_wet  = wet_l_en ? voices_.vol_l[v] : 0.0f;
-                    const float vr_wet  = wet_r_en ? voices_.vol_r[v] : 0.0f;
+                    const uint8_t vbus   = voice_bus_[v] & 3u;
+                    const float   v_busg = (vbus != 0u) ? bus_gain_[vbus] : 1.0f;
+                    if (voices_.adsr_stage[v] != static_cast<uint8_t>(AdsrStage::Off)) {
+                        chunk_bus_active |= static_cast<uint8_t>(1u << vbus);
+                    }
+
+                    const float vl_dry  = dry_l_en ? (voices_.vol_l[v] * v_busg) : 0.0f;
+                    const float vr_dry  = dry_r_en ? (voices_.vol_r[v] * v_busg) : 0.0f;
+                    const float vl_wet  = wet_l_en ? (voices_.vol_l[v] * v_busg) : 0.0f;
+                    const float vr_wet  = wet_r_en ? (voices_.vol_r[v] * v_busg) : 0.0f;
                     const bool  has_wet = wet_l_en || wet_r_en;
 
                     const uint32_t base_pitch = std::min<uint32_t>(voices_.pitch_step[v], 0x3FFFu);
@@ -1074,8 +1129,11 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
 
             // Mix ADMA stereo 48 kHz PCM ring into dry bus if present
             if (core.adma_count > 0u) {
-                const float adma_gl = (core.bvoll != 0) ? (static_cast<float>(core.bvoll) / 32768.0f) : 1.0f;
-                const float adma_gr = (core.bvolr != 0) ? (static_cast<float>(core.bvolr) / 32768.0f) : 1.0f;
+                const uint8_t ibus   = input_bus_[c_idx] & 3u;
+                const float   i_busg = (ibus != 0u) ? bus_gain_[ibus] : 1.0f;
+                chunk_bus_active |= static_cast<uint8_t>(1u << ibus);
+                const float adma_gl = ((core.bvoll != 0) ? (static_cast<float>(core.bvoll) / 32768.0f) : 1.0f) * i_busg;
+                const float adma_gr = ((core.bvolr != 0) ? (static_cast<float>(core.bvolr) / 32768.0f) : 1.0f) * i_busg;
                 for (std::size_t t = 0u; t < n && core.adma_count > 0u; ++t) {
                     const int16_t al = core.adma_ring[core.adma_read_pos * 2u + 0u];
                     const int16_t ar = core.adma_ring[core.adma_read_pos * 2u + 1u];
@@ -1087,10 +1145,10 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
             }
 
             // Run Core 24 kHz Stereo IIR Reverb and fold dry + wet into master mix
-            const float mvl = ((core.mmix & 0x0008u) != 0u) ? core.mvol_l : 0.0f;
-            const float mvr = ((core.mmix & 0x0004u) != 0u) ? core.mvol_r : 0.0f;
-            const float evl = ((core.mmix & 0x0002u) != 0u) ? (static_cast<float>(core.evoll) / 32768.0f) : 0.0f;
-            const float evr = ((core.mmix & 0x0001u) != 0u) ? (static_cast<float>(core.evolr) / 32768.0f) : 0.0f;
+            const float mvl = (((core.mmix & 0x0008u) != 0u) ? core.mvol_l : 0.0f) * master_bus_gain;
+            const float mvr = (((core.mmix & 0x0004u) != 0u) ? core.mvol_r : 0.0f) * master_bus_gain;
+            const float evl = (((core.mmix & 0x0002u) != 0u) ? (static_cast<float>(core.evoll) / 32768.0f) : 0.0f) * master_bus_gain;
+            const float evr = (((core.mmix & 0x0001u) != 0u) ? (static_cast<float>(core.evolr) / 32768.0f) : 0.0f) * master_bus_gain;
 
             if (reverb_active) {
                 for (std::size_t t = 0u; t < n; ++t) {
@@ -1179,6 +1237,13 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
             for (; t < n; ++t) {
                 out_pcm16_lr[(frame_off + t) * 2u + 0u] = static_cast<int16_t>(std::clamp(out_l[t], -32768.0f, 32767.0f));
                 out_pcm16_lr[(frame_off + t) * 2u + 1u] = static_cast<int16_t>(std::clamp(out_r[t], -32768.0f, 32767.0f));
+            }
+        }
+
+        bus_samples_[static_cast<std::size_t>(Spu2AudioBus::Master)] += n;
+        for (std::size_t b = 1u; b < 4u; ++b) {
+            if ((chunk_bus_active & (1u << b)) != 0u) {
+                bus_samples_[b] += n;
             }
         }
 
@@ -2204,6 +2269,10 @@ void Spu2Avx2::serialize_state(std::vector<uint8_t>& out) const {
     w.write(irq_info_);
     w.write(irq_cb_guest_addr_);
     w.write(irq_count_);
+    w.write(voice_bus_);
+    w.write(input_bus_);
+    w.write(bus_gain_);
+    w.write(bus_samples_);
 }
 
 bool Spu2Avx2::deserialize_state(const uint8_t* data, std::size_t size) {
@@ -2277,6 +2346,29 @@ bool Spu2Avx2::deserialize_state(const uint8_t* data, std::size_t size) {
         return false;
     }
 
+    std::array<uint8_t, Spu2VoiceBankSoA::kTotalVoices> staged_vbus{};
+    staged_vbus.fill(static_cast<uint8_t>(Spu2AudioBus::Effects));
+    std::array<uint8_t, 2u>  staged_ibus{static_cast<uint8_t>(Spu2AudioBus::Music), static_cast<uint8_t>(Spu2AudioBus::Music)};
+    std::array<float, 4u>    staged_bgain{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<uint64_t, 4u> staged_bsamp{0u, 0u, 0u, 0u};
+    {
+        std::array<uint8_t, Spu2VoiceBankSoA::kTotalVoices> tmp_vbus{};
+        std::array<uint8_t, 2u>                             tmp_ibus{};
+        std::array<float, 4u>                               tmp_bgain{};
+        std::array<uint64_t, 4u>                            tmp_bsamp{};
+        if (r.read(tmp_vbus) && r.read(tmp_ibus) && r.read(tmp_bgain) && r.read(tmp_bsamp)) {
+            for (uint8_t& b : tmp_vbus) b &= 3u;
+            for (uint8_t& b : tmp_ibus) b &= 3u;
+            for (float& g : tmp_bgain) {
+                if (!std::isfinite(g) || g < 0.0f) g = 1.0f;
+            }
+            staged_vbus  = tmp_vbus;
+            staged_ibus  = tmp_ibus;
+            staged_bgain = tmp_bgain;
+            staged_bsamp = tmp_bsamp;
+        }
+    }
+
     // Atomic commit after full validation
     sound_ram_        = std::move(staged_ram);
     voices_           = staged_voices;
@@ -2290,6 +2382,10 @@ bool Spu2Avx2::deserialize_state(const uint8_t* data, std::size_t size) {
     irq_info_         = s_irqi;
     irq_cb_guest_addr_ = s_irqcb;
     irq_count_        = s_irqcnt;
+    voice_bus_        = staged_vbus;
+    input_bus_        = staged_ibus;
+    bus_gain_         = staged_bgain;
+    bus_samples_      = staged_bsamp;
     return true;
 }
 

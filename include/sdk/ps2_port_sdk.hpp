@@ -248,13 +248,14 @@ private:
                           uint32_t                    h,
                           const std::vector<uint8_t>& src_rgba8,
                           uint32_t&                   out_tex_id) {
+        (void)tbp0;
+        (void)tbw;
         if (src_rgba8.size() != static_cast<std::size_t>(w) * h * 4u) return false;
-        if (!renderer_->upload_vram_swizzled(tbp0, tbw, 0x00u, 0u, 0u, w, h, src_rgba8.data(), src_rgba8.size())) {
-            return false;
-        }
-        bool is_rtt = false;
-        out_tex_id = renderer_->resolve_texture(tbp0, tbw, 0x00u, 0u, 0u, 0u, 0u, 0x80u, w, h, is_rtt);
-        return out_tex_id != 0u;
+        const uint32_t slot = renderer_->upload_host_rgba8_texture(
+            w, h, src_rgba8.data(), /*ps2_alpha_range=*/true, out_tex_id);
+        if (slot == 0u) return false;
+        out_tex_id = slot;
+        return true;
     }
 
     ps2::gs_vk::VkGsRenderer* renderer_        = nullptr;

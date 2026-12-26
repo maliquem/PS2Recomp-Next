@@ -1,6 +1,6 @@
 # PS2Recomp-Next — Estudo Arquitetural 10x e Roadmap de Autonomia Total
 
-**Status:** Plano Oficial de Arquitetura e Execução (Fases 1–7)  
+**Status:** Plano Oficial de Arquitetura e Execução (Fases 1–8)  
 **Repositório Alvo:** `C:\src\PS2Recomp-Next` (`ps2_recomp_engine`)  
 **Objetivo:** Tornar o `PS2Recomp-Next` um framework de recompilação estática de PlayStation 2 **100% autônomo** (zero dependência de código, headers ou ferramentas do `PS2Recomp` legado), superando o `PCSX2 Vulkan` em velocidade bruta, precisão visual/acústica e ergonomia de porte nativo para PC.
 
@@ -104,7 +104,7 @@ flowchart LR
 
 ---
 
-## 4. Roadmap de Implementação em 7 Fases
+## 4. Roadmap de Implementação em 8 Fases
 
 > **Nota de Baseline Verificada (`2d65e6a`):** As Etapas 5.1 a 8.4 do GS Vulkan Uncork (HW ROP Dual-Source, Command Tape Compute Pre-Batching, `AFAIL` 2-pass coalescing, Lossless Tile Pruning, Lazy Texture Pages e SPSC Batch Publish) **já estão 100% integradas e sincronizadas** com `Busin Project Recomp/ps2_recomp_engine@08d1caa` (zero diferenças de código).
 
@@ -116,7 +116,8 @@ flowchart LR
 | **Fase 4** *(Concluída)* | **Analisador ELF Sem Ghidra & Lifter R5900/VU0 SSA** | `R5900Decoder` + `R5900RefInterpreter` (MIPS III/R5900, MMI 128-bit, COP1 não-IEEE 754, VU0 Macro), `ElfAnalyzer` sem Ghidra (4 passadas: CFG + VSA jump tables + banco SDK/Syscall Sony), `r5900_runtime_ops`, `SsaLifterEmitter` (promoção escalar 64-bit, dobramento estático MMIO `0` VEH, sharding C++20 + `FlatFnTable`), CLI `ps2_next_recomp` e `Vu1MicroJit` dinâmico com invalidação SMC. | **12/12 suítes CTest verdes (`19,71s`, `0` warnings `-Werror`, paridade bit-exata via DLL `clang++ -shared -Werror`, `0` traps VEH MMIO, `SLPM_620.98`: `14.438` funcs / `976` jump tables em `0,63s`, `SLPM_653.78`: `16.981` funcs / `1.726` jump tables em `0,98s`, `< 2,0s` cada)**. | `neon-high` / `neon-xhigh` |
 | **Fase 5** *(Concluída)* | **Host PC Moderno, Pipeline HD/HDR & `--qa-dump`** | `AudioSink` (SPSC `48 kHz` Float32, soft-knee limiter, SDL3/WASAPI/Null), `PssDemuxer` + `Mpeg2IpuDecoder` AVX2, `QaDumper` (`RQABUF01` + BLAKE3 + WAV) & `BenchHarness`, `VkFrameGraph` (3 compute shaders SPIR-V: Smooth Motion ME+Warp, HDR10 ST.2084 PQ / scRGB, UI `4:3` semântico), `VkWindowHost`/`VkSwapchainPresenter` (Win32 `--hidden-window` sem roubo de foco + SDL3 dinâmico + VRR/HDR) e executável `ps2_next_host`. | **14/14 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation, `agy-vision check-dump` 100% `passed: true` em SDR `4:3` 2x, HDR `scRGB`+Smooth Motion `16:9` 2x e `HDR10`+`.PSS` FMV)**. | `neon-xhigh` + `hydrogen-high` |
 | **Fase 6** *(Concluída)* | **`ps2_port_sdk` Universal** | `HookRegistry` + `GuestPtr<T>` + `MipsAbi`, `PcInputKit` (64 ações + câmera 1ª/3ª + `PadManHle`), `PromptIconsKit` (`512x128` RGBA8 + histerese), `CursorKit` (`128x32` RGBA8 + auto-hide), `L10nOverlayKit` (`.jsonl` `XXH3-64` + VWF 4x HD PT-BR) e `NativeMenuKit` (6 abas GS sem RmlUi + `.ini`) em `include/sdk/`. | **15/15 suítes CTest verdes (`0` warnings `-Werror`, plugin 6 abas + mouse em `<= 80` linhas via `static_assert`, 0 erros Vulkan Validation)**. | `hydrogen-high` |
-| **Fase 7** | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo. | Paridade visual/áudio total no `agy-vision` + `< 3,0 ms/f` (Busin 1 6x) e `< 5,0 ms/f` (Busin 0 B1F/Town 6x) no `PerformanceHelper`. | `neon-high` + `helium-medium` |
+| **Fase 7** *(Concluída)* | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo (`Ps2VmRuntime`, `MpegHleBridge` sem FFmpeg, `PortSdkSuite` sem ImGui/RmlUi, duplo-buffer `DISPFB` e isolamento `UI_2D` em `kUiVirtualFbp = 0x8000u`). | **16/16 suítes CTest verdes em `PS2Recomp-Next`**, **2/2 suítes CTest + `test_extract_disc.py` verdes em `Busin Project Recomp`**, QA visual 6x `agy-vision` e multimodal verificado em cenas comerciais, e frametimes P50 em 6x (4K) / 300 VBlanks de **`2,38 ms/frame` (87,9% HW ROP)** no Busin 1 e **`2,28 ms/frame` (98,0% HW ROP)** no Busin 0. | `neon-high` + `helium-medium` |
+| **Fase 8** | **Pipeline Universal Next-Gen Post-FX & Otimização 10x** | Exportação hardware de depth 32-bit (`R32_SFLOAT`, Normal-Z/Reverse-Z automático, zero passe extra) + normais view-space 3-tap, `PostFxConfig`/`PostFxPreset` (`include/host/postfx_profile.hpp`), 6 estágios SOTA scene-only pré-`ui_compose` (GTAO + Jimenez multi-bounce, SSGI 1-bounce raymarched + denoiser bilateral compensado por movimento, PCSS contact-hardening Vogel-disk, Volumetric Fog raymarched Beer-Lambert + Henyey-Greenstein, HDR Bloom 5-mip Karis 13-tap + tent 9-tap, DLAA Andreev + acumulação temporal YCoCg + RCAS) e gating `qa_outputs_mask` (~85% menos banda de escrita em 4K). | Paridade `VIS_*` / `AUD_*` no `agy-vision` (zero bleed em UI/texto e atenuação automática em 2D/FMV), `0` warnings `-Werror`, `0` erros Vulkan Validation e corte medido de ~85% na banda de storage images em 4K via `PerformanceHelper`. | `neon-xhigh` + `neon-high` |
 
 ---
 
@@ -663,3 +664,135 @@ class NativeMenuKit { /* 6 abas (Display, Graphics, Audio, Controls, Binds, Syst
 | **4. `L10nOverlayKitJsonlAndVwfHdLayout`** | Carga `.jsonl` UTF-8 com escapes/pares substitutos UTF-16 (`\uD83D\uDE00`), lookup `XXH3-64`, hot-reload por timestamp, atlas VWF `512x256` RGBA8 PT-BR, avanço proporcional, kerning, word-wrap e badges `[BTN:*]`. |
 | **5. `NativeMenuKit6TabMouseIniAndLiveHostSync`** | Showcase verificado em tempo de compilação (`static_assert <= 80` linhas) plugando 6 abas + mouse click/drag + captura de bind + modal de saída + persistência `.ini` + sync para `HostCliOptions`. |
 | **6. `HeadlessVkGsRendererAndFrameGraphUi2dShowcase`** | Renderização headless Vulkan 1.3 (`VkGsRenderer` + `VkFrameGraph` `16:9`) de mundo 3D + menu `NativeMenuKit` + texto PT-BR VWF + cursor em camada `UI_2D` ancorada `4:3` com `0` erros Vulkan Validation. |
+
+---
+
+## 11. Especificação Técnica Detalhada da Fase 7 — Migração Completa do `Busin Project Recomp`
+
+A Fase 7 encerra definitivamente a transição para o `PS2Recomp-Next` autônomo: prepara o runtime unificado de ELFs comerciais (`Ps2VmRuntime`) no núcleo do `PS2Recomp-Next` e remove 100% do submódulo legado `PS2Recomp` (junto com `ImGui`, `RmlUi` e `FFmpeg`) em `Busin Project Recomp`, migrando integralmente **Busin 1 (`SLPM_620.98`)** e **Busin 0 (`SLPM_653.78` v2.01)** para a pilha C++20/AVX2/Vulkan 1.3 com paridade visual/áudio verificada pelo `agy-vision` e orçamentos 6x (4K) no `PerformanceHelper`.
+
+### 11.1 Mapa de Subetapas (7A a 7E), Arquivos e Orçamentos
+
+| Subetapa | Escopo & Entregáveis Principais | Arquivos / Artefatos Alvo | Orçamento / Meta |
+| :--- | :--- | :--- | :--- |
+| **7A** | **`PS2Recomp-Next` `Ps2VmRuntime` + Remoção 100% do Submódulo Legado `PS2Recomp` + Geração SSA Sem Ghidra:**<br>• Extensões em `EeKernel` (`dispatch_opaque`, DMAC 10 canais `0x10008000..0x1000F590` + `VIF0`/`VIF1`/`GIF`/`IPU` status MMIO + callbacks `DmacStart`/`SifBridge`), `IrxLoader` (FNV-1a 64-bit), `IopSubsystem` + `R3000aMiniJit` (`IopCodeHook` `O(1)` com leitura de GPRs e redirecionamento de PC), `Spu2Avx2` (roteamento 4 barramentos `Master`/`Music`/`Effects`/`Voice`) e `Ps2VmRuntime` + `MpegHleBridge`.<br>• Remoção total de `.gitmodules`, `PS2Recomp`, `ImGui`, `RmlUi` e `FFmpeg` em `Busin Project Recomp`, linkando diretamente ao `PS2Recomp-Next`.<br>• Emissão multi-shard C++20 SSA sem Ghidra via `ps2_next_recomp` para `SLPM_620.98` (`14.438` funcs / `976` JTs) e `SLPM_653.78` v2.01 (`16.981` funcs / `1.726` JTs) com ThinLTO e eliminação definitiva da trava de heap `24,75 MiB` (liberando `25,5 MiB` integrais em Busin 1 e `26,125 MiB = 0x01A20000` em Busin 0 até `0x01FE0000`). | `PS2Recomp-Next`:<br>`include/ee/ee_kernel.hpp`, `src/ee/ee_kernel.cpp`, `include/iop_hle/{irx_loader,r3000a_mini_jit,iop_subsystem,spu2_avx2}.hpp`, `src/iop_hle/*.cpp`, `include/host/ps2_vm_runtime.hpp`, `src/host/ps2_vm_runtime.cpp`, `tests/ps2_vm_runtime_tests.cpp`<br>`Busin Project Recomp`:<br>`CMakeLists.txt`, remoção de `.gitmodules`/`PS2Recomp`, shards `recomp_gen/{busin1,busin0}/` | Emissão SSA `< 2,0 s`/ELF; `16/16` suítes CTest verdes; `0` headers legados; heap livre até `0x01FE0000` (`~31,875 MiB`). |
+| **7B** | **Migração de `src/common/*` para `ps2::sdk::PortSdkSuite` + `HdTexManager`:**<br>• Reconstrução fina da camada comum do projeto Busin sobre `Ps2VmRuntime`, `PortSdkSuite` (`HookRegistry`, `PcInputKit`, `PromptIconsKit`, `CursorKit`, `L10nOverlayKit`, `NativeMenuKit`) e `HdTexManager` (`ps2t-v1-xxh3-64` BC7/PNG 4x HD).<br>• Preservação do cursor customizado de adaga alada (`busin_cursor_asset.h` via `CursorKit::set_custom_rgba8`), troca automática de prompts e boot de packs 4x HD (`SLPM-62098` e `SLPM-65378`). | `Busin Project Recomp/src/common/`:<br>`busin_host_main.{h,cpp}`<br>`busin_input.{h,cpp}`<br>`busin_native_options.{h,cpp}`<br>`busin_cursor.{h,cpp}` + `busin_cursor_asset.h`<br>`busin_prompt_icons.{h,cpp}`<br>`busin_hd_boot.{h,cpp}` | `0` RmlUi / `0` ImGui; `< 5 µs/f` de input/UI CPU; upload HD assíncrono sem hitch. |
+| **7C** | **Migração Completa de Busin 1 (`SLPM_620.98`, `$gp = 0x005A9AF0`):**<br>• Patch `B1TP` `packdata_toc_patch.bin` (`0x0043AEF0`) sobre `CdvdVfs` Overlay, vídeo progressivo `SMODE2=0`, Widescreen 3D + split da Ordering Table de 32 buckets no bucket `26` (`RecompDrawTag::UI_2D`) e menu gótico nativo no bucket `31` (`0x0016A620`, `0x00108998` `0278.bin`, SFX `0x00106658`).<br>• Microcódigos VU1 `0x0060..0x00F0` executados via `Vu1MicroJit` (e AOT opcional).<br>• Hooks de áudio IOP por hash FNV-1a em `MODHSYN.IRX` (`0x2008b485a891f709`) + `ASDMUS.IRX` (`0x9d5b7cc96ae37569`) + hook EE `0x0040CA68` roteando vozes nos 4 barramentos `Spu2AudioBus`.<br>• Todos os 11 contextos PC de mouse/teclado/câmera 1ª pessoa via `PcInputKit`. | `Busin Project Recomp/src/busin1/*` | Paridade visual/áudio 100%; `0` ghosting em UI `4:3`; `0` stalls de áudio ou `DmaSync`. |
+| **7D** | **Migração Completa de Busin 0 (`SLPM_653.78` v2.01, `$gp = 0x00504FF0`):**<br>• Heap integral `0x01A20000` (`0x004931A0`, `0x004932F0`) sem truncamento, progressivo `SMODE2=0` (`0x001002C8`, `0x001008F8`), Widescreen `Cam0`/`Cam1` e split OT `Layer 17/18` (3D) vs `Layer 20` (`UI_2D`) / `Layer 23` (menu nativo `0x00484FD0`, `0x003A2E10` `PACKDATA[2100]`, SFX `0x00494350`).<br>• Kernels `busin0_vu1_aot` (`0x0070..0x0260`) registrados em `Vu1AotRegistry` com fallback automático `Vu1MicroJit`.<br>• Hooks IOP FNV-1a em `MODHSYN.IRX` (`0x1ef1fbc0469ec8b8`) + `MUS.IRX` (`0x022759dd0b60f662`) sobre `Spu2AudioBus`.<br>• FMVs `.PSS` 100% sem FFmpeg via `MpegHleBridge` (`PssDemuxer` + `Mpeg2IpuDecoder` AVX2 `sceIpuRGB32`) e Memory Card virtual compartilhado `mc0/` (`BISLPM-62098`) via `McServHle`. | `Busin Project Recomp/src/busin0/*` | `0` FFmpeg; `>= 85%` HW ROP; `<= 10` RPs/f; save sharing `BISLPM-62098` íntegro. |
+| **7E** | **Suítes de Teste, Auditoria `agy-vision` e Benchmarks 6x no `PerformanceHelper`:**<br>• Execução completa de `busin_input_tests`, `busin_qa_dump_tests` e `test_extract_disc.py`.<br>• Captura `--qa-dump` em cenas reais de Busin 1 e Busin 0 (Town e B1F) + validação `agy-vision check-dump` (`VIS_*` e `AUD_*` 100% `passed: true`).<br>• Medição A/B pareada exclusiva no `PerformanceHelper` (`-Sozinho`, CPU/GPU estáveis 30 s, plano `Prisma Jogo`) em escala 6x (4K). | `Busin Project Recomp/tests/*`, dumps QA + relatórios `PerformanceHelper` | Busin 1 6x (4K): **`< 3,0 ms/f`**;<br>Busin 0 Town/B1F 6x (4K): **`< 5,0 ms/f`**;<br>`VIS_*`/`AUD_*` 100% verdes. |
+
+### 11.2 Contratos de Integração C++20 (`Ps2VmRuntime`, `IopCodeHook`, `Spu2AudioBus` & `PortSdkSuite`)
+
+```cpp
+// 1. Extensões EE Kernel (include/ee/ee_kernel.hpp)
+namespace ps2::ee {
+struct DmacStartCallbacks {
+    void* user = nullptr;
+    bool (*on_channel_start)(void* user, EeKernel& kernel, DmaChannelId ch, DmaChannelRegs& regs) = nullptr;
+};
+struct SifBridgeCallbacks {
+    void*    user = nullptr;
+    int32_t  (*on_sif_set_dma)(void* user, EeKernel& kernel, EEContext& ctx, uint32_t sdd_addr, uint32_t count, bool from_irq) = nullptr;
+    int32_t  (*on_sif_set_reg)(void* user, uint32_t reg, uint32_t val) = nullptr;
+    uint32_t (*on_sif_get_reg)(void* user, uint32_t reg) = nullptr;
+};
+// EeKernel: set_dispatch_opaque(void*), set_dmac_start_callbacks(...), set_sif_bridge_callbacks(...),
+//           dmac_channel(DmaChannelId), alloc_heap_bytes(bytes, align), MMIO 10 canais + VIF/GIF/IPU/SBUS.
+} // namespace ps2::ee
+
+// 2. Hooks IOP FNV-1a & Roteamento SPU2 4 Barramentos (include/iop_hle/)
+namespace ps2::iop {
+struct IopCodeHookContext {
+    IopSubsystem* iop         = nullptr;
+    uint32_t*     gpr         = nullptr; // 32 GPRs do R3000aState ativo
+    uint32_t      pc          = 0u;      // mutável: alterar redireciona o PC imediatamente
+    uint32_t      module_base = 0u;
+    uint64_t      module_hash = 0u;      // FNV-1a 64-bit dos bytes crus do .IRX
+};
+using IopCodeHookFn = std::function<void(IopCodeHookContext&)>;
+
+enum class Spu2AudioBus : uint8_t { Master = 0, Music = 1, Effects = 2, Voice = 3, Count = 4 };
+// IopSubsystem: add_code_hook(module_fnv1a_hash, offset, fn), clear_code_hooks(),
+//               set_voice_bus(core, voice, bus), set_input_bus(core, bus), set_bus_gain(bus, gain), bus_samples(bus).
+} // namespace ps2::iop
+
+// 3. Runtime Unificado de ELF Comercial & Ponte MPEG Zero-FFmpeg (include/host/ps2_vm_runtime.hpp)
+namespace ps2::host {
+class MpegHleBridge {
+public:
+    bool load_pss_memory(const uint8_t* data, std::size_t size, std::string& out_error);
+    void push_bs(const uint8_t* es_bytes, std::size_t len);
+    bool decode_rgb32_macroblocks(uint8_t* ee_rdram, std::size_t rdram_size, uint32_t guest_dst_addr,
+                                  uint32_t max_bytes, uint32_t& out_w, uint32_t& out_h, uint32_t& out_mb_count);
+    std::size_t pull_audio_f32(float* out_lr, std::size_t max_frames) noexcept;
+};
+
+class Ps2VmRuntime {
+public:
+    static constexpr uint32_t kUiVirtualFbp = 0x8000u; // Plano UI_2D transparente isolado (>= 0x4000u, fora dos 4 MiB de VRAM GS)
+    [[nodiscard]] bool        init(const VmBootConfig& cfg);
+    void                      shutdown() noexcept;
+    [[nodiscard]] ElfLoadInfo load_elf_memory(const uint8_t* elf_bytes, std::size_t elf_size);
+    [[nodiscard]] ElfLoadInfo load_elf_file(const std::filesystem::path& elf_path);
+    [[nodiscard]] VmFrameStats step_frame(uint64_t ee_cycles = ps2::ee::kVblankPeriodEeCycles, bool run_present = true);
+    [[nodiscard]] bool        capture_qa_dump(const QaDumpConfig& qcfg, uint32_t num_frames, std::string& out_error);
+    [[nodiscard]] static Ps2VmRuntime* from_runtime_opaque(void* runtime_opaque) noexcept;
+    // Acesso direto: arena(), fn_table(), kernel(), iop(), hooks(), mpeg(), gs_renderer(), frame_graph(), audio_sink().
+};
+} // namespace ps2::host
+```
+
+### 11.3 Matriz de Verificação (Suíte CTest #16 `ps2_vm_runtime_tests` + Gates `Busin Project Recomp`)
+
+| Suíte / Gate | Caso de Teste / Critério | Meta Objetiva de Aceite |
+| :--- | :--- | :--- |
+| **`ps2_vm_runtime_tests`** *(Suíte CTest #16 — Prep Fase 7)* | **1. `EeKernelDispatchOpaqueDmac10ChAndSifBridge`** | `dispatch_opaque()` entregue em threads, INTC, DMAC, alarms e `SetSyscall`; 10 canais DMAC (`0x10008000..0x1000D480`) + globais `D_CTRL`/`D_STAT`/`D_ENABLER=0x1201` + `VIF`/`GIF`/`IPU` status `0`; `DmacStartCallbacks` e `SifBridgeCallbacks`; heap livre `>= 26,125 MiB` (`0x01A20000`) sem trava `24,75 MiB`. |
+| **`ps2_vm_runtime_tests`** | **2. `IrxFnv1aHashIopCodeHooksAndSpu2AudioBuses`** | Hash FNV-1a 64-bit exato em `LoadedIrxModule`, disparo determinístico de `add_code_hook` em `ForceInterpreter` e `TieredX64` (leitura/escrita GPR + redirecionamento `ctx.pc`), roteamento 4 barramentos `Spu2AudioBus` (`Master`/`Music`/`Effects`/`Voice`) com mute seletivo e `bus_samples()` + roundtrip `PS2S` v1.1. |
+| **`ps2_vm_runtime_tests`** | **3. `Ps2VmRuntimeElfLoaderVfsOverlayAndSifRpcEndToEnd`** | Carga `PT_LOAD` + BSS + `$gp` + root thread em `FastMemArena`, montagem standalone de pasta extraída via `CdvdVfs` Overlay, handshake Sony `SIFCmd`/`SIFRPC` real (`INIT`/`BIND`/`CALL`/`REND` via DMAC CH5 `SIF0` + `SIF_SID_LOADFILE` carregando `.IRX` customizado + `Cdvd`/`PadMan`/`McServ`/`LibSd`). |
+| **`ps2_vm_runtime_tests`** | **4. `Ps2VmRuntimeGraphicsPipelineVif1Vu1GifAndUi2dIsolation`** | Pipeline completo DMAC CH1 `VIF1` (`MPG`/`UNPACK`/`MSCAL` -> `Vu1MicroJit` -> `XGKICK` PATH 1 + `DIRECT` PATH 2) + DMAC CH2 `GIF` PATH 3 (`PACKED`/`REGLIST`/`IMAGE` upload VRAM) -> `VkGsRenderer` (plano `UI_2D` transparente `kUiVirtualFbp` isolado sob `HookRegistry::add_draw_tag_scope`) -> `VkFrameGraph` `16:9` com `0` erros Vulkan Validation. |
+| **`ps2_vm_runtime_tests`** | **5. `Ps2VmRuntimeMpegHleBridgeZeroFfmpegAndQaDump`** | Demux `.PSS` + decodificação MPEG-2 AVX2 em macroblocos `16x16` RGBA32 (`sceIpuRGB32`) gravados direto na RDRAM EE + áudio `48 kHz` Float32 (`0` NaNs) + captura `--qa-dump` (`RQABUF01` + WAV + `manifest.json`) com `0` erros Vulkan Validation. |
+| **Gates `Busin Project Recomp`** *(Subetapas 7B–7E)* | **`busin_input_tests`, `busin_qa_dump_tests`, `test_extract_disc.py`, `agy-vision`, `PerformanceHelper` 6x** | Remoção 100% de `PS2Recomp`/`ImGui`/`RmlUi`/`FFmpeg`; `agy-vision check-dump` (`VIS_*` e `AUD_*`) `passed: true` em Busin 1 e Busin 0; frametime P50 em 6x (4K) **`< 3,0 ms/f`** (Busin 1) e **`< 5,0 ms/f`** (Busin 0 Town/B1F). |
+
+---
+
+## 12. Especificação Técnica Detalhada da Fase 8 — Pipeline Universal Next-Gen Post-FX & Otimização 10x
+
+A Fase 8 introduz no nível do framework `PS2Recomp-Next` um pipeline de pós-processamento moderno, universal e desativável por jogo (executado estritamente sobre o buffer de cena **antes** de `ui_compose`), aliado a uma otimização de largura de banda de **10x** no `VkFrameGraph` para gameplay e benchmarks em 4K (6x).
+
+### 12.1 Exportação de Depth Hardware (`R32_SFLOAT`) e Reconstrução de Normais View-Space
+- **Zero Passe Extra de Geometria:** o `VkGsRenderer` exporta diretamente o depth buffer linearizado/normalizado de **32 bits (`VK_FORMAT_R32_SFLOAT`)** a partir do passe nativo de cena (cobrindo tanto Fast-Path HW ROP quanto ROV Interlock), sem re-submeter primitivos da cena.
+- **Detecção Automática Normal-Z vs. Reverse-Z:** inspeção contínua da convenção de profundidade do jogo-alvo (`Z` crescente vs. decrescente, `near`/`far` e faixa efetiva do framebuffer) normalizando a profundidade para `[0, 1]` antes dos passes de tela.
+- **Reconstrução de Normais View-Space 3-Tap Segura a Descontinuidades:** compute shader dedicado reconstrói normais a partir do gradiente de profundidade escolhendo, por eixo (`X`/`Y`), a diferença finita (esquerda/direita, cima/baixo) de menor salto de profundidade para eliminar halos e silhuetas quebradas em bordas de geometria.
+
+### 12.2 Perfil Universal `PostFxConfig` & `PostFxPreset` (`include/host/postfx_profile.hpp`)
+- **Configuração por Jogo e Ajuste Fino:** define `PostFxConfig` e `PostFxPreset` em `include/host/postfx_profile.hpp` com os presets oficiais:
+  - `Off`: bypass completo do pipeline Next-Gen (somente caminho fiel/clássico).
+  - `AuthenticPlus`: realce sutil preservando direção de arte original do PS2.
+  - `DungeonAtmospheric`: contraste, névoa volumétrica e oclusão calibrados para ambientes fechados (ex.: *Busin 1* / *Busin 0*).
+  - `OutdoorCinematic`: alcance dinâmico, bloom HDR, shafts e sombras suaves voltados a cenários abertos.
+  - `UltraNextGen`: qualidade máxima com todos os estágios ativos.
+  - `Custom`: parâmetros individuais controláveis por título.
+- **Integração Ponta a Ponta:** propagação direta de `PostFxConfig` entre `VkFrameGraph`, `Ps2VmRuntime` e `ps2_port_sdk` (`NativeMenuKit` + persistência em `.ini`), permitindo calibragem caso a caso por jogo sem recompilar shaders ou núcleo.
+
+### 12.3 Efeitos Scene-Only SOTA (Estritamente Pré-`ui_compose`)
+- **Invariante de Isolamento UI/2D:** todo o pipeline executa sobre `scene_raw` **antes** da composição de `ui_plane` (`ui_compose`), garantindo **zero vazamento em HUD, retratos e texto**. Em telas 2D planas (menus full-screen, telas de título) e FMVs `.PSS`, a variação de profundidade detectada atenua automaticamente os efeitos 3D dependentes de depth/normal.
+- **Estágios Planejados:**
+  1. **GTAO (Ground-Truth Ambient Occlusion):** multi-slice horizon search no espaço de tela com **Jimenez multi-bounce albedo**, evitando escurecimento artificial em superfícies claras e cantos.
+  2. **SSGI & 1-Bounce Indirect Light:** raymarching screen-space de luz indireta de 1 rebote com **denoiser bilateral conjunto compensado por movimento** (guiado por profundidade, normal e vetores de movimento).
+  3. **PCSS (Percentage-Closer Soft Shadows):** sombras suaves screen-space com endurecimento por contato (*blocker search* seguido de *PCF Vogel-disk* com penumbra variável).
+  4. **Volumetric Fog:** raymarching volumétrico com extinção **Beer-Lambert**, função de fase anisotrópica **Henyey-Greenstein** e modulação de *light shafts* por sombra.
+  5. **HDR Bloom:** pirâmide **5-Mip Karis 13-tap downsample** (supressão de fireflies) + **9-tap tent upsample** em espaço linear HDR.
+  6. **DLAA + Acumulação Temporal + RCAS:** anti-aliasing **Andreev short/long-edge DLAA** em resolução nativa, acumulação temporal compensada por movimento com **variance clipping em espaço YCoCg** e nitidez adaptativa **RCAS**.
+
+### 12.4 Otimização 10x de Largura de Banda no `VkFrameGraph` (`qa_outputs_mask`)
+- **Problema:** gravar simultaneamente todos os storage images intermediários de QA (`native_1x`, `scene_raw`, `depth`, `scene_postfx`, `ui_plane`, SDR + HDR) durante gameplay normal ou benchmarks 4K satura a largura de banda de escrita da GPU.
+- **Solução:** introdução da máscara **`qa_outputs_mask`** no `VkFrameGraph` para fazer *gating* explícito de todas as escritas exclusivas de QA e desabilitar saídas SDR/HDR inativas fora de `--qa-dump`.
+- **Meta Mensurável:** reduzir em **~85%** a largura de banda de escrita em storage images em 4K (6x) durante gameplay e benchmarks sem alterar a saída visual apresentada na swapchain.
+
+### 12.5 Matriz de Verificação da Fase 8
+| Critério / Gate | Meta Objetiva de Aceite |
+| :--- | :--- |
+| **Profundidade & Normais** | Export `R32_SFLOAT` direto de `VkGsRenderer` (zero passe extra), Normal-Z e Reverse-Z validados automaticamente e zero halo em bordas na reconstrução 3-tap. |
+| **Isolamento `ui_compose` & Atenuação 2D/FMV** | `VIS_UI_POSTFX_BLEED` verde em todos os presets (`Off`..`UltraNextGen`); atenuação automática verificada em telas 2D planas e `.PSS`. |
+| **Integração `PostFxConfig` / `NativeMenuKit`** | Persistência `.ini` e troca em tempo real de presets e flags no `Ps2VmRuntime` e `VkFrameGraph` sem stutter nem recriação de swapchain. |
+| **Largura de Banda 4K (`qa_outputs_mask`)** | Redução medida de ~85% em escrita de storage images fora de `--qa-dump` via `PerformanceHelper` em escala 6x (4K), com `0` warnings `-Werror` e `0` erros Vulkan Validation. |

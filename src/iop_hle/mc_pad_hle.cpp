@@ -579,7 +579,17 @@ int32_t McServHle::open(uint32_t port, uint32_t slot, std::string_view path, uin
     CardSlot* c = get_card(port, slot);
     if (c == nullptr || c->mode == McCardMode::Unmounted || !c->formatted) return -2;
 
-    if (handles_.empty()) handles_.emplace_back(); // 1-based FDs
+    auto alloc_handle = [&](OpenHandle&& h) -> int32_t {
+        for (std::size_t i = 0u; i < handles_.size(); ++i) {
+            if (!handles_[i].in_use) {
+                handles_[i] = std::move(h);
+                return static_cast<int32_t>(i);
+            }
+        }
+        const int32_t fd = static_cast<int32_t>(handles_.size());
+        handles_.push_back(std::move(h));
+        return fd;
+    };
 
     if (c->mode == McCardMode::VirtualFolder) {
         std::filesystem::path rel;
@@ -604,9 +614,7 @@ int32_t McServHle::open(uint32_t port, uint32_t slot, std::string_view path, uin
         h.pos            = 0u;
         h.file_size      = static_cast<uint32_t>(std::filesystem::file_size(target, ec));
         h.host_file_path = target;
-        const int32_t fd = static_cast<int32_t>(handles_.size());
-        handles_.push_back(std::move(h));
-        return fd;
+        return alloc_handle(std::move(h));
     }
 
     uint32_t parent_cl = 0u, parent_hdr = 0u;
@@ -641,13 +649,11 @@ int32_t McServHle::open(uint32_t port, uint32_t slot, std::string_view path, uin
     h.dir_entry_page = entry_page;
     h.file_size      = rd32(ent + 4u);
     h.start_cluster  = rd32(ent + 16u);
-    const int32_t fd = static_cast<int32_t>(handles_.size());
-    handles_.push_back(std::move(h));
-    return fd;
+    return alloc_handle(std::move(h));
 }
 
 int32_t McServHle::close(int32_t fd) {
-    if (fd <= 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
+    if (fd < 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
         return -9;
     }
     handles_[static_cast<std::size_t>(fd)].in_use = false;
@@ -655,7 +661,7 @@ int32_t McServHle::close(int32_t fd) {
 }
 
 int32_t McServHle::seek(int32_t fd, int32_t offset, int32_t origin) {
-    if (fd <= 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
+    if (fd < 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
         return -9;
     }
     auto& h = handles_[static_cast<std::size_t>(fd)];
@@ -670,7 +676,7 @@ int32_t McServHle::seek(int32_t fd, int32_t offset, int32_t origin) {
 }
 
 int32_t McServHle::read(int32_t fd, void* dst, uint32_t size) {
-    if (fd <= 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
+    if (fd < 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
         return -9;
     }
     if (size == 0u) return 0;
@@ -731,7 +737,7 @@ int32_t McServHle::read(int32_t fd, void* dst, uint32_t size) {
 }
 
 int32_t McServHle::write(int32_t fd, const void* src, uint32_t size) {
-    if (fd <= 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
+    if (fd < 0 || static_cast<std::size_t>(fd) >= handles_.size() || !handles_[static_cast<std::size_t>(fd)].in_use) {
         return -9;
     }
     if (size == 0u) return 0;

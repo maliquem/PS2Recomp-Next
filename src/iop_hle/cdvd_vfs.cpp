@@ -675,7 +675,13 @@ bool CdvdVfs::extract_user_sector_from_raw2352(const uint8_t* raw, uint8_t* out2
 
 bool CdvdVfs::read_raw_sector(uint32_t lba, uint8_t* dst, uint32_t& out_bytes) {
     out_bytes = 0u;
-    if (dst == nullptr || lba >= total_sectors_) return false;
+    if (dst == nullptr) return false;
+    if (lba >= kOverlayBaseLba) {
+        if (!read_overlay_sector_2048(lba, dst)) return false;
+        out_bytes = kSectorUserBytes;
+        return true;
+    }
+    if (lba >= total_sectors_) return false;
     if (format_ == DiscFormat::Iso2048) {
         if (!read_backing_bytes(static_cast<uint64_t>(lba) * kSectorUserBytes, dst, kSectorUserBytes)) return false;
         out_bytes = kSectorUserBytes;

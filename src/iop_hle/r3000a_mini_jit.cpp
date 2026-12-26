@@ -483,6 +483,66 @@ void R3000aMiniJit::flush_cache() noexcept {
     ++stats_.cache_flushes;
 }
 
+void R3000aMiniJit::add_resolved_code_hook(uint32_t phys_pc, ResolvedIopCodeHook hook) {
+    const uint32_t aligned = phys_pc & IopCore::kRamMask & ~3u;
+    if (aligned >= IopCore::kRamSize || !hook.fn) return;
+    hook.phys_pc = aligned;
+    code_hooks_[aligned].push_back(std::move(hook));
+    hooked_page_mask_[aligned >> 12u] = 1u;
+    flush_cache();
+}
+
+void R3000aMiniJit::clear_code_hooks() noexcept {
+    code_hooks_.clear();
+    hooked_page_mask_.fill(0u);
+    flush_cache();
+}
+
+bool R3000aMiniJit::has_code_hook_at(uint32_t phys_pc) const noexcept {
+    const uint32_t aligned = phys_pc & kIopPhysMask;
+    if (aligned >= IopCore::kRamSize || (aligned & 3u) != 0u) return false;
+    if (hooked_page_mask_[aligned >> 12u] == 0u) return false;
+    return code_hooks_.find(aligned) != code_hooks_.end();
+}
+
+bool R3000aMiniJit::try_fire_code_hook(R3000aState& s) noexcept {
+    if (s.in_branch_delay != 0u) return false;
+    const uint32_t phys_pc = s.pc & kIopPhysMask;
+    if (phys_pc >= IopCore::kRamSize || (phys_pc & 3u) != 0u) return false;
+    if (hooked_page_mask_[phys_pc >> 12u] == 0u) [[likely]] return false;
+
+    const auto it = code_hooks_.find(phys_pc);
+    if (it == code_hooks_.end() || it->second.empty()) return false;
+
+    // Materialize pending R3000A load-delay slot so hooks observe exact architectural GPRs
+    if (s.load_delay_reg != 0u) {
+        s.gpr[s.load_delay_reg] = s.load_delay_val;
+        s.load_delay_reg        = 0u;
+        s.gpr[0]                = 0u;
+    }
+
+    const uint32_t orig_pc = s.pc;
+    for (const ResolvedIopCodeHook& h : it->second) {
+        if (!h.fn) continue;
+        IopCodeHookContext hctx{};
+        hctx.iop         = h.iop;
+        hctx.gpr         = s.gpr;
+        hctx.pc          = s.pc;
+        hctx.module_base = h.module_base;
+        hctx.module_hash = h.module_hash;
+        h.fn(hctx);
+        s.gpr[0] = 0u;
+        if (hctx.pc != orig_pc) {
+            s.pc              = hctx.pc;
+            s.next_pc         = hctx.pc + 4u;
+            s.in_branch_delay = 0u;
+            s.load_delay_reg  = 0u;
+            return true; // Hook redirected PC: skip original instruction
+        }
+    }
+    return false;
+}
+
 R3000aMiniJit::BlockEntry* R3000aMiniJit::get_or_alloc_entry(uint32_t phys_pc) {
     if (phys_pc >= IopCore::kRamSize) return nullptr;
     const uint32_t page_idx = phys_pc >> 12u;
@@ -502,6 +562,13 @@ uint32_t R3000aMiniJit::step_interpreter(IopCore& core, R3000aState& s) noexcept
 
     const uint32_t cur_pc   = s.pc;
     const uint32_t phys_pc  = cur_pc & kIopPhysMask;
+
+    // O(1) page-masked module code hook check (fires before instruction; honors ctx.pc redirect!)
+    if (try_fire_code_hook(s)) {
+        ++s.total_cycles;
+        ++stats_.interpreter_insns;
+        return 1u;
+    }
 
     // O(1) pre-linked Sony import/export thunk intercept before executing jr $ra
     if (s.in_branch_delay == 0u) {
@@ -776,6 +843,7 @@ bool R3000aMiniJit::compile_block(IopCore& core, uint32_t start_pc, BlockEntry& 
     const uint32_t start_phys = start_pc & kIopPhysMask;
     if (start_phys >= IopCore::kRamSize || (start_phys & 3u) != 0u) return false;
     if (core.lookup_stub_thunk(start_phys) != 0u) return false;
+    if (has_code_hook_at(start_phys)) return false;
 
     // Flush buffer if close to full
     if (code_used_ + 32768u > code_cap_) {
@@ -799,6 +867,7 @@ bool R3000aMiniJit::compile_block(IopCore& core, uint32_t start_pc, BlockEntry& 
         const uint32_t p = cur_pc & kIopPhysMask;
         if (p + 4u > IopCore::kRamSize) break;
         if (core.lookup_stub_thunk(p) != 0u) break;
+        if (has_code_hook_at(p)) break;
 
         const uint32_t w = core.read32(cur_pc);
         if (!is_jit_supported_insn(w)) break;
@@ -808,6 +877,7 @@ bool R3000aMiniJit::compile_block(IopCore& core, uint32_t start_pc, BlockEntry& 
             const uint32_t delay_phys = delay_pc & kIopPhysMask;
             if (count + 2u > kMaxBlockInsns || delay_phys + 4u > IopCore::kRamSize) break;
             if (core.lookup_stub_thunk(delay_phys) != 0u) break;
+            if (has_code_hook_at(delay_phys)) break;
             const uint32_t dw = core.read32(delay_pc);
             if (!is_jit_supported_insn(dw) || is_branch_or_jump(dw)) break;
 
@@ -1582,6 +1652,15 @@ uint32_t R3000aMiniJit::run_cycles(
         }
 
         const uint32_t phys_pc = state.pc & kIopPhysMask;
+
+        // O(1) page-masked code hook intercept (zero cost on unhooked pages!)
+        if (state.in_branch_delay == 0u && phys_pc < IopCore::kRamSize &&
+            hooked_page_mask_[phys_pc >> 12u] != 0u && has_code_hook_at(phys_pc)) {
+            const uint32_t step = step_interpreter(core, state);
+            if (step == 0u) break;
+            executed += step;
+            continue;
+        }
 
         // O(1) Sony import/export thunk check at block entry
         if (state.in_branch_delay == 0u) {

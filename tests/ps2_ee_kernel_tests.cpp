@@ -1250,6 +1250,324 @@ void test_savestate_deterministic_replay_and_integrity() {
     std::filesystem::remove(tmp_path, ec);
 }
 
+void test_sdk2x_deci2call_and_setsyscall_fallback() {
+    ps2::ee::FastMemArena arena;
+    CHECK_TRUE(arena.init());
+    ps2::ee::FlatFnTable tbl;
+    ps2::ee::EeKernel kernel(arena, tbl);
+
+    auto ctx = std::make_unique<ps2::ee::EEContext>();
+    ctx->init(arena.base(), ps2::ee::kFastMemRdramBytes);
+    ctx->bind_fastmem(arena.base());
+
+    // Deci2Call (0x7C): retail PS2 with no DECI2 TOOL host returns KE_ERROR (-1) and sets $v0 == -1
+    ctx->set_gpr_s32(2u, 0);
+    ctx->set_gpr_u32(4u, 0x00010000u);
+    CHECK_EQ(kernel.dispatch_syscall(0x7C, *ctx), ps2::ee::KE_ERROR);
+    CHECK_EQ(ctx->gpr_s32(2u), -1);
+
+    // SetSyscall (0x74): unmapped KSEG0 address (0x80075000) falls through to HLE syscall (GetMemorySize -> 32 MiB)
+    ctx->set_gpr_s32(3u, 0x74);
+    ctx->set_gpr_s32(4u, 0x7F);
+    ctx->set_gpr_u32(5u, 0x80075000u);
+    CHECK_EQ(kernel.dispatch_syscall(*ctx), ps2::ee::KE_OK);
+    ctx->set_gpr_s32(2u, 0);
+    CHECK_EQ(kernel.dispatch_syscall(0x7F, *ctx), static_cast<int32_t>(ps2::ee::kFastMemRdramBytes));
+    CHECK_EQ(ctx->gpr_u32(2u), ps2::ee::kFastMemRdramBytes);
+
+    // SetSyscall (0x74): mapped guest PC registered in fn_table dispatches the custom override and returns its $v0
+    constexpr uint32_t kPcMappedOverride = 0x00105200u;
+    tbl.register_fn(kPcMappedOverride, [](ps2::ee::EEContext& c, void*) {
+        c.set_gpr_s32(2u, 0x04000000);
+    });
+    ctx->set_gpr_s32(3u, 0x74);
+    ctx->set_gpr_s32(4u, 0x7F);
+    ctx->set_gpr_u32(5u, kPcMappedOverride);
+    CHECK_EQ(kernel.dispatch_syscall(*ctx), ps2::ee::KE_OK);
+    ctx->set_gpr_s32(2u, 0);
+    CHECK_EQ(kernel.dispatch_syscall(0x7F, *ctx), 0x04000000);
+    CHECK_EQ(ctx->gpr_s32(2u), 0x04000000);
+}
+
+// ============================================================================
+// Test 8: Deterministic Spin / Idle Loop Cycle Fast-Forward in consume_cycles
+// ============================================================================
+struct SpinTestState {
+    uint32_t consume_iters   = 0u;
+    uint32_t timer_irqs      = 0u;
+    uint64_t timer_irq_cycle = 0u;
+    uint32_t vblank_irqs     = 0u;
+    uint64_t vblank_cycle    = 0u;
+    bool     two_block_mode  = false;
+    bool     write_mmio      = false;
+    uint32_t peer_runs       = 0u;
+};
+
+SpinTestState* g_spin_state = nullptr;
+
+void spin_poll_thread_fn(ps2::ee::EEContext& ctx, void* rt) {
+    auto* k = static_cast<ps2::ee::EeKernel*>(rt);
+    constexpr uint32_t kPcA = 0x00106000u;
+    constexpr uint32_t kPcB = 0x00106020u;
+    while (g_spin_state->vblank_irqs == 0u && g_spin_state->consume_iters < 2000u) {
+        const uint32_t iter = g_spin_state->consume_iters++;
+        if (g_spin_state->write_mmio) {
+            // Active MMIO write must reset spin_streak so non-idle polling never jumps early
+            k->arena().mmio().write32(0x10003C30u, iter); // VIF1_MARK
+        }
+        const uint32_t pc = (g_spin_state->two_block_mode && ((iter & 1u) != 0u)) ? kPcB : kPcA;
+        (void)k->consume_cycles(16u, pc);
+    }
+    ctx.pc = ps2::ee::kThreadExitSentinelPc;
+}
+
+void spin_peer_worker_fn(ps2::ee::EEContext& ctx, void* rt) {
+    auto* k = static_cast<ps2::ee::EeKernel*>(rt);
+    for (int i = 0; i < 4; ++i) {
+        ++g_spin_state->peer_runs;
+        (void)k->consume_cycles(100u, 0x00106100u + static_cast<uint32_t>(i) * 4u);
+    }
+    ctx.pc = ps2::ee::kThreadExitSentinelPc;
+}
+
+void test_spin_loop_cycle_fast_forward() {
+    // 1. 1-block tight polling loop + Timer 0 (1,000,000 cycles) + VBlank (kVblankPeriodEeCycles)
+    for (const bool two_block : {false, true}) {
+        ps2::ee::FastMemArena arena;
+        CHECK_TRUE(arena.init());
+        ps2::ee::FlatFnTable tbl;
+        ps2::ee::EeKernel kernel(arena, tbl);
+        kernel.reset();
+        kernel.attach_mmio_handlers();
+
+        SpinTestState st{};
+        st.two_block_mode = two_block;
+        g_spin_state      = &st;
+
+        // Timer 0: BUSCLK/16 (32 EE cycles/tick), comp = 31250 -> exact 1,000,000 EE cycles (one-shot via ZRET=0, CMPE=1)
+        constexpr uint64_t kExpectedTimerCycle = 1'000'000ULL;
+        CHECK_TRUE(kernel.add_intc_host_handler(
+            ps2::ee::INTC_TIM0,
+            [](ps2::ee::EeKernel& kr, int32_t, uint32_t, void* u) -> int32_t {
+                auto* s = static_cast<SpinTestState*>(u);
+                if (s->timer_irqs == 0u) s->timer_irq_cycle = kr.global_cycles();
+                ++s->timer_irqs;
+                // Stop Timer 0 after first compare fire so VBlank is next event
+                kr.arena().mmio().write32(0x10000010u, 0u);
+                return 0;
+            },
+            0, 0u, &st) > 0);
+        (void)kernel.enable_intc(ps2::ee::INTC_TIM0);
+
+        CHECK_TRUE(kernel.add_intc_host_handler(
+            ps2::ee::INTC_VBLANK_S,
+            [](ps2::ee::EeKernel& kr, int32_t, uint32_t, void* u) -> int32_t {
+                auto* s = static_cast<SpinTestState*>(u);
+                s->vblank_cycle = kr.global_cycles();
+                ++s->vblank_irqs;
+                return 0;
+            },
+            0, 0u, &st) > 0);
+        (void)kernel.enable_intc(ps2::ee::INTC_VBLANK_S);
+
+        arena.mmio().write32(0x10000020u, 31250u); // T0_COMP = 31250 -> 31250 * 32 = 1,000,000 EE cycles
+        arena.mmio().write32(0x10000010u, 0x01u | (1u << 7u) | (1u << 8u)); // CLKS=BUSCLK/16, CUE=1, CMPE=1
+
+        tbl.register_fn(0x00106000u, &spin_poll_thread_fn);
+        ps2::ee::EeGuestThreadParam tp{};
+        tp.func             = 0x00106000u;
+        tp.stack            = 0x00260000u;
+        tp.stack_size       = 0x4000;
+        tp.initial_priority = 32;
+        const int32_t tid = kernel.create_thread(tp);
+        CHECK_TRUE(tid > 0);
+        CHECK_EQ(kernel.start_thread(tid, 0u), ps2::ee::KE_OK);
+
+        const uint64_t ran = kernel.run_cycles(ps2::ee::kVblankPeriodEeCycles);
+        CHECK_EQ(ran, ps2::ee::kVblankPeriodEeCycles);
+        CHECK_EQ(kernel.global_cycles(), ps2::ee::kVblankPeriodEeCycles);
+        CHECK_EQ(st.timer_irqs, 1u);
+        CHECK_EQ(st.timer_irq_cycle, kExpectedTimerCycle);
+        CHECK_EQ(st.vblank_irqs, 1u);
+        CHECK_EQ(st.vblank_cycle, ps2::ee::kVblankPeriodEeCycles);
+        CHECK_EQ(kernel.vblank_count(), 1u);
+        CHECK_TRUE(st.consume_iters < 64u);
+        g_spin_state = nullptr;
+    }
+
+    // 2. MMIO writes reset spin_streak -> no fast-forward while actively writing MMIO
+    {
+        ps2::ee::FastMemArena arena;
+        CHECK_TRUE(arena.init());
+        ps2::ee::FlatFnTable tbl;
+        ps2::ee::EeKernel kernel(arena, tbl);
+        kernel.reset();
+        kernel.attach_mmio_handlers();
+
+        SpinTestState st{};
+        st.write_mmio = true;
+        g_spin_state  = &st;
+
+        tbl.register_fn(0x00106000u, &spin_poll_thread_fn);
+        ps2::ee::EeGuestThreadParam tp{};
+        tp.func             = 0x00106000u;
+        tp.stack            = 0x00260000u;
+        tp.stack_size       = 0x4000;
+        tp.initial_priority = 32;
+        const int32_t tid = kernel.create_thread(tp);
+        CHECK_EQ(kernel.start_thread(tid, 0u), ps2::ee::KE_OK);
+
+        (void)kernel.run_cycles(1600u); // Exactly 100 iterations * 16 cycles without fast-forward
+        CHECK_EQ(st.consume_iters, 100u);
+        CHECK_EQ(kernel.global_cycles(), 1600u);
+        g_spin_state = nullptr;
+    }
+
+    // 3. Equal-priority peer thread is NOT starved by a spinning thread (respects cycle_budget timeslice)
+    {
+        ps2::ee::FastMemArena arena;
+        CHECK_TRUE(arena.init());
+        ps2::ee::FlatFnTable tbl;
+        ps2::ee::EeKernel kernel(arena, tbl);
+        kernel.reset();
+        kernel.attach_mmio_handlers();
+
+        SpinTestState st{};
+        g_spin_state = &st;
+
+        tbl.register_fn(0x00106000u, &spin_poll_thread_fn);
+        tbl.register_fn(0x00106100u, &spin_peer_worker_fn);
+        ps2::ee::EeGuestThreadParam tp{};
+        tp.func             = 0x00106000u;
+        tp.stack            = 0x00260000u;
+        tp.stack_size       = 0x4000;
+        tp.initial_priority = 32;
+        const int32_t t_spin = kernel.create_thread(tp);
+
+        tp.func  = 0x00106100u;
+        tp.stack = 0x00270000u;
+        const int32_t t_peer = kernel.create_thread(tp);
+
+        CHECK_EQ(kernel.start_thread(t_spin, 0u), ps2::ee::KE_OK);
+        CHECK_EQ(kernel.start_thread(t_peer, 0u), ps2::ee::KE_OK);
+
+        (void)kernel.run_cycles(16384u);
+        CHECK_EQ(st.peer_runs, 4u);
+        CHECK_TRUE(st.consume_iters < 64u);
+        g_spin_state = nullptr;
+    }
+
+    // 4. Regression (Finding #2): Memory-mutating R5900 loop (.bss clear with SQ/SW) MUST NOT fast-forward
+    {
+        ps2::ee::FastMemArena arena;
+        CHECK_TRUE(arena.init());
+        ps2::ee::FlatFnTable tbl;
+        ps2::ee::EeKernel kernel(arena, tbl);
+        kernel.reset();
+        kernel.attach_mmio_handlers();
+
+        // Write a real R5900 .bss clear loop at 0x00106000:
+        //   0x00106000: sq    $zero, 0($a0)      (0x7C800000)
+        //   0x00106004: addiu $a0, $a0, 16       (0x24840010)
+        //   0x00106008: bne   $a0, $a1, -3       (0x1485FFFD)
+        //   0x0010600C: nop                      (0x00000000)
+        arena.write<uint32_t>(0x00106000u, 0x7C800000u);
+        arena.write<uint32_t>(0x00106004u, 0x24840010u);
+        arena.write<uint32_t>(0x00106008u, 0x1485FFFDu);
+        arena.write<uint32_t>(0x0010600Cu, 0x00000000u);
+
+        SpinTestState st{};
+        g_spin_state = &st;
+
+        tbl.register_fn(0x00106000u, &spin_poll_thread_fn);
+        ps2::ee::EeGuestThreadParam tp{};
+        tp.func             = 0x00106000u;
+        tp.stack            = 0x00260000u;
+        tp.stack_size       = 0x4000;
+        tp.initial_priority = 32;
+        const int32_t tid = kernel.create_thread(tp);
+        CHECK_EQ(kernel.start_thread(tid, 0u), ps2::ee::KE_OK);
+
+        // 100 iterations * 16 cycles = exact 1,600 cycles (0 fast-forward inflation, 0 spurious VBlanks)
+        (void)kernel.run_cycles(1600u);
+        CHECK_EQ(st.consume_iters, 100u);
+        CHECK_EQ(kernel.global_cycles(), 1600u);
+        CHECK_EQ(kernel.vblank_count(), 0u);
+        g_spin_state = nullptr;
+    }
+
+    // 5. Regression (Finding #1 & #4): consume_cycles loop inside guest IRQ handler must NOT corrupt
+    //    interrupted thread PC or wedge in_irq_, and disabling a pending cause mid-dispatch suppresses it.
+    {
+        ps2::ee::FastMemArena arena;
+        CHECK_TRUE(arena.init());
+        ps2::ee::FlatFnTable tbl;
+        ps2::ee::EeKernel kernel(arena, tbl);
+        kernel.reset();
+        kernel.attach_mmio_handlers();
+
+        struct IrqSafetyState {
+            uint32_t irq0_hits = 0u;
+            uint32_t irq1_hits = 0u;
+            uint32_t saved_pc  = 0u;
+        } ist{};
+
+        CHECK_TRUE(kernel.add_intc_host_handler(
+            ps2::ee::INTC_TIM0,
+            [](ps2::ee::EeKernel& kr, int32_t, uint32_t, void* u) -> int32_t {
+                auto* s = static_cast<IrqSafetyState*>(u);
+                ++s->irq0_hits;
+                // Simulate a 32-iteration lifted loop inside an IRQ handler calling consume_cycles
+                for (int i = 0; i < 32; ++i) {
+                    CHECK_TRUE(!kr.consume_cycles(200u, 0x00109999u));
+                }
+                // Mask TIM1 while TIM1 is also pending in I_STAT -> TIM1 handler must NOT fire
+                (void)kr.disable_intc(ps2::ee::INTC_TIM1);
+                return 0;
+            },
+            0, 0u, &ist) > 0);
+        CHECK_TRUE(kernel.add_intc_host_handler(
+            ps2::ee::INTC_TIM1,
+            [](ps2::ee::EeKernel&, int32_t, uint32_t, void* u) -> int32_t {
+                ++static_cast<IrqSafetyState*>(u)->irq1_hits;
+                return 0;
+            },
+            0, 0u, &ist) > 0);
+        (void)kernel.enable_intc(ps2::ee::INTC_TIM0);
+        (void)kernel.enable_intc(ps2::ee::INTC_TIM1);
+
+        static IrqSafetyState* s_ist = nullptr;
+        s_ist = &ist;
+        tbl.register_fn(0x00106200u, [](ps2::ee::EEContext& ctx, void* rt) {
+            auto* k = static_cast<ps2::ee::EeKernel*>(rt);
+            ctx.pc = 0x00106210u;
+            (void)k->disable_interrupts();
+            k->raise_intc(ps2::ee::INTC_TIM0);
+            k->raise_intc(ps2::ee::INTC_TIM1);
+            (void)k->enable_interrupts();
+            s_ist->saved_pc = ctx.pc;
+            // Verify subsequent IRQ still dispatches cleanly (in_irq_ not wedged!)
+            k->raise_intc(ps2::ee::INTC_TIM0);
+            ctx.pc = ps2::ee::kThreadExitSentinelPc;
+        });
+
+        ps2::ee::EeGuestThreadParam tp{};
+        tp.func             = 0x00106200u;
+        tp.stack            = 0x00260000u;
+        tp.stack_size       = 0x4000;
+        tp.initial_priority = 32;
+        const int32_t tid = kernel.create_thread(tp);
+        CHECK_EQ(kernel.start_thread(tid, 0u), ps2::ee::KE_OK);
+        (void)kernel.run_cycles(50000u);
+
+        CHECK_EQ(ist.irq0_hits, 2u);
+        CHECK_EQ(ist.irq1_hits, 0u);
+        CHECK_EQ(ist.saved_pc, 0x00106210u);
+        CHECK_TRUE(!kernel.in_irq());
+        s_ist = nullptr;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1259,6 +1577,8 @@ int main() {
     test_sony_numeric_syscalls();
     test_lz4_codec();
     test_savestate_deterministic_replay_and_integrity();
+    test_sdk2x_deci2call_and_setsyscall_fallback();
+    test_spin_loop_cycle_fast_forward();
 
     if (g_failures == 0) {
         std::cout << "[PASS] ps2_ee_kernel_tests: all tests passed.\n";

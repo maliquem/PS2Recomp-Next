@@ -24,7 +24,10 @@ namespace ps2::ee::aot {
 // Passed via `void* runtime_opaque` into `FlatFnTable::RecompFn`.
 // ============================================================================
 struct RecompRuntimeCtx {
+    using RecompFnPtr = void (*)(EEContext&, void*);
+
     void* user = nullptr;
+    const RecompFnPtr* const* fn_l1_pages = nullptr;
 
     uint64_t (*mmio_read)(void* user, uint32_t guest_addr, uint8_t width) noexcept = nullptr;
     void     (*mmio_write)(void* user, uint32_t guest_addr, uint64_t val, uint8_t width) noexcept = nullptr;
@@ -48,6 +51,9 @@ struct HostRuntimeBinder {
     [[nodiscard]] RecompRuntimeCtx make_ctx() noexcept {
         RecompRuntimeCtx r{};
         r.user = this;
+        if (fn_table != nullptr) {
+            r.fn_l1_pages = fn_table->l1_pages();
+        }
 
         r.mmio_read = [](void* u, uint32_t addr, uint8_t width) noexcept -> uint64_t {
             auto* self = static_cast<HostRuntimeBinder*>(u);

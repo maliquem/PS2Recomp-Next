@@ -135,13 +135,24 @@ bool IrxLoader::is_standard_bios_hle_module(std::string_view upper_name) noexcep
     return false;
 }
 
+uint64_t IrxLoader::compute_fnv1a_64(const uint8_t* data, std::size_t size) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    if (data == nullptr) return h;
+    for (std::size_t i = 0u; i < size; ++i) {
+        h = (h ^ static_cast<uint64_t>(data[i])) * 0x100000001b3ULL;
+    }
+    return h;
+}
+
 IrxLoadResult IrxLoader::load_irx(
     IopCore&                        core,
     R3000aMiniJit&                  jit,
     const uint8_t*                  elf_data,
     std::size_t                     elf_size,
     const std::vector<std::string>& args,
-    bool                            execute_start)
+    bool                            execute_start,
+    PreStartCallback                on_relocated,
+    void*                           on_relocated_user)
 {
     IrxLoadResult res{};
     auto fail = [&](const char* msg) {
@@ -480,6 +491,7 @@ IrxLoadResult IrxLoader::load_irx(
     // 5. Populate module descriptor & optionally execute module_start(argc, argv)
     auto& mod          = res.module;
     mod.name           = iopmod_name;
+    mod.fnv1a_hash     = compute_fnv1a_64(elf_data, elf_size);
     mod.version        = iopmod_ver;
     mod.base_addr      = base_addr;
     mod.image_size     = image_size;
@@ -490,6 +502,10 @@ IrxLoadResult IrxLoader::load_irx(
     mod.relocs_applied = total_relocs;
     mod.exports_linked = exports_linked;
     mod.imports_linked = imports_linked;
+
+    if (on_relocated != nullptr) {
+        on_relocated(on_relocated_user, mod);
+    }
 
     if (iopmod_entry == 0xFFFFFFFFu) {
         mod.export_only = true;
@@ -543,10 +559,12 @@ IrxLoadResult IrxLoader::load_irx(
 }
 
 IoprpLoadResult IrxLoader::load_ioprp(
-    IopCore&       core,
-    R3000aMiniJit& jit,
-    const uint8_t* img_data,
-    std::size_t    img_size)
+    IopCore&         core,
+    R3000aMiniJit&   jit,
+    const uint8_t*   img_data,
+    std::size_t      img_size,
+    PreStartCallback on_relocated,
+    void*            on_relocated_user)
 {
     IoprpLoadResult res{};
     if (img_data == nullptr || img_size < 32u) {
@@ -594,7 +612,8 @@ IoprpLoadResult IrxLoader::load_ioprp(
             } else if (file_sz >= 52u && static_cast<std::size_t>(data_cursor) + file_sz <= img_size &&
                        img_data[data_cursor] == 0x7Fu && img_data[data_cursor + 1u] == 'E' &&
                        img_data[data_cursor + 2u] == 'L' && img_data[data_cursor + 3u] == 'F') {
-                IrxLoadResult loaded = load_irx(core, jit, img_data + data_cursor, file_sz);
+                IrxLoadResult loaded = load_irx(core, jit, img_data + data_cursor, file_sz,
+                                                {}, true, on_relocated, on_relocated_user);
                 if (!loaded.ok) {
                     res.error = "Failed loading custom IRX '" + name + "': " + loaded.error;
                     return res;

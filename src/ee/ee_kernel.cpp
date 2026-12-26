@@ -20,20 +20,65 @@ namespace {
 }
 
 [[nodiscard]] inline bool is_valid_rdram_guest_range(uint32_t guest_addr, std::size_t bytes) noexcept {
-    const uint32_t seg = guest_addr & 0xE0000000u;
+    const uint32_t seg = guest_addr & 0xF0000000u;
     if (seg != 0x00000000u && seg != 0x20000000u && seg != 0x30000000u &&
         seg != 0x80000000u && seg != 0xA0000000u) {
         return false;
     }
-    const uint32_t phys = guest_addr & 0x1FFFFFFFu;
+    const uint32_t phys = guest_addr & 0x0FFFFFFFu;
     return phys <= kFastMemRdramBytes && bytes <= (kFastMemRdramBytes - phys);
+}
+
+[[nodiscard]] inline bool is_r5900_store_insn(uint32_t w) noexcept {
+    const uint32_t op = w >> 26u;
+    return op == 0x1Fu || (op >= 0x28u && op <= 0x2Eu) ||
+           op == 0x39u || op == 0x3Eu || op == 0x3Fu;
+}
+
+[[nodiscard]] inline bool is_r5900_branch_or_jump(uint32_t w) noexcept {
+    const uint32_t op = w >> 26u;
+    if (op == 0x00u) {
+        const uint32_t fn = w & 0x3Fu;
+        return fn == 0x08u || fn == 0x09u; // JR / JALR
+    }
+    if (op == 0x01u || (op >= 0x02u && op <= 0x07u) || (op >= 0x14u && op <= 0x17u)) {
+        return true;
+    }
+    if (op == 0x11u || op == 0x12u) {
+        return ((w >> 21u) & 0x1Fu) == 0x08u; // BC1* / BC2*
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool r5900_block_has_store(const FastMemArena& arena, uint32_t start_pc) noexcept {
+    if (!arena.is_initialized() || start_pc == 0u || (start_pc & 3u) != 0u) return false;
+    if (!is_valid_rdram_guest_range(start_pc, 4u)) return false;
+    const uint8_t* const rdram = arena.rdram_ptr();
+    if (rdram == nullptr) return false;
+
+    const uint32_t phys      = start_pc & 0x0FFFFFFFu;
+    const uint32_t max_words = std::min<uint32_t>(32u, (kFastMemRdramBytes - phys) / 4u);
+    for (uint32_t i = 0u; i < max_words; ++i) {
+        uint32_t w = 0u;
+        std::memcpy(&w, rdram + phys + i * 4u, 4u);
+        if (is_r5900_store_insn(w)) return true;
+        if (is_r5900_branch_or_jump(w)) {
+            if (i + 1u < max_words) {
+                uint32_t ds = 0u;
+                std::memcpy(&ds, rdram + phys + (i + 1u) * 4u, 4u);
+                if (is_r5900_store_insn(ds)) return true;
+            }
+            break;
+        }
+    }
+    return false;
 }
 
 template <typename T>
 [[nodiscard]] inline bool read_guest_struct(const FastMemArena& arena, uint32_t guest_addr, T& out) noexcept {
     if (guest_addr == 0u || !arena.is_initialized()) return false;
     if (!is_valid_rdram_guest_range(guest_addr, sizeof(T))) return false;
-    std::memcpy(&out, arena.base() + static_cast<std::size_t>(guest_addr), sizeof(T));
+    std::memcpy(&out, arena.rdram_ptr() + static_cast<std::size_t>(guest_addr & 0x01FFFFFFu), sizeof(T));
     return true;
 }
 
@@ -41,7 +86,7 @@ template <typename T>
 [[nodiscard]] inline bool write_guest_struct(FastMemArena& arena, uint32_t guest_addr, const T& in) noexcept {
     if (guest_addr == 0u || !arena.is_initialized()) return false;
     if (!is_valid_rdram_guest_range(guest_addr, sizeof(T))) return false;
-    std::memcpy(arena.base() + static_cast<std::size_t>(guest_addr), &in, sizeof(T));
+    std::memcpy(arena.rdram_ptr() + static_cast<std::size_t>(guest_addr & 0x01FFFFFFu), &in, sizeof(T));
     return true;
 }
 
@@ -79,6 +124,12 @@ void EeKernel::reset() noexcept {
             slot->suspend_count                = 0u;
             slot->pending_syscall_result_apply = false;
             slot->has_saved_budget             = false;
+            slot->last_consume_pc              = 0u;
+            slot->prev_consume_pc              = 0u;
+            slot->spin_streak                  = 0u;
+            slot->spin_checked_pc0             = 0u;
+            slot->spin_checked_pc1             = 0u;
+            slot->spin_has_store               = false;
             slot->next_in_queue                = 0;
             slot->prev_in_queue                = 0;
         }
@@ -129,6 +180,20 @@ void EeKernel::reset() noexcept {
     i_mask_              = 0u;
     d_stat_              = 0u;
     d_ctrl_              = 0u;
+    d_pcr_               = 0u;
+    d_sqwc_              = 0u;
+    d_rbsr_              = 0u;
+    d_rbor_              = 0u;
+    d_stadr_             = 0u;
+    d_enable_            = 0x1201u;
+    for (DmaChannelRegs& ch : dmac_channels_) ch = DmaChannelRegs{};
+    gif_mode_            = 0u;
+    vif0_mark_           = 0u;
+    vif1_mark_           = 0u;
+    ipu_cmd_             = 0u;
+    ipu_ctrl_            = 0u;
+    sbus_f240_           = 0u;
+    sbus_f260_           = 0u;
     next_irq_handler_id_ = 1;
     for (auto& v : intc_handlers_) v.clear();
     for (auto& v : dmac_handlers_) v.clear();
@@ -137,7 +202,8 @@ void EeKernel::reset() noexcept {
     next_alarm_id_ = 1;
 
     heap_base_          = 0x00100000u;
-    heap_end_           = 0x01F00000u;
+    heap_cursor_        = 0x00100000u;
+    heap_end_           = kMaxGuestHeapEnd;
     vsync_counter_addr_ = 0u;
     vsync_flag_addr_    = 0u;
     next_sif_dma_id_    = 1;
@@ -151,10 +217,12 @@ void EeKernel::reset() noexcept {
 void EeKernel::attach_mmio_handlers() noexcept {
     if (mmio_attached_) return;
     MmioBus& bus = arena_.mmio();
-    bus.register_handler(0x10000000u, 0x2000u, &EeKernel::mmio_timers_read, &EeKernel::mmio_timers_write, this);
-    bus.register_handler(0x10008000u, 0x7000u, &EeKernel::mmio_dmac_read,   &EeKernel::mmio_dmac_write,   this);
-    bus.register_handler(0x1000F000u, 0x0020u, &EeKernel::mmio_intc_read,   &EeKernel::mmio_intc_write,   this);
-    bus.register_handler(0x12000000u, 0x2000u, &EeKernel::mmio_gs_priv_read, &EeKernel::mmio_gs_priv_write, this);
+    bus.register_handler(0x10000000u, 0x2000u, &EeKernel::mmio_timers_read,      &EeKernel::mmio_timers_write,      this);
+    bus.register_handler(0x10002000u, 0x2000u, &EeKernel::mmio_ipu_gif_vif_read, &EeKernel::mmio_ipu_gif_vif_write, this);
+    bus.register_handler(0x10008000u, 0x7000u, &EeKernel::mmio_dmac_read,        &EeKernel::mmio_dmac_write,        this);
+    bus.register_handler(0x1000F000u, 0x0020u, &EeKernel::mmio_intc_read,        &EeKernel::mmio_intc_write,        this);
+    bus.register_handler(0x1000F100u, 0x0500u, &EeKernel::mmio_sbus_misc_read,   &EeKernel::mmio_sbus_misc_write,   this);
+    bus.register_handler(0x12000000u, 0x2000u, &EeKernel::mmio_gs_priv_read,     &EeKernel::mmio_gs_priv_write,     this);
     mmio_attached_ = true;
 }
 
@@ -162,8 +230,10 @@ void EeKernel::detach_mmio_handlers() noexcept {
     if (!mmio_attached_) return;
     MmioBus& bus = arena_.mmio();
     bus.unregister_handler(0x10000000u, this);
+    bus.unregister_handler(0x10002000u, this);
     bus.unregister_handler(0x10008000u, this);
     bus.unregister_handler(0x1000F000u, this);
+    bus.unregister_handler(0x1000F100u, this);
     bus.unregister_handler(0x12000000u, this);
     mmio_attached_ = false;
 }
@@ -399,7 +469,7 @@ void EeKernel::run_thread_loop(int32_t tid) {
 
     while (t->status == THS_RUN && !halted_ && t->ctx.pc != kThreadExitSentinelPc) {
         const uint32_t target_pc = t->ctx.pc;
-        fn_table_.dispatch(target_pc, t->ctx, this);
+        fn_table_.dispatch(target_pc, t->ctx, dispatch_opaque());
         if (t->status != THS_RUN || halted_) {
             break;
         }
@@ -456,7 +526,13 @@ void EeKernel::switch_to_next_or_host(YieldReason reason) {
     }
 
     if (halted_ || global_cycles_ >= run_stop_cycle_) {
-        current_tid_ = 0;
+        cur->spin_streak      = 0u;
+        cur->last_consume_pc  = 0u;
+        cur->prev_consume_pc  = 0u;
+        cur->spin_checked_pc0 = 0u;
+        cur->spin_checked_pc1 = 0u;
+        cur->spin_has_store   = false;
+        current_tid_          = 0;
         ++context_switch_count_;
         MicroFiber::switch_to(cur->fiber.context(), host_ctx_);
         return;
@@ -464,7 +540,13 @@ void EeKernel::switch_to_next_or_host(YieldReason reason) {
 
     const int32_t next_tid = pop_highest_ready();
     if (next_tid == 0) {
-        current_tid_ = 0;
+        cur->spin_streak      = 0u;
+        cur->last_consume_pc  = 0u;
+        cur->prev_consume_pc  = 0u;
+        cur->spin_checked_pc0 = 0u;
+        cur->spin_checked_pc1 = 0u;
+        cur->spin_has_store   = false;
+        current_tid_          = 0;
         ++context_switch_count_;
         MicroFiber::switch_to(cur->fiber.context(), host_ctx_);
         return;
@@ -486,8 +568,31 @@ void EeKernel::switch_to_next_or_host(YieldReason reason) {
         return; // Same thread won immediately — 0 fiber switches!
     }
 
+    cur->spin_streak       = 0u;
+    cur->last_consume_pc   = 0u;
+    cur->prev_consume_pc   = 0u;
+    cur->spin_checked_pc0  = 0u;
+    cur->spin_checked_pc1  = 0u;
+    cur->spin_has_store    = false;
+    next->spin_streak      = 0u;
+    next->last_consume_pc  = 0u;
+    next->prev_consume_pc  = 0u;
+    next->spin_checked_pc0 = 0u;
+    next->spin_checked_pc1 = 0u;
+    next->spin_has_store   = false;
     ++context_switch_count_;
     MicroFiber::switch_to(cur->fiber.context(), next->fiber.context());
+}
+
+void EeKernel::reset_current_spin_streak() noexcept {
+    if (EeThread* cur = get_thread(current_tid_)) {
+        cur->spin_streak      = 0u;
+        cur->last_consume_pc  = 0u;
+        cur->prev_consume_pc  = 0u;
+        cur->spin_checked_pc0 = 0u;
+        cur->spin_checked_pc1 = 0u;
+        cur->spin_has_store   = false;
+    }
 }
 
 void EeKernel::maybe_preempt(bool from_irq) {
@@ -505,14 +610,73 @@ void EeKernel::maybe_preempt(bool from_irq) {
 }
 
 bool EeKernel::consume_cycles(uint32_t superblock_cycles, uint32_t resume_pc) {
+    // Never mutate the interrupted thread's PC/budget or yield fibers while executing an IRQ/Alarm handler.
+    if (in_irq_) {
+        global_cycles_ += superblock_cycles;
+        if (irq_ctx_ != nullptr) {
+            irq_ctx_->total_cycles += superblock_cycles;
+            irq_ctx_->cop0_count   += superblock_cycles;
+        }
+        return false;
+    }
+
     EeThread* cur = get_thread(current_tid_);
     if (cur == nullptr) return false;
 
-    cur->ctx.pc           = resume_pc;
-    cur->ctx.cycle_budget -= static_cast<int64_t>(superblock_cycles);
-    cur->ctx.total_cycles += superblock_cycles;
-    cur->ctx.cop0_count   += superblock_cycles;
-    global_cycles_        += superblock_cycles;
+    if (resume_pc != 0u && (resume_pc == cur->last_consume_pc || resume_pc == cur->prev_consume_pc)) {
+        ++cur->spin_streak;
+    } else {
+        cur->spin_streak = 0u;
+    }
+    cur->prev_consume_pc = cur->last_consume_pc;
+    cur->last_consume_pc = resume_pc;
+
+    uint64_t eff_cycles = superblock_cycles;
+    if (cur->spin_streak >= 16u && !irq_reschedule_pending_ && !halted_ && cur->status == THS_RUN) {
+        // Inspect the guest loop block(s) once per spin episode: memory-mutating loops (.bss clear,
+        // memset/memcpy, decompression, skinning) contain R5900 store opcodes and must never fast-forward.
+        const uint32_t pc0 = cur->last_consume_pc;
+        const uint32_t pc1 = (cur->prev_consume_pc != pc0) ? cur->prev_consume_pc : 0u;
+        if (cur->spin_checked_pc0 != pc0 || cur->spin_checked_pc1 != pc1) {
+            cur->spin_checked_pc0 = pc0;
+            cur->spin_checked_pc1 = pc1;
+            cur->spin_has_store   = r5900_block_has_store(arena_, pc0) ||
+                                    (pc1 != 0u && r5900_block_has_store(arena_, pc1));
+        }
+
+        const uint64_t next_stop = std::min(next_hw_event_cycle_, run_stop_cycle_);
+        if (!cur->spin_has_store && global_cycles_ < next_stop) {
+            constexpr uint64_t kMaxSafeJump = static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 4);
+            const uint64_t to_stop = std::min<uint64_t>(next_stop - global_cycles_, kMaxSafeJump);
+            const bool other_ready_can_run = (highest_ready_priority() <= cur->current_priority);
+            uint64_t max_jump = 0u;
+            if (other_ready_can_run) {
+                if (cur->ctx.cycle_budget > static_cast<int64_t>(superblock_cycles)) {
+                    max_jump = std::min<uint64_t>(static_cast<uint64_t>(cur->ctx.cycle_budget), to_stop);
+                }
+            } else {
+                max_jump = to_stop;
+            }
+            // Progressive 4x ramp avoids full-VBlank teleport on short store-free loops / sub-frame polls
+            // while still reaching a full 4.92M-cycle VBlank in ~25 iterations.
+            const uint32_t ramp_step = std::min<uint32_t>(cur->spin_streak - 16u, 11u);
+            const uint64_t ramp_cap  = std::max<uint64_t>(superblock_cycles, 16ULL) << ((ramp_step + 1u) * 2u);
+            max_jump                 = std::min(max_jump, ramp_cap);
+            if (max_jump > eff_cycles) {
+                eff_cycles = max_jump;
+            }
+        }
+    }
+
+    cur->ctx.pc = resume_pc;
+    if (eff_cycles > superblock_cycles && static_cast<uint64_t>(std::max<int64_t>(cur->ctx.cycle_budget, 0)) <= eff_cycles) {
+        cur->ctx.cycle_budget = 0;
+    } else {
+        cur->ctx.cycle_budget -= static_cast<int64_t>(eff_cycles);
+    }
+    cur->ctx.total_cycles += eff_cycles;
+    cur->ctx.cop0_count   += static_cast<uint32_t>(eff_cycles);
+    global_cycles_        += eff_cycles;
 
     if (global_cycles_ >= next_hw_event_cycle_) {
         advance_hw_events_to(global_cycles_);
@@ -691,13 +855,32 @@ uint32_t EeKernel::setup_thread(uint32_t gp, uint32_t stack, int32_t stack_size,
 }
 
 uint32_t EeKernel::setup_heap(uint32_t heap_start, int32_t heap_size) noexcept {
-    heap_base_ = heap_start;
+    const uint32_t start_phys = heap_start & 0x01FFFFFFu;
+    heap_base_   = std::min(start_phys, kMaxGuestHeapEnd);
+    heap_cursor_ = heap_base_;
     if (heap_size < 0) {
-        heap_end_ = 0x01F80000u;
+        heap_end_ = kMaxGuestHeapEnd;
     } else {
-        heap_end_ = heap_start + static_cast<uint32_t>(heap_size);
+        const uint64_t end64 = static_cast<uint64_t>(heap_base_) + static_cast<uint64_t>(static_cast<uint32_t>(heap_size));
+        heap_end_ = static_cast<uint32_t>(std::min<uint64_t>(end64, kMaxGuestHeapEnd));
     }
     return heap_end_;
+}
+
+uint32_t EeKernel::alloc_heap_bytes(uint32_t bytes, uint32_t align) noexcept {
+    if (bytes == 0u) return heap_cursor_;
+    uint32_t a = (align == 0u) ? 1u : align;
+    if ((a & (a - 1u)) != 0u) {
+        a = 64u;
+    }
+    const uint64_t aligned = (static_cast<uint64_t>(heap_cursor_) + static_cast<uint64_t>(a - 1u)) &
+                             ~static_cast<uint64_t>(a - 1u);
+    const uint64_t next    = aligned + static_cast<uint64_t>(bytes);
+    if (aligned < heap_cursor_ || next > static_cast<uint64_t>(heap_end_)) {
+        return 0u;
+    }
+    heap_cursor_ = static_cast<uint32_t>(next);
+    return static_cast<uint32_t>(aligned);
 }
 
 int32_t EeKernel::create_thread(const EeGuestThreadParam& param) {
@@ -739,6 +922,12 @@ int32_t EeKernel::create_thread(const EeGuestThreadParam& param) {
     t->suspend_count                = 0u;
     t->pending_syscall_result_apply = false;
     t->has_saved_budget             = false;
+    t->last_consume_pc              = 0u;
+    t->prev_consume_pc              = 0u;
+    t->spin_streak                  = 0u;
+    t->spin_checked_pc0             = 0u;
+    t->spin_checked_pc1             = 0u;
+    t->spin_has_store               = false;
     t->next_in_queue                = 0;
     t->prev_in_queue                = 0;
 
@@ -775,6 +964,12 @@ int32_t EeKernel::start_thread(int32_t tid, uint32_t arg) {
     t->suspend_count                = 0u;
     t->pending_syscall_result_apply = false;
     t->has_saved_budget             = false;
+    t->last_consume_pc              = 0u;
+    t->prev_consume_pc              = 0u;
+    t->spin_streak                  = 0u;
+    t->spin_checked_pc0             = 0u;
+    t->spin_checked_pc1             = 0u;
+    t->spin_has_store               = false;
     t->next_in_queue                = 0;
     t->prev_in_queue                = 0;
 
@@ -916,6 +1111,7 @@ int32_t EeKernel::rotate_thread_ready_queue(int32_t priority, bool from_irq) {
 }
 
 int32_t EeKernel::release_wait_thread(int32_t tid, bool from_irq) {
+    reset_current_spin_streak();
     if (tid == current_tid_) return KE_ILLEGAL_THID;
     EeThread* t = get_thread(tid);
     if (t == nullptr) return KE_UNKNOWN_THID;
@@ -985,6 +1181,7 @@ int32_t EeKernel::sleep_thread() {
 }
 
 int32_t EeKernel::wakeup_thread(int32_t tid, bool from_irq) {
+    reset_current_spin_streak();
     EeThread* t = get_thread(tid);
     if (t == nullptr) return KE_UNKNOWN_THID;
     if (t->status == THS_DORMANT) return KE_DORMANT;
@@ -1135,6 +1332,7 @@ int32_t EeKernel::delete_sema(int32_t semid, bool from_irq) {
 }
 
 int32_t EeKernel::signal_sema(int32_t semid, bool from_irq) {
+    reset_current_spin_streak();
     if (semid <= 0 || semid >= static_cast<int32_t>(kMaxSemas)) return KE_UNKNOWN_SEMID;
     EeSema& s = semas_[static_cast<std::size_t>(semid)];
     if (!s.used) return KE_UNKNOWN_SEMID;
@@ -1262,6 +1460,7 @@ int32_t EeKernel::delete_event_flag(int32_t evfid, bool from_irq) {
 }
 
 int32_t EeKernel::set_event_flag(int32_t evfid, uint32_t bits, bool from_irq) {
+    reset_current_spin_streak();
     if (evfid <= 0 || evfid >= static_cast<int32_t>(kMaxEventFlags)) return KE_UNKNOWN_EVFID;
     EeEventFlag& e = evfs_[static_cast<std::size_t>(evfid)];
     if (!e.used) return KE_UNKNOWN_EVFID;
@@ -1533,12 +1732,9 @@ int32_t EeKernel::enable_intc(int32_t cause) {
     const uint32_t bit = 1u << static_cast<uint32_t>(cause);
     const bool was_enabled = (i_mask_ & bit) != 0u;
     i_mask_ |= bit;
-    if (!was_enabled && (i_stat_ & bit) != 0u && ee_ie_enabled_) {
+    if (!was_enabled && (i_stat_ & bit) != 0u && ee_ie_enabled_ && !in_irq_) {
         dispatch_intc_chain(cause);
-        if (irq_reschedule_pending_ && !in_irq_ && !in_hw_event_pass_) {
-            irq_reschedule_pending_ = false;
-            maybe_preempt(false);
-        }
+        check_pending_interrupts();
     }
     return was_enabled ? 0 : 1; // PS2SDK: returns 1 if mask changed from disabled -> enabled
 }
@@ -1553,14 +1749,12 @@ int32_t EeKernel::disable_intc(int32_t cause) noexcept {
 
 void EeKernel::raise_intc(int32_t cause) {
     if (cause < 0 || cause >= static_cast<int32_t>(kNumIntcCauses)) return;
+    reset_current_spin_streak();
     const uint32_t bit = 1u << static_cast<uint32_t>(cause);
     i_stat_ |= bit;
-    if (ee_ie_enabled_ && (i_mask_ & bit) != 0u) {
+    if (ee_ie_enabled_ && !in_irq_ && (i_mask_ & bit) != 0u) {
         dispatch_intc_chain(cause);
-        if (irq_reschedule_pending_ && !in_irq_ && !in_hw_event_pass_) {
-            irq_reschedule_pending_ = false;
-            maybe_preempt(false);
-        }
+        check_pending_interrupts();
     }
 }
 
@@ -1634,12 +1828,9 @@ int32_t EeKernel::enable_dmac(int32_t channel) {
     const uint32_t stat_bit = 1u << static_cast<uint32_t>(channel);
     const bool was_enabled  = (d_stat_ & mask_bit) != 0u;
     d_stat_ |= mask_bit;
-    if (!was_enabled && (d_stat_ & stat_bit) != 0u && ee_ie_enabled_) {
+    if (!was_enabled && (d_stat_ & stat_bit) != 0u && ee_ie_enabled_ && !in_irq_) {
         dispatch_dmac_chain(channel);
-        if (irq_reschedule_pending_ && !in_irq_ && !in_hw_event_pass_) {
-            irq_reschedule_pending_ = false;
-            maybe_preempt(false);
-        }
+        check_pending_interrupts();
     }
     return was_enabled ? 0 : 1;
 }
@@ -1654,15 +1845,13 @@ int32_t EeKernel::disable_dmac(int32_t channel) noexcept {
 
 void EeKernel::raise_dmac_irq(int32_t channel) {
     if (channel < 0 || channel >= static_cast<int32_t>(kNumDmacChannels)) return;
+    reset_current_spin_streak();
     const uint32_t stat_bit = 1u << static_cast<uint32_t>(channel);
     const uint32_t mask_bit = 1u << static_cast<uint32_t>(channel + 16);
     d_stat_ |= stat_bit;
-    if (ee_ie_enabled_ && (d_stat_ & mask_bit) != 0u) {
+    if (ee_ie_enabled_ && !in_irq_ && (d_stat_ & mask_bit) != 0u) {
         dispatch_dmac_chain(channel);
-        if (irq_reschedule_pending_ && !in_irq_ && !in_hw_event_pass_) {
-            irq_reschedule_pending_ = false;
-            maybe_preempt(false);
-        }
+        check_pending_interrupts();
     }
 }
 
@@ -1712,7 +1901,7 @@ void EeKernel::dispatch_intc_chain(int32_t cause) {
             irq_ctx_->set_gpr_u32(28u, h.gp);             // $gp
             irq_ctx_->set_gpr_u32(29u, kKernelIrqStackTop);
             irq_ctx_->set_gpr_u32(31u, kThreadExitSentinelPc);
-            fn_table_.dispatch(h.handler_pc, *irq_ctx_, this);
+            fn_table_.dispatch(h.handler_pc, *irq_ctx_, dispatch_opaque());
             ret = irq_ctx_->gpr_s32(2u);
         }
         if (ret == -1) {
@@ -1747,7 +1936,7 @@ void EeKernel::dispatch_dmac_chain(int32_t channel) {
             irq_ctx_->set_gpr_u32(28u, h.gp);
             irq_ctx_->set_gpr_u32(29u, kKernelIrqStackTop);
             irq_ctx_->set_gpr_u32(31u, kThreadExitSentinelPc);
-            fn_table_.dispatch(h.handler_pc, *irq_ctx_, this);
+            fn_table_.dispatch(h.handler_pc, *irq_ctx_, dispatch_opaque());
             ret = irq_ctx_->gpr_s32(2u);
         }
         if (ret == -1) break;
@@ -1757,20 +1946,24 @@ void EeKernel::dispatch_dmac_chain(int32_t channel) {
 }
 
 void EeKernel::check_pending_interrupts() {
-    if (!ee_ie_enabled_) return;
-    const uint32_t pending_intc = i_stat_ & i_mask_;
-    for (int32_t c = 0; c < static_cast<int32_t>(kNumIntcCauses); ++c) {
-        if ((pending_intc & (1u << static_cast<uint32_t>(c))) != 0u) {
-            dispatch_intc_chain(c);
+    if (!ee_ie_enabled_ || in_irq_) return;
+    for (uint32_t iter = 0u; iter < 4096u && ee_ie_enabled_ && !in_irq_; ++iter) {
+        bool dispatched = false;
+        for (int32_t c = 0; c < static_cast<int32_t>(kNumIntcCauses) && ee_ie_enabled_ && !in_irq_; ++c) {
+            if (((i_stat_ & i_mask_) & (1u << static_cast<uint32_t>(c))) != 0u) {
+                dispatch_intc_chain(c);
+                dispatched = true;
+            }
         }
-    }
-    const uint32_t pending_dmac = d_stat_ & (d_stat_ >> 16u) & 0xFFFFu;
-    for (int32_t ch = 0; ch < static_cast<int32_t>(kNumDmacChannels); ++ch) {
-        if ((pending_dmac & (1u << static_cast<uint32_t>(ch))) != 0u) {
-            dispatch_dmac_chain(ch);
+        for (int32_t ch = 0; ch < static_cast<int32_t>(kNumDmacChannels) && ee_ie_enabled_ && !in_irq_; ++ch) {
+            if (((d_stat_ & (d_stat_ >> 16u)) & (1u << static_cast<uint32_t>(ch))) != 0u) {
+                dispatch_dmac_chain(ch);
+                dispatched = true;
+            }
         }
+        if (!dispatched) break;
     }
-    if (irq_reschedule_pending_ && !in_irq_) {
+    if (irq_reschedule_pending_ && !in_irq_ && !in_hw_event_pass_) {
         irq_reschedule_pending_ = false;
         maybe_preempt(false);
     }
@@ -1902,6 +2095,7 @@ void EeKernel::advance_hw_events_to(uint64_t target_cycle) {
         if (a.active && target_cycle >= a.fire_cycle) {
             const AlarmEntry fired = a;
             a = AlarmEntry{}; // Clear before invoking handler so handler may re-arm or self-reschedule
+            reset_current_spin_streak();
 
             const bool prev_in_irq = in_irq_;
             in_irq_ = true;
@@ -1916,7 +2110,7 @@ void EeKernel::advance_hw_events_to(uint64_t target_cycle) {
                 irq_ctx_->set_gpr_u32(28u, fired.gp);
                 irq_ctx_->set_gpr_u32(29u, kKernelIrqStackTop);
                 irq_ctx_->set_gpr_u32(31u, kThreadExitSentinelPc);
-                fn_table_.dispatch(fired.handler_pc, *irq_ctx_, this);
+                fn_table_.dispatch(fired.handler_pc, *irq_ctx_, dispatch_opaque());
 
                 const uint16_t next_ticks = static_cast<uint16_t>(irq_ctx_->gpr_u32(2u) & 0xFFFFu);
                 if (next_ticks != 0u && !a.active) {
@@ -1932,6 +2126,9 @@ void EeKernel::advance_hw_events_to(uint64_t target_cycle) {
                 }
             }
             in_irq_ = prev_in_irq;
+            if (!in_irq_) {
+                check_pending_interrupts();
+            }
         }
     }
 
@@ -2038,6 +2235,7 @@ uint64_t EeKernel::mmio_timers_read(uint32_t phys, uint8_t /*width*/, void* user
 
 void EeKernel::mmio_timers_write(uint32_t phys, uint64_t val, uint8_t /*width*/, void* user) noexcept {
     auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
     const uint32_t idx = (phys - 0x10000000u) >> 11u;
     const uint32_t ofs = phys & 0x7FFu;
     self->write_timer_reg(idx, ofs, static_cast<uint32_t>(val));
@@ -2051,6 +2249,7 @@ uint64_t EeKernel::mmio_intc_read(uint32_t phys, uint8_t /*width*/, void* user) 
 
 void EeKernel::mmio_intc_write(uint32_t phys, uint64_t val, uint8_t /*width*/, void* user) noexcept {
     auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
     const uint32_t v = static_cast<uint32_t>(val);
     if ((phys & 0x10u) == 0u) {
         self->i_stat_ &= ~v; // I_STAT: write-1-to-clear
@@ -2060,23 +2259,257 @@ void EeKernel::mmio_intc_write(uint32_t phys, uint64_t val, uint8_t /*width*/, v
     }
 }
 
+uint64_t EeKernel::mmio_ipu_gif_vif_read(uint32_t phys, uint8_t /*width*/, void* user) noexcept {
+    auto* self = static_cast<EeKernel*>(user);
+    // IPU (0x10002000..0x1000203F): IPU_CMD latches 32-bit value (BUSY=0); IPU_CTRL reports idle
+    if (phys >= 0x10002000u && phys < 0x10002040u) {
+        if (phys == 0x10002000u) return self->ipu_cmd_;
+        if (phys == 0x10002010u) return self->ipu_ctrl_ & ~0x80000000u; // IPU_CTRL (not busy)
+        return 0u;
+    }
+    // GIF (0x10003000..0x100030FF): GIF_STAT (0x10003020) returns 0 (FIFO empty, idle)
+    if (phys >= 0x10003000u && phys < 0x10003100u) {
+        if (phys == 0x10003010u) return self->gif_mode_;
+        if (phys == 0x10003020u) return (self->gif_mode_ & 0x5u); // GIF_STAT: idle, reflect IMT/M3R
+        return 0u;
+    }
+    // VIF0 (0x10003800..0x100039FF)
+    if (phys >= 0x10003800u && phys < 0x10003A00u) {
+        if (phys == 0x10003800u) return 0u; // VIF0_STAT: idle
+        if (phys == 0x10003830u) return self->vif0_mark_;
+        return 0u;
+    }
+    // VIF1 (0x10003C00..0x10003DFF)
+    if (phys >= 0x10003C00u && phys < 0x10003E00u) {
+        if (phys == 0x10003C00u) return 0u; // VIF1_STAT: idle, FIFO empty
+        if (phys == 0x10003C30u) return self->vif1_mark_;
+        return 0u;
+    }
+    return 0u;
+}
+
+void EeKernel::mmio_ipu_gif_vif_write(uint32_t phys, uint64_t val, uint8_t /*width*/, void* user) noexcept {
+    auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
+    const uint32_t v = static_cast<uint32_t>(val);
+    if (phys == 0x10002000u) {
+        self->ipu_cmd_ = v;
+    } else if (phys == 0x10002010u) {
+        self->ipu_ctrl_ = v & ~0x80000000u;
+    } else if (phys == 0x10003000u) {
+        // GIF_CTRL: RST/PSE
+        if ((v & 1u) != 0u) self->gif_mode_ = 0u;
+    } else if (phys == 0x10003010u) {
+        self->gif_mode_ = v & 0x5u;
+    } else if (phys == 0x10003830u) {
+        self->vif0_mark_ = v & 0xFFFFu;
+    } else if (phys == 0x10003C30u) {
+        self->vif1_mark_ = v & 0xFFFFu;
+    }
+}
+
 uint64_t EeKernel::mmio_dmac_read(uint32_t phys, uint8_t /*width*/, void* user) noexcept {
     auto* self = static_cast<EeKernel*>(user);
-    if (phys == 0x1000E000u) return self->d_ctrl_;
-    if (phys == 0x1000E010u) return self->d_stat_;
-    return 0u;
+
+    int ch_idx = -1;
+    uint32_t reg_ofs = 0u;
+    if (phys >= 0x10008000u && phys < 0x10008100u)      { ch_idx = 0; reg_ofs = phys - 0x10008000u; }
+    else if (phys >= 0x10009000u && phys < 0x10009100u) { ch_idx = 1; reg_ofs = phys - 0x10009000u; }
+    else if (phys >= 0x1000A000u && phys < 0x1000A100u) { ch_idx = 2; reg_ofs = phys - 0x1000A000u; }
+    else if (phys >= 0x1000B000u && phys < 0x1000B100u) { ch_idx = 3; reg_ofs = phys - 0x1000B000u; }
+    else if (phys >= 0x1000B400u && phys < 0x1000B500u) { ch_idx = 4; reg_ofs = phys - 0x1000B400u; }
+    else if (phys >= 0x1000C000u && phys < 0x1000C100u) { ch_idx = 5; reg_ofs = phys - 0x1000C000u; }
+    else if (phys >= 0x1000C400u && phys < 0x1000C500u) { ch_idx = 6; reg_ofs = phys - 0x1000C400u; }
+    else if (phys >= 0x1000C800u && phys < 0x1000C900u) { ch_idx = 7; reg_ofs = phys - 0x1000C800u; }
+    else if (phys >= 0x1000D000u && phys < 0x1000D100u) { ch_idx = 8; reg_ofs = phys - 0x1000D000u; }
+    else if (phys >= 0x1000D400u && phys < 0x1000D500u) { ch_idx = 9; reg_ofs = phys - 0x1000D400u; }
+
+    if (ch_idx >= 0) {
+        const DmaChannelRegs& regs = self->dmac_channels_[static_cast<std::size_t>(ch_idx)];
+        switch (reg_ofs & 0xF0u) {
+            case 0x00u: return regs.chcr;
+            case 0x10u: return regs.madr;
+            case 0x20u: return regs.qwc;
+            case 0x30u: return regs.tadr;
+            case 0x40u: return regs.asr0;
+            case 0x50u: return regs.asr1;
+            case 0x80u: return regs.sadr;
+            default:    return 0u;
+        }
+    }
+
+    switch (phys & 0xFFFFFFF0u) {
+        case 0x1000E000u: return self->d_ctrl_;
+        case 0x1000E010u: return self->d_stat_;
+        case 0x1000E020u: return self->d_pcr_;
+        case 0x1000E030u: return self->d_sqwc_;
+        case 0x1000E040u: return self->d_rbsr_;
+        case 0x1000E050u: return self->d_rbor_;
+        case 0x1000E060u: return self->d_stadr_;
+        default:          return 0u;
+    }
 }
 
 void EeKernel::mmio_dmac_write(uint32_t phys, uint64_t val, uint8_t /*width*/, void* user) noexcept {
     auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
     const uint32_t v = static_cast<uint32_t>(val);
-    if (phys == 0x1000E000u) {
-        self->d_ctrl_ = v;
-    } else if (phys == 0x1000E010u) {
-        // D_STAT lower 16 bits = write-1-to-clear CIS; upper 16 bits = write-1-to-toggle CIM
-        self->d_stat_ &= ~(v & 0xFFFFu);
-        self->d_stat_ ^= (v & 0xFFFF0000u);
-        self->check_pending_interrupts();
+
+    int ch_idx = -1;
+    uint32_t reg_ofs = 0u;
+    if (phys >= 0x10008000u && phys < 0x10008100u)      { ch_idx = 0; reg_ofs = phys - 0x10008000u; }
+    else if (phys >= 0x10009000u && phys < 0x10009100u) { ch_idx = 1; reg_ofs = phys - 0x10009000u; }
+    else if (phys >= 0x1000A000u && phys < 0x1000A100u) { ch_idx = 2; reg_ofs = phys - 0x1000A000u; }
+    else if (phys >= 0x1000B000u && phys < 0x1000B100u) { ch_idx = 3; reg_ofs = phys - 0x1000B000u; }
+    else if (phys >= 0x1000B400u && phys < 0x1000B500u) { ch_idx = 4; reg_ofs = phys - 0x1000B400u; }
+    else if (phys >= 0x1000C000u && phys < 0x1000C100u) { ch_idx = 5; reg_ofs = phys - 0x1000C000u; }
+    else if (phys >= 0x1000C400u && phys < 0x1000C500u) { ch_idx = 6; reg_ofs = phys - 0x1000C400u; }
+    else if (phys >= 0x1000C800u && phys < 0x1000C900u) { ch_idx = 7; reg_ofs = phys - 0x1000C800u; }
+    else if (phys >= 0x1000D000u && phys < 0x1000D100u) { ch_idx = 8; reg_ofs = phys - 0x1000D000u; }
+    else if (phys >= 0x1000D400u && phys < 0x1000D500u) { ch_idx = 9; reg_ofs = phys - 0x1000D400u; }
+
+    if (ch_idx >= 0) {
+        DmaChannelRegs& regs = self->dmac_channels_[static_cast<std::size_t>(ch_idx)];
+        switch (reg_ofs & 0xF0u) {
+            case 0x00u: { // CHCR
+                regs.chcr = v;
+                if ((v & 0x100u) != 0u) { // STR=1
+                    if (EEContext* cur = self->current_context()) {
+                        cur->mfifo.d_ctrl  = self->d_ctrl_;
+                        cur->mfifo.d_rbsr  = self->d_rbsr_;
+                        cur->mfifo.d_rbor  = self->d_rbor_;
+                        cur->mfifo.d_stadr = self->d_stadr_;
+                    }
+                    bool completed = true;
+                    if (self->dmac_start_cb_.on_channel_start != nullptr) {
+                        completed = self->dmac_start_cb_.on_channel_start(
+                            self->dmac_start_cb_.user, *self, static_cast<DmaChannelId>(ch_idx), regs);
+                    }
+                    if (completed) {
+                        regs.clear_str();
+                        regs.qwc = 0u;
+                        self->raise_dmac_irq(ch_idx);
+                    }
+                }
+                break;
+            }
+            case 0x10u: regs.madr = v; break;
+            case 0x20u: regs.qwc  = v & 0xFFFFu; break;
+            case 0x30u: regs.tadr = v; break;
+            case 0x40u: regs.asr0 = v; break;
+            case 0x50u: regs.asr1 = v; break;
+            case 0x80u: regs.sadr = v; break;
+            default:    break;
+        }
+        return;
+    }
+
+    switch (phys & 0xFFFFFFF0u) {
+        case 0x1000E000u:
+            self->d_ctrl_ = v;
+            if (EEContext* cur = self->current_context()) cur->mfifo.d_ctrl = v;
+            break;
+        case 0x1000E010u:
+            // D_STAT lower 16 bits = write-1-to-clear CIS; upper 16 bits = write-1-to-toggle CIM
+            self->d_stat_ &= ~(v & 0xFFFFu);
+            self->d_stat_ ^= (v & 0xFFFF0000u);
+            self->check_pending_interrupts();
+            break;
+        case 0x1000E020u:
+            self->d_pcr_ = v;
+            break;
+        case 0x1000E030u:
+            self->d_sqwc_ = v;
+            break;
+        case 0x1000E040u:
+            self->d_rbsr_ = v;
+            if (EEContext* cur = self->current_context()) cur->mfifo.d_rbsr = v;
+            break;
+        case 0x1000E050u:
+            self->d_rbor_ = v;
+            if (EEContext* cur = self->current_context()) cur->mfifo.d_rbor = v;
+            break;
+        case 0x1000E060u:
+            self->d_stadr_ = v;
+            if (EEContext* cur = self->current_context()) cur->mfifo.d_stadr = v;
+            break;
+        default:
+            break;
+    }
+}
+
+uint64_t EeKernel::mmio_sbus_misc_read(uint32_t phys, uint8_t /*width*/, void* user) noexcept {
+    auto* self = static_cast<EeKernel*>(user);
+    switch (phys & 0xFFFFFFF0u) {
+        case 0x1000F130u: return 0u; // EE stdio
+        case 0x1000F200u: // SBUS MSCOM (SIF_REG_MAINADDR, Sony reg 1)
+            return (self->sif_bridge_cb_.on_sif_get_reg != nullptr)
+                       ? self->sif_bridge_cb_.on_sif_get_reg(self->sif_bridge_cb_.user, 1u)
+                       : self->sif_regs_[0];
+        case 0x1000F210u: // SBUS SMCOM (SIF_REG_SUBADDR, Sony reg 2)
+            return (self->sif_bridge_cb_.on_sif_get_reg != nullptr)
+                       ? self->sif_bridge_cb_.on_sif_get_reg(self->sif_bridge_cb_.user, 2u)
+                       : self->sif_regs_[1];
+        case 0x1000F220u: // SBUS MSFLG (SIF_REG_MSFLAG, Sony reg 3)
+            return (self->sif_bridge_cb_.on_sif_get_reg != nullptr)
+                       ? self->sif_bridge_cb_.on_sif_get_reg(self->sif_bridge_cb_.user, 3u)
+                       : self->sif_regs_[2];
+        case 0x1000F230u: // SBUS SMFLG (SIF_REG_SMFLAG, Sony reg 4)
+            return (self->sif_bridge_cb_.on_sif_get_reg != nullptr)
+                       ? self->sif_bridge_cb_.on_sif_get_reg(self->sif_bridge_cb_.user, 4u)
+                       : self->sif_regs_[3];
+        case 0x1000F240u: return self->sbus_f240_;
+        case 0x1000F260u: return self->sbus_f260_;
+        case 0x1000F520u: // D_ENABLER
+        case 0x1000F590u: // D_ENABLEW readback
+            return self->d_enable_;
+        default:
+            return 0u;
+    }
+}
+
+void EeKernel::mmio_sbus_misc_write(uint32_t phys, uint64_t val, uint8_t /*width*/, void* user) noexcept {
+    auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
+    const uint32_t v = static_cast<uint32_t>(val);
+    switch (phys & 0xFFFFFFF0u) {
+        case 0x1000F130u: break; // EE stdio sink
+        case 0x1000F200u:
+            if (self->sif_bridge_cb_.on_sif_set_reg != nullptr) {
+                (void)self->sif_bridge_cb_.on_sif_set_reg(self->sif_bridge_cb_.user, 1u, v);
+            } else {
+                self->sif_regs_[0] = v;
+            }
+            break;
+        case 0x1000F210u:
+            if (self->sif_bridge_cb_.on_sif_set_reg != nullptr) {
+                (void)self->sif_bridge_cb_.on_sif_set_reg(self->sif_bridge_cb_.user, 2u, v);
+            } else {
+                self->sif_regs_[1] = v;
+            }
+            break;
+        case 0x1000F220u:
+            if (self->sif_bridge_cb_.on_sif_set_reg != nullptr) {
+                (void)self->sif_bridge_cb_.on_sif_set_reg(self->sif_bridge_cb_.user, 3u, v);
+            } else {
+                self->sif_regs_[2] = v;
+            }
+            break;
+        case 0x1000F230u:
+            if (self->sif_bridge_cb_.on_sif_set_reg != nullptr) {
+                (void)self->sif_bridge_cb_.on_sif_set_reg(self->sif_bridge_cb_.user, 4u, v);
+            } else {
+                self->sif_regs_[3] = v;
+            }
+            break;
+        case 0x1000F240u: self->sbus_f240_ = v; break;
+        case 0x1000F260u: self->sbus_f260_ = v; break;
+        case 0x1000F520u:
+        case 0x1000F590u:
+            self->d_enable_ = v;
+            break;
+        default:
+            break;
     }
 }
 
@@ -2116,6 +2549,7 @@ uint64_t EeKernel::mmio_gs_priv_read(uint32_t phys, uint8_t width, void* user) n
 
 void EeKernel::mmio_gs_priv_write(uint32_t phys, uint64_t val, uint8_t width, void* user) noexcept {
     auto* self = static_cast<EeKernel*>(user);
+    self->reset_current_spin_streak();
     GsPrivRegs& gs           = self->arena_.mmio().gs_priv();
     const uint32_t ofs       = (phys - kGsPrivPhysBase) & ~0xFu;
     const uint32_t shift     = (phys & 7u) * 8u;
@@ -2181,16 +2615,19 @@ int32_t EeKernel::dispatch_syscall(EEContext& ctx) {
 }
 
 int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
+    reset_current_spin_streak();
     const int32_t code     = normalize_ps2_syscall_code(syscall_num);
     const bool    from_irq = (code < 0) || in_irq_;
 
-    // Check guest SetSyscall (0x74) override table first (except for SetSyscall itself)
+    // Check guest SetSyscall (0x74) override table first (except for SetSyscall itself).
+    // Only dispatch lifted/mapped guest handlers; raw KSEG0 BIOS hot-patches copied to
+    // 0x8007xxxx by Sony libkernl are unmapped and must fall through to HLE syscalls.
     if (code != 0x74) {
         const int32_t ovr_slot = syscall_override_slot(code);
         if (ovr_slot >= 0) {
             const uint32_t override_pc = syscall_overrides_[static_cast<std::size_t>(ovr_slot)];
-            if (override_pc != 0u) {
-                fn_table_.dispatch(override_pc, ctx, this);
+            if (override_pc != 0u && fn_table_.is_mapped(override_pc)) {
+                fn_table_.dispatch(override_pc, ctx, dispatch_opaque());
                 return ctx.gpr_s32(2u);
             }
         }
@@ -2452,6 +2889,7 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             result = delete_sema(static_cast<int32_t>(a0), from_irq);
             break;
 
+        case 0x49:
         case -0x49: // iDeleteSema(semid)
             result = delete_sema(static_cast<int32_t>(a0), true);
             break;
@@ -2460,6 +2898,7 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             result = signal_sema(static_cast<int32_t>(a0), from_irq);
             break;
 
+        case 0x43:
         case -0x43: // iSignalSema(semid)
             result = signal_sema(static_cast<int32_t>(a0), true);
             break;
@@ -2468,12 +2907,17 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             result = wait_sema(static_cast<int32_t>(a0));
             break;
 
-        case 0x45:  // PollSema(semid)
-        case -0x46: // iPollSema(semid)
-            result = poll_sema(static_cast<int32_t>(a0));
+        case 0x45:  // PollSema(semid) -> returns semid on success, <0 when count==0 (Sony EE Kernel ABI)
+        case 0x46:
+        case -0x46: { // iPollSema(semid)
+            const int32_t sid = static_cast<int32_t>(a0);
+            result            = poll_sema(sid);
+            if (result == KE_OK) result = sid;
             break;
+        }
 
         case 0x47:  // ReferSemaStatus(semid, param_ptr)
+        case 0x48:
         case -0x48: { // iReferSemaStatus(semid, param_ptr)
             EeGuestSemaParam st{};
             result = refer_sema_status(static_cast<int32_t>(a0), st);
@@ -2614,7 +3058,8 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             return static_cast<int32_t>(old);
         }
 
-        case 0x73: // SetVSyncFlag(flag_ptr, counter_ptr)
+        case 0x73:  // SetVSyncFlag(flag_ptr, counter_ptr)
+        case -0x73: // iSetVSyncFlag(flag_ptr, counter_ptr)
             vsync_flag_addr_    = a0;
             vsync_counter_addr_ = a1;
             result              = KE_OK;
@@ -2639,6 +3084,10 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
 
         case 0x77:  // SifSetDma(sdd_addr, len)
         case -0x77: {
+            if (sif_bridge_cb_.on_sif_set_dma != nullptr) {
+                result = sif_bridge_cb_.on_sif_set_dma(sif_bridge_cb_.user, *this, ctx, a0, a1, from_irq);
+                break;
+            }
             const uint32_t count = a1;
             for (uint32_t i = 0u; i < count; ++i) {
                 EeSifDmaTransfer xfer{};
@@ -2646,8 +3095,8 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
                     if (xfer.size > 0u &&
                         is_valid_rdram_guest_range(xfer.src, xfer.size) &&
                         is_valid_rdram_guest_range(xfer.dest, xfer.size)) {
-                        std::memmove(arena_.base() + static_cast<std::size_t>(xfer.dest),
-                                     arena_.base() + static_cast<std::size_t>(xfer.src),
+                        std::memmove(arena_.rdram_ptr() + static_cast<std::size_t>(xfer.dest & 0x01FFFFFFu),
+                                     arena_.rdram_ptr() + static_cast<std::size_t>(xfer.src & 0x01FFFFFFu),
                                      xfer.size);
                     }
                 }
@@ -2656,12 +3105,20 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             break;
         }
 
-        case 0x78: // SifSetDChain()
+        case 0x78:  // SifSetDChain()
+        case -0x78: // iSifSetDChain()
+            if (sif_set_dchain_cb_ != nullptr) {
+                sif_set_dchain_cb_(sif_set_dchain_user_);
+            }
             result = KE_OK;
             break;
 
         case 0x79:  // SifSetReg(reg, val)
         case -0x79: {
+            if (sif_bridge_cb_.on_sif_set_reg != nullptr) {
+                result = sif_bridge_cb_.on_sif_set_reg(sif_bridge_cb_.user, a0, a1);
+                break;
+            }
             const uint32_t reg_idx = a0 & 0x7FFFFFFFu;
             if (reg_idx < sif_regs_.size()) {
                 sif_regs_[reg_idx] = a1;
@@ -2674,14 +3131,21 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
 
         case 0x7A:  // SifGetReg(reg)
         case -0x7A: {
+            if (sif_bridge_cb_.on_sif_get_reg != nullptr) {
+                result = static_cast<int32_t>(sif_bridge_cb_.on_sif_get_reg(sif_bridge_cb_.user, a0));
+                break;
+            }
             const uint32_t reg_idx = a0 & 0x7FFFFFFFu;
             result = (reg_idx < sif_regs_.size()) ? static_cast<int32_t>(sif_regs_[reg_idx]) : 0;
             break;
         }
 
         case 0x7B: // ExecOSD
-        case 0x7C: // Deci2Call
             result = KE_OK;
+            break;
+
+        case 0x7C: // Deci2Call (retail PS2 with no DECI2 TOOL host attached returns -1)
+            result = KE_ERROR;
             break;
 
         case 0x7E: // MachineType()
@@ -2692,7 +3156,8 @@ int32_t EeKernel::dispatch_syscall(int32_t syscall_num, EEContext& ctx) {
             result = static_cast<int32_t>(kFastMemRdramBytes); // 32 MiB
             break;
 
-        case 0x80: // SifWriteBackDCache
+        case 0x80:  // SifWriteBackDCache
+        case -0x80: // iSifWriteBackDCache
         case 0x81:
         case 0x82:
             result = KE_OK;

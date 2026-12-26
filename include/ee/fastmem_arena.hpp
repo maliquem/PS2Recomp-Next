@@ -59,6 +59,15 @@ template <typename T>
     static_assert(std::is_trivially_copyable_v<T>);
     T val{};
     std::memcpy(&val, base + static_cast<std::size_t>(guest_addr), sizeof(T));
+#if defined(__clang__) || defined(__GNUC__)
+    // Materialize the load into a register so -O3/ThinLTO cannot fold FastMem MMIO loads
+    // into memory-operand ALU/TEST/CMP/RMW instructions that VEH decode does not emulate.
+    if constexpr (sizeof(T) <= 8u && (std::is_integral_v<T> || std::is_pointer_v<T>)) {
+        asm("" : "+r"(val));
+    } else if constexpr (sizeof(T) <= 8u && std::is_floating_point_v<T>) {
+        asm("" : "+x"(val));
+    }
+#endif
     return val;
 }
 
@@ -69,7 +78,11 @@ template <typename T>
 }
 
 [[gnu::always_inline]] inline __m128i fastmem_read128_unmasked(const uint8_t* base, uint32_t guest_addr) noexcept {
-    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + static_cast<std::size_t>(guest_addr)));
+    __m128i val = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + static_cast<std::size_t>(guest_addr)));
+#if defined(__clang__) || defined(__GNUC__)
+    asm("" : "+x"(val));
+#endif
+    return val;
 }
 
 [[gnu::always_inline]] inline void fastmem_write128_unmasked(uint8_t* base, uint32_t guest_addr, __m128i val) noexcept {
@@ -79,7 +92,11 @@ template <typename T>
 // R5900 LQ / SQ hardware alignment semantics (clears bits [3:0])
 [[gnu::always_inline]] inline __m128i fastmem_lq(const uint8_t* base, uint32_t guest_addr) noexcept {
     const uint32_t aligned = guest_addr & ~0xFu;
-    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + static_cast<std::size_t>(aligned)));
+    __m128i val = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + static_cast<std::size_t>(aligned)));
+#if defined(__clang__) || defined(__GNUC__)
+    asm("" : "+x"(val));
+#endif
+    return val;
 }
 
 [[gnu::always_inline]] inline void fastmem_sq(uint8_t* base, uint32_t guest_addr, __m128i val) noexcept {

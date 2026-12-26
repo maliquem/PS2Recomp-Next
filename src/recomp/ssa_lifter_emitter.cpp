@@ -2,6 +2,7 @@
 #include "recomp/ssa_lifter_emitter.hpp"
 
 #include "ee/fastmem_arena.hpp"
+#include "ee/flat_fn_table.hpp"
 
 #include <algorithm>
 #include <array>
@@ -386,8 +387,18 @@ struct FuncEmitCtx {
             out.bb_label(target);
             out.s(";\n");
         } else if (is_known_func(target)) {
+            uses_rctx = true;
+            const uint32_t phys = target & ps2::ee::FlatFnTable::kRdramCodeMask;
+            const uint32_t page = phys >> 16u;
+            const uint32_t slot = (phys >> 2u) & 0x3FFFu;
             out.s(ind);
-            out.s("_sync_out(); ");
+            out.s("ctx.pc = ");
+            out.hex_u32(target);
+            out.s("; _sync_out(); if (rctx != nullptr && rctx->fn_l1_pages != nullptr) rctx->fn_l1_pages[");
+            out.hex_u32(page);
+            out.s("][");
+            out.hex_u32(slot);
+            out.s("](ctx, runtime_opaque); else ");
             out.fn_sym(target);
             out.s("(ctx, runtime_opaque); return;\n");
         } else {
@@ -403,8 +414,18 @@ struct FuncEmitCtx {
 
     void emit_call_to(uint32_t target, const char* ind) {
         if (is_known_func(target)) {
+            uses_rctx = true;
+            const uint32_t phys = target & ps2::ee::FlatFnTable::kRdramCodeMask;
+            const uint32_t page = phys >> 16u;
+            const uint32_t slot = (phys >> 2u) & 0x3FFFu;
             out.s(ind);
-            out.s("_sync_out(); ");
+            out.s("ctx.pc = ");
+            out.hex_u32(target);
+            out.s("; _sync_out(); if (rctx != nullptr && rctx->fn_l1_pages != nullptr) rctx->fn_l1_pages[");
+            out.hex_u32(page);
+            out.s("][");
+            out.hex_u32(slot);
+            out.s("](ctx, runtime_opaque); else ");
             out.fn_sym(target);
             out.s("(ctx, runtime_opaque); _sync_in();\n");
         } else {

@@ -118,12 +118,47 @@ IopSubsystem::IopSubsystem() {
 
 void IopSubsystem::reset() {
     core_.reset();
+    jit_.clear_code_hooks();
     jit_.flush_cache();
     jit_.reset_stats();
     spu2_.reset();
     active_state_.reset(0u);
     loaded_modules_.clear();
     wire_callbacks();
+}
+
+void IopSubsystem::add_code_hook(uint64_t module_fnv1a_hash, uint32_t offset, IopCodeHookFn hook) {
+    if (!hook) return;
+    pending_code_hooks_.push_back(PendingCodeHook{module_fnv1a_hash, offset, std::move(hook)});
+    resolve_all_code_hooks();
+}
+
+void IopSubsystem::clear_code_hooks() noexcept {
+    pending_code_hooks_.clear();
+    jit_.clear_code_hooks();
+}
+
+void IopSubsystem::bind_hooks_for_module(const LoadedIrxModule& mod) {
+    if (pending_code_hooks_.empty() || mod.fnv1a_hash == 0u) return;
+    for (const PendingCodeHook& h : pending_code_hooks_) {
+        if (h.module_hash == mod.fnv1a_hash && h.fn) {
+            const uint32_t phys_pc = (mod.base_addr + h.offset) & IopCore::kRamMask;
+            jit_.add_resolved_code_hook(phys_pc, ResolvedIopCodeHook{phys_pc, mod.base_addr, mod.fnv1a_hash, this, h.fn});
+        }
+    }
+}
+
+void IopSubsystem::resolve_all_code_hooks() {
+    jit_.clear_code_hooks();
+    for (const LoadedIrxModule& mod : loaded_modules_) {
+        bind_hooks_for_module(mod);
+    }
+}
+
+void IopSubsystem::on_irx_relocated_trampoline(void* user, const LoadedIrxModule& mod) {
+    if (user != nullptr) {
+        static_cast<IopSubsystem*>(user)->bind_hooks_for_module(mod);
+    }
 }
 
 void IopSubsystem::wire_callbacks() noexcept {
@@ -211,7 +246,9 @@ IrxLoadResult IopSubsystem::load_irx_memory(const uint8_t*                  elf_
                                             std::size_t                     elf_size,
                                             const std::vector<std::string>& args,
                                             bool                            execute_start) {
-    IrxLoadResult res = IrxLoader::load_irx(core_, jit_, elf_data, elf_size, args, execute_start);
+    IrxLoadResult res = IrxLoader::load_irx(
+        core_, jit_, elf_data, elf_size, args, execute_start,
+        &IopSubsystem::on_irx_relocated_trampoline, this);
     if (res.ok && res.module.resident) {
         loaded_modules_.push_back(res.module);
     }
@@ -243,7 +280,9 @@ IrxLoadResult IopSubsystem::load_irx_file(const std::filesystem::path&    path,
 }
 
 IoprpLoadResult IopSubsystem::apply_ioprp_image(const uint8_t* img_data, std::size_t img_size) {
-    IoprpLoadResult res = IrxLoader::load_ioprp(core_, jit_, img_data, img_size);
+    IoprpLoadResult res = IrxLoader::load_ioprp(
+        core_, jit_, img_data, img_size,
+        &IopSubsystem::on_irx_relocated_trampoline, this);
     if (res.ok) {
         for (const auto& mod : res.loaded_custom_modules) {
             if (mod.resident) {
@@ -327,7 +366,12 @@ SifRpcCompletion IopSubsystem::dispatch_sif_rpc(const SifRpcRequest& req) noexce
     // 2. Fast-HLE Sony standard services (full structured commands + send_size==0 legacy compat)
     switch (static_cast<SifServiceId>(req.service_id)) {
         case SifServiceId::CdvdInit:
-            write_recv_u32(1u);
+            if (req.recv_size >= 16u) {
+                const uint32_t reply[4] = {1u, 0x00000220u, 0x00000220u, 0u};
+                (void)write_recv_bytes(reply, sizeof(reply));
+            } else {
+                write_recv_u32(1u);
+            }
             break;
 
         case SifServiceId::CdvdSearch: {
@@ -335,24 +379,47 @@ SifRpcCompletion IopSubsystem::dispatch_sif_rpc(const SifRpcRequest& req) noexce
                 write_recv_u32(1u);
                 break;
             }
-            const std::string path = read_ee_cstring(ee_rdram_, ee_rdram_size_, req.ee_send_addr,
-                                                     std::min<std::size_t>(req.send_size, 256u));
+            // Sony native libcdvd sceCdSearchFile sends a 0x128-byte packet:
+            //   +0x00..+0x23: sceCdlFILE scratch
+            //   +0x24..+0x123: char path[256]
+            //   +0x124: uint32_t ee_dest (where IOP writes the 36-byte sceCdlFILE)
+            const uint32_t send_phys = req.ee_send_addr & 0x01FFFFFFu;
+            const bool is_sony_native_search =
+                (req.send_size >= 0x128u) &&
+                (static_cast<std::size_t>(send_phys) + 0x128u <= ee_rdram_size_) &&
+                (ee_rdram_[send_phys + 0x24u] != 0u);
+
+            const std::string path = is_sony_native_search
+                ? read_ee_cstring(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0x24u, 256u)
+                : read_ee_cstring(ee_rdram_, ee_rdram_size_, req.ee_send_addr,
+                                  std::min<std::size_t>(req.send_size, 256u));
+
             CdFileEntry entry{};
             if (cdvd_.search_file(path, entry)) {
-                if (req.recv_size == 4u) {
+                uint8_t reply[36]{};
+                std::memcpy(reply + 0u, &entry.lba, 4u);
+                std::memcpy(reply + 4u, &entry.size, 4u);
+                const std::size_t nlen = std::min<std::size_t>(entry.canonical_path.size(), 15u);
+                std::memcpy(reply + 8u, entry.canonical_path.data(), nlen);
+                const uint32_t found_flag = 1u;
+                std::memcpy(reply + 32u, &found_flag, 4u);
+
+                if (is_sony_native_search) {
+                    const uint32_t ee_dest = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0x124u);
+                    const uint32_t dst_phys = ((ee_dest != 0u) ? ee_dest : req.ee_send_addr) & 0x01FFFFFFu;
+                    if (static_cast<std::size_t>(dst_phys) + 36u <= ee_rdram_size_) {
+                        std::memcpy(ee_rdram_ + dst_phys, reply, 36u);
+                    }
+                    write_recv_u32(1u);
+                } else if (req.recv_size == 4u) {
                     write_recv_u32(1u);
                 } else {
-                    uint8_t reply[36]{};
-                    std::memcpy(reply + 0u, &entry.lba, 4u);
-                    std::memcpy(reply + 4u, &entry.size, 4u);
-                    const std::size_t nlen = std::min<std::size_t>(entry.canonical_path.size(), 15u);
-                    std::memcpy(reply + 8u, entry.canonical_path.data(), nlen);
-                    const uint32_t found_flag = 1u;
-                    std::memcpy(reply + 32u, &found_flag, 4u);
                     (void)write_recv_bytes(reply, sizeof(reply));
                 }
             } else {
-                if (req.recv_size >= 4u) {
+                if (is_sony_native_search) {
+                    write_recv_u32(0u);
+                } else if (req.recv_size >= 4u) {
                     std::vector<uint8_t> zeros(std::min<std::size_t>(req.recv_size, 36u), 0u);
                     (void)write_recv_bytes(zeros.data(), zeros.size());
                 }
@@ -362,31 +429,97 @@ SifRpcCompletion IopSubsystem::dispatch_sif_rpc(const SifRpcRequest& req) noexce
         }
 
         case SifServiceId::CdvdRead: {
-            if (req.send_size == 0u || ee_rdram_ == nullptr) {
-                write_recv_u32(1u);
-                break;
-            }
-            if (req.send_size < 12u) {
-                write_recv_u32(0u);
-                comp.status_code = -1;
-                break;
-            }
-            const uint32_t lba        = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0u);
-            const uint32_t sectors    = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 4u);
-            const uint32_t ee_dst_arg = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 8u);
+            // Sony CDVD S-Command server (0x80000593), with legacy rpc_func_no==0 direct-read compat.
+            if (req.rpc_func_no == 0u && req.send_size >= 12u && ee_rdram_ != nullptr) {
+                const uint32_t lba        = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0u);
+                const uint32_t sectors    = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 4u);
+                const uint32_t ee_dst_arg = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 8u);
 
-            const uint32_t dst_phys = ((ee_dst_arg != 0u) ? ee_dst_arg : req.ee_recv_addr) & 0x01FFFFFFu;
-            const std::size_t byte_len = static_cast<std::size_t>(sectors) * CdvdVfs::kSectorUserBytes;
-            bool ok = false;
-            if (sectors > 0u && static_cast<std::size_t>(dst_phys) + byte_len <= ee_rdram_size_) {
-                ok = cdvd_.read_sectors(lba, sectors, ee_rdram_ + dst_phys);
+                const uint32_t dst_phys = ((ee_dst_arg != 0u) ? ee_dst_arg : req.ee_recv_addr) & 0x01FFFFFFu;
+                const std::size_t byte_len = static_cast<std::size_t>(sectors) * CdvdVfs::kSectorUserBytes;
+                bool ok = false;
+                if (sectors > 0u && static_cast<std::size_t>(dst_phys) + byte_len <= ee_rdram_size_) {
+                    ok = cdvd_.read_sectors(lba, sectors, ee_rdram_ + dst_phys);
+                }
+                if (ee_dst_arg != 0u && req.recv_size >= 4u) {
+                    write_recv_u32(ok ? 1u : 0u);
+                } else if (ok) {
+                    comp.bytes_written = static_cast<uint32_t>(byte_len);
+                }
+                comp.status_code = ok ? 0 : -1;
+                break;
             }
-            if (ee_dst_arg != 0u && req.recv_size >= 4u) {
-                write_recv_u32(ok ? 1u : 0u);
-            } else if (ok) {
-                comp.bytes_written = static_cast<uint32_t>(byte_len);
+            switch (req.rpc_func_no) {
+                case 0x01u: { // sceCdReadClock
+                    const uint8_t clk[8] = {0u, 0u, 0u, 0x12u, 0u, 0x01u, 0x01u, 0x02u};
+                    if (req.recv_size >= 8u) (void)write_recv_bytes(clk, sizeof(clk));
+                    else write_recv_u32(0u);
+                    break;
+                }
+                case 0x03u: // sceCdGetDiskType -> SCECdPS2DVD (0x14)
+                    write_recv_u32(0x14u);
+                    break;
+                case 0x04u: // sceCdGetError -> SCECdErNO (0)
+                    write_recv_u32(0u);
+                    break;
+                case 0x05u: // sceCdTrayReq
+                case 0x22u: {
+                    if (req.recv_size >= 8u) {
+                        const uint32_t tray[2] = {1u, 0u};
+                        (void)write_recv_bytes(tray, sizeof(tray));
+                    } else {
+                        write_recv_u32(1u);
+                    }
+                    break;
+                }
+                case 0x0Bu: // sceCdSyncS -> complete (0)
+                    write_recv_u32(0u);
+                    break;
+                case 0x0Cu: // sceCdStatus -> SCECdStatPause (0x0A, disc present & tray closed)
+                    write_recv_u32(0x0Au);
+                    break;
+                case 0x16u: // sceCdMmode
+                default:
+                    write_recv_u32(1u);
+                    break;
             }
-            comp.status_code = ok ? 0 : -1;
+            break;
+        }
+
+        case SifServiceId::CdvdNCmd: {
+            // Sony CDVD N-Command server (0x80000595): sceCdRead (func 1/2/0xC/0xD), Seek/Standby/Pause.
+            const bool is_read_cmd = (req.rpc_func_no == 0x00u || req.rpc_func_no == 0x01u ||
+                                      req.rpc_func_no == 0x02u || req.rpc_func_no == 0x0Cu ||
+                                      req.rpc_func_no == 0x0Du);
+            if (is_read_cmd && req.send_size >= 12u && ee_rdram_ != nullptr) {
+                const uint32_t lba        = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0u);
+                const uint32_t sectors    = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 4u);
+                const uint32_t ee_dst_arg = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 8u);
+
+                const uint32_t dst_phys = ((ee_dst_arg != 0u) ? ee_dst_arg : req.ee_recv_addr) & 0x01FFFFFFu;
+                const std::size_t byte_len = static_cast<std::size_t>(sectors) * CdvdVfs::kSectorUserBytes;
+                bool ok = false;
+                if (sectors > 0u && static_cast<std::size_t>(dst_phys) + byte_len <= ee_rdram_size_) {
+                    ok = cdvd_.read_sectors(lba, sectors, ee_rdram_ + dst_phys);
+                }
+                // Clear Sony libcdvd head/tail fixup lengths in work1 (+0x10) so _sceCdReadEnd does no stale copies.
+                if (req.send_size >= 0x14u) {
+                    const uint32_t work1 = read_ee_u32(ee_rdram_, ee_rdram_size_, req.ee_send_addr + 0x10u);
+                    const uint32_t w1_phys = work1 & 0x01FFFFFFu;
+                    if (work1 != 0u && static_cast<std::size_t>(w1_phys) + 16u <= ee_rdram_size_) {
+                        std::memset(ee_rdram_ + w1_phys, 0, 16u);
+                    }
+                }
+                if (req.recv_size >= 4u) {
+                    write_recv_u32(ok ? 1u : 0u);
+                }
+                comp.status_code = ok ? 0 : -1;
+            } else if (req.rpc_func_no == 0x0Eu) {
+                // Status/disk-ready query on N-cmd channel (must not equal 6 = reading/busy)
+                write_recv_u32(0u);
+            } else {
+                write_recv_u32(1u);
+            }
             break;
         }
 
@@ -564,6 +697,30 @@ SifRpcCompletion IopSubsystem::dispatch_sif_rpc(const SifRpcRequest& req) noexce
 // ============================================================================
 // Unified Per-Frame Tick (< 0.15 ms/frame combined IOP + SPU2 AVX2)
 // ============================================================================
+void IopSubsystem::step_threads(uint32_t slice_cycles, uint32_t max_slices) noexcept {
+    const uint32_t slice = std::min<uint32_t>(slice_cycles, 65536u);
+    for (uint32_t s = 0u; s < max_slices && core_.has_runnable_threads(); ++s) {
+        if (core_.current_thread_id() == 0) {
+            if (!core_.reschedule(active_state_)) break;
+        } else if (IopThread* cur = core_.get_thread(core_.current_thread_id())) {
+            if (cur->status == IopThreadState::Running || cur->status == IopThreadState::Ready) {
+                cur->status = IopThreadState::Running;
+                active_state_ = cur->ctx;
+                active_state_.halted = 0u;
+            } else if (!core_.reschedule(active_state_)) {
+                break;
+            }
+        }
+        if (core_.current_thread_id() <= 0 || active_state_.halted) break;
+        (void)jit_.run_cycles(core_, active_state_, slice);
+        if (IopThread* cur = core_.get_thread(core_.current_thread_id())) {
+            if (cur->status == IopThreadState::Running) {
+                cur->ctx = active_state_;
+            }
+        }
+    }
+}
+
 void IopSubsystem::run_frame(uint32_t    iop_cycles,
                              std::size_t audio_frames,
                              int16_t*    out_pcm16_lr,
@@ -572,26 +729,7 @@ void IopSubsystem::run_frame(uint32_t    iop_cycles,
     core_.step_timers(iop_cycles);
 
     // 2. Cooperatively step active/ready IOP threads via R3000aMiniJit (zero cost when idle)
-    if (core_.has_runnable_threads()) {
-        if (core_.current_thread_id() == 0) {
-            (void)core_.reschedule(active_state_);
-        } else if (IopThread* cur = core_.get_thread(core_.current_thread_id())) {
-            if (cur->status == IopThreadState::Running || cur->status == IopThreadState::Ready) {
-                cur->status = IopThreadState::Running;
-                active_state_ = cur->ctx;
-                active_state_.halted = 0u;
-            }
-        }
-        if (core_.current_thread_id() > 0 && !active_state_.halted) {
-            const uint32_t slice = std::min<uint32_t>(iop_cycles, 65536u);
-            (void)jit_.run_cycles(core_, active_state_, slice);
-            if (IopThread* cur = core_.get_thread(core_.current_thread_id())) {
-                if (cur->status == IopThreadState::Running) {
-                    cur->ctx = active_state_;
-                }
-            }
-        }
-    }
+    step_threads(iop_cycles, 1u);
 
     // 3. Sync DualShock 2 DMA state directly into EE RDRAM
     if (ee_rdram_ != nullptr && ee_rdram_size_ > 0u) {
@@ -627,6 +765,7 @@ void IopSubsystem::serialize_iopm_chunk(std::vector<uint8_t>& out) const {
     w.write(static_cast<uint32_t>(loaded_modules_.size()));
     for (const auto& mod : loaded_modules_) {
         w.write_str(mod.name);
+        w.write(mod.fnv1a_hash);
         w.write(mod.version);
         w.write(mod.base_addr);
         w.write(mod.image_size);
@@ -663,8 +802,8 @@ bool IopSubsystem::validate_iopm_chunk(const uint8_t* data, std::size_t size) co
     for (uint32_t i = 0u; i < mod_cnt; ++i) {
         uint32_t name_len = 0u;
         if (!r.read(name_len) || name_len > 256u || !r.skip_bytes(name_len)) return false;
-        // 1*u16 + 10*u32 + 1*i32 + 2*u8 = 48 bytes
-        if (!r.skip_bytes(2u + 10u * 4u + 4u + 2u)) return false;
+        // 1*u64 + 1*u16 + 10*u32 + 1*i32 + 2*u8 = 56 bytes
+        if (!r.skip_bytes(8u + 2u + 10u * 4u + 4u + 2u)) return false;
     }
     return true;
 }
@@ -701,7 +840,7 @@ bool IopSubsystem::deserialize_iopm_chunk(const uint8_t* data, std::size_t size)
     for (uint32_t i = 0u; i < mod_cnt; ++i) {
         auto& mod = staged_mods[i];
         uint8_t res_b = 0u, exp_b = 0u;
-        if (!r.read_str(mod.name, 256u) || !r.read(mod.version) || !r.read(mod.base_addr) ||
+        if (!r.read_str(mod.name, 256u) || !r.read(mod.fnv1a_hash) || !r.read(mod.version) || !r.read(mod.base_addr) ||
             !r.read(mod.image_size) || !r.read(mod.entry_addr) || !r.read(mod.gp_addr) ||
             !r.read(mod.text_size) || !r.read(mod.data_size) || !r.read(mod.bss_size) ||
             !r.read(mod.relocs_applied) || !r.read(mod.exports_linked) || !r.read(mod.imports_linked) ||
@@ -719,9 +858,10 @@ bool IopSubsystem::deserialize_iopm_chunk(const uint8_t* data, std::size_t size)
     active_state_   = staged_state;
     loaded_modules_ = std::move(staged_mods);
 
-    // Mandatory post-restore JIT/SMC cache invalidation
+    // Mandatory post-restore JIT/SMC cache invalidation & code-hook rebinding
     core_.bump_all_page_generations();
     jit_.flush_cache();
+    resolve_all_code_hooks();
     wire_callbacks();
     return true;
 }

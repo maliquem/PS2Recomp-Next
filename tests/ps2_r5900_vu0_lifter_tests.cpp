@@ -24,6 +24,7 @@
 #include "recomp/elf_analyzer.hpp"
 #include "recomp/r5900_decoder.hpp"
 #include "recomp/ssa_lifter_emitter.hpp"
+#include "sdk/hook_registry.hpp"
 #include "vif_vu1/vu1_aot_registry.hpp"
 #include "vif_vu1/vu1_context.hpp"
 #include "vif_vu1/vu1_micro_jit.hpp"
@@ -675,7 +676,12 @@ void test_ssa_lifter_compiled_cpp_parity_vs_interpreter() {
     emit(kJrRa);
     emit(enc_addiu(29u, 29u, 32));
 
-    // ---- Entry function _start calling scalar, switch(0,2,4,9), simd_cop1_vu0 ----
+    // ---- Function E (tail-call trampoline via direct J to fn_switch5) ----
+    const uint32_t fn_tail_switch = cur_pc();
+    emit(enc_j(0x02u, fn_switch5));
+    emit(kNop);
+
+    // ---- Entry function _start calling scalar, switch(0,2,4,9), tail_switch(3), simd_cop1_vu0 ----
     const uint32_t entry_pc = cur_pc();
     emit(enc_addiu(29u, 29u, -32));
     emit(enc_sd(31u, 0, 29u));
@@ -689,6 +695,8 @@ void test_ssa_lifter_compiled_cpp_parity_vs_interpreter() {
     emit(enc_sw(2u, 0x258, 16u));
     emit(enc_jal(fn_switch5));        emit(enc_addiu(4u, 0u, 9));  // -7 (default)
     emit(enc_sw(2u, 0x25C, 16u));
+    emit(enc_jal(fn_tail_switch));    emit(enc_addiu(4u, 0u, 3));  // 444 via tail J
+    emit(enc_sw(2u, 0x260, 16u));
     emit(enc_jal(fn_simd_cop1_vu0));  emit(kNop);
     emit(enc_ld(31u, 0, 29u));
     emit(kJrRa);
@@ -702,6 +710,7 @@ void test_ssa_lifter_compiled_cpp_parity_vs_interpreter() {
     const auto analysis = ps2::recomp::ElfAnalyzer::analyze_image(img);
     CHECK_TRUE(analysis.ok);
     CHECK_TRUE(analysis.find_function(fn_switch5) != nullptr);
+    CHECK_TRUE(analysis.find_function(fn_tail_switch) != nullptr);
     CHECK_TRUE(analysis.find_function(fn_indirect_callee) != nullptr);
     CHECK_TRUE(analysis.find_function(fn_scalar_test) != nullptr);
     CHECK_TRUE(analysis.find_function(fn_simd_cop1_vu0) != nullptr);
@@ -798,6 +807,7 @@ void test_ssa_lifter_compiled_cpp_parity_vs_interpreter() {
         if (reg_fn != nullptr) {
             reg_fn(&table_aot);
             CHECK_TRUE(table_aot.is_mapped(entry_pc));
+            CHECK_TRUE(table_aot.is_mapped(fn_tail_switch));
             CHECK_TRUE(table_aot.is_mapped(fn_indirect_callee));
 
             ps2::ee::aot::HostRuntimeBinder<ps2::ee::FastMemArena, ps2::ee::EeKernel, ps2::ee::FlatFnTable> binder{
@@ -854,9 +864,161 @@ void test_ssa_lifter_compiled_cpp_parity_vs_interpreter() {
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x254u), 333u);        // switch case 2
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x258u), 555u);        // switch case 4
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x25Cu), static_cast<uint32_t>(-7)); // default
+            CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), 444u);        // tail J -> switch case 3
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x390u), 0x7FFFFFFFu); // saturating CVT.W.S
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x3C0u), 99u);         // indirect JALR
             CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x3C4u), ps2::ee::kFastMemRdramBytes); // SYSCALL
+
+            // Verify compile-time indexed FlatFnTable dispatch intercepts 100% of internal direct JAL & tail J calls
+            CHECK_TRUE(rctx.fn_l1_pages == table_aot.l1_pages());
+            auto reset_aot_for_rerun = [&]() {
+                ctx_aot.init(arena_aot.rdram_ptr());
+                ctx_aot.bind_fastmem(arena_aot.base());
+                ctx_aot.fpr[1] = 2.0f;
+                ctx_aot.fpr[2] = 3.0f;
+                ctx_aot.fpr[3] = 4.0f;
+                ctx_aot.fpr[4] = 1.0e20f;
+                ctx_aot.set_gpr_u32(29u, kStackTop);
+                ctx_aot.set_gpr_u32(31u, kStopPc);
+                ctx_aot.pc = entry_pc;
+                for (uint32_t off = 0x250u; off <= 0x260u; off += 4u) {
+                    arena_aot.write<uint32_t>(kDataAddr + off, 0u);
+                }
+            };
+
+            // (a) FlatFnTable pre/post hook on internal direct JAL + tail J target (fn_switch5)
+            {
+                struct DirectHookLog {
+                    uint32_t expected_pc = 0u;
+                    uint32_t pre_hits    = 0u;
+                    uint32_t post_hits   = 0u;
+                    bool     all_pc_ok   = true;
+                    std::vector<uint32_t> seen_args{};
+                } hlog{ fn_switch5 };
+
+                auto pre_cb = [](uint32_t guest_pc, ps2::ee::EEContext& c, void*, void* u) {
+                    auto* log = static_cast<DirectHookLog*>(u);
+                    ++log->pre_hits;
+                    if (guest_pc != log->expected_pc || c.pc != log->expected_pc) {
+                        log->all_pc_ok = false;
+                    }
+                    log->seen_args.push_back(c.gpr_u32(4u));
+                };
+                auto post_cb = [](uint32_t guest_pc, ps2::ee::EEContext& c, void*, void* u) {
+                    auto* log = static_cast<DirectHookLog*>(u);
+                    ++log->post_hits;
+                    if (guest_pc != log->expected_pc) {
+                        log->all_pc_ok = false;
+                    }
+                    c.set_gpr_u32(2u, c.gpr_u32(2u) + 1000u);
+                };
+
+                CHECK_TRUE(table_aot.install_pre_post_hook(fn_switch5, pre_cb, post_cb, &hlog));
+                reset_aot_for_rerun();
+                {
+                    const ps2::vu1::ScopedPs2Mxcsr mxcsr_guard{};
+                    table_aot.dispatch(entry_pc, ctx_aot, &rctx);
+                }
+                CHECK_EQ(hlog.pre_hits, 5u);  // 4 direct JAL + 1 tail J
+                CHECK_EQ(hlog.post_hits, 5u);
+                CHECK_TRUE(hlog.all_pc_ok);
+                CHECK_EQ(hlog.seen_args.size(), 5u);
+                if (hlog.seen_args.size() == 5u) {
+                    CHECK_EQ(hlog.seen_args[0], 0u);
+                    CHECK_EQ(hlog.seen_args[1], 2u);
+                    CHECK_EQ(hlog.seen_args[2], 4u);
+                    CHECK_EQ(hlog.seen_args[3], 9u);
+                    CHECK_EQ(hlog.seen_args[4], 3u);
+                }
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x250u), 1111u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x254u), 1333u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x258u), 1555u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x25Cu), 993u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), 1444u);
+                table_aot.remove_hooks(fn_switch5);
+            }
+
+            // (b) FlatFnTable direct replace hook on fn_switch5 (proves ctx.pc == fn_switch5 on entry)
+            {
+                auto replace_cb = [](ps2::ee::EEContext& c, void*) {
+                    c.set_gpr_u32(2u, c.pc + 0x5000u + c.gpr_u32(4u));
+                };
+                table_aot.install_replace_hook(fn_switch5, replace_cb);
+                reset_aot_for_rerun();
+                {
+                    const ps2::vu1::ScopedPs2Mxcsr mxcsr_guard{};
+                    table_aot.dispatch(entry_pc, ctx_aot, &rctx);
+                }
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x250u), fn_switch5 + 0x5000u + 0u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x254u), fn_switch5 + 0x5000u + 2u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x258u), fn_switch5 + 0x5000u + 4u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x25Cu), fn_switch5 + 0x5000u + 9u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), fn_switch5 + 0x5000u + 3u);
+
+                // Verify nullptr fn_l1_pages fallback still invokes direct compiled fn_XXXXXXXX
+                ps2::ee::aot::RecompRuntimeCtx rctx_no_l1 = rctx;
+                rctx_no_l1.fn_l1_pages = nullptr;
+                reset_aot_for_rerun();
+                {
+                    const ps2::vu1::ScopedPs2Mxcsr mxcsr_guard{};
+                    table_aot.dispatch(entry_pc, ctx_aot, &rctx_no_l1);
+                }
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x250u), 111u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x254u), 333u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x258u), 555u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x25Cu), static_cast<uint32_t>(-7));
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), 444u);
+
+                table_aot.remove_hooks(fn_switch5);
+            }
+
+            // (c) ps2::sdk::HookRegistry pre/post + replace hooks intercept direct JAL & tail J
+            {
+                ps2::sdk::HookRegistry hooks(table_aot, arena_aot.base());
+                CHECK_TRUE(hooks.is_attached());
+
+                uint32_t sdk_pre_hits = 0u;
+                bool     sdk_pc_match = true;
+                const auto pre_id = hooks.add_pre_hook(
+                    fn_switch5, "direct_jal_pre",
+                    [&](uint32_t pc, ps2::ee::EEContext&, void*) -> ps2::sdk::PreHookAction {
+                        ++sdk_pre_hits;
+                        if (pc != fn_switch5) sdk_pc_match = false;
+                        return ps2::sdk::PreHookAction::Continue;
+                    });
+                const auto rep_id = hooks.add_replace_hook(
+                    fn_switch5, "direct_jal_replace",
+                    [&](uint32_t pc, ps2::ee::EEContext& c, void*) {
+                        if (pc != fn_switch5) sdk_pc_match = false;
+                        ps2::sdk::MipsAbi::set_ret_u32(c, 7000u + ps2::sdk::MipsAbi::arg_u32(c, 0u));
+                    });
+                CHECK_TRUE(pre_id != 0u);
+                CHECK_TRUE(rep_id != 0u);
+
+                reset_aot_for_rerun();
+                {
+                    const ps2::vu1::ScopedPs2Mxcsr mxcsr_guard{};
+                    table_aot.dispatch(entry_pc, ctx_aot, &rctx);
+                }
+                CHECK_EQ(sdk_pre_hits, 5u);
+                CHECK_TRUE(sdk_pc_match);
+                CHECK_EQ(hooks.hit_count(pre_id), 5u);
+                CHECK_EQ(hooks.hit_count(rep_id), 5u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x250u), 7000u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x254u), 7002u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x258u), 7004u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x25Cu), 7009u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), 7003u);
+
+                hooks.detach();
+                reset_aot_for_rerun();
+                {
+                    const ps2::vu1::ScopedPs2Mxcsr mxcsr_guard{};
+                    table_aot.dispatch(entry_pc, ctx_aot, &rctx);
+                }
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x250u), 111u);
+                CHECK_EQ(arena_aot.read<uint32_t>(kDataAddr + 0x260u), 444u);
+            }
         }
     }
 
