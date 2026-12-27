@@ -460,8 +460,8 @@ bool compile_aot_dll(const ps2::recomp::SsaEmitResult& emit_res,
         "-ffp-contract=off",
         "-Wall",
         "-Wextra",
+        "-Wconversion",
         "-Werror",
-        "-Wno-unused-label",
         "-I" + inc.string(),
     };
     for (const auto& sf : emit_res.shard_files) {
@@ -1062,6 +1062,24 @@ void test_static_mmio_folding_sharding_and_commercial_benchmark() {
     const auto emit_res = ps2::recomp::SsaLifterEmitter::emit_to_directory(img, analysis, tmp_dir, cfg);
     CHECK_TRUE(emit_res.ok);
     CHECK_EQ(emit_res.folded_mmio_ops, 3u);
+    CHECK_TRUE(!emit_res.shard_files.empty());
+
+    // Verify compiler-portable warning-suppression pragma block is emitted into generated shards
+    {
+        std::ifstream ifs(emit_res.shard_files[0], std::ios::binary);
+        CHECK_TRUE(ifs.is_open());
+        const std::string shard_src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic push") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic ignored \"-Wunused-label\"") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic ignored \"-Wunused-variable\"") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic ignored \"-Wunused-parameter\"") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic ignored \"-Wconversion\"") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic ignored \"-Wself-assign\"") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma warning(push)") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma warning(disable : 4100 4101 4102)") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma GCC diagnostic pop") != std::string::npos);
+        CHECK_TRUE(shard_src.find("#pragma warning(pop)") != std::string::npos);
+    }
 
     const std::filesystem::path dll_path = tmp_dir / "aot_mmio.dll";
     std::string build_log;

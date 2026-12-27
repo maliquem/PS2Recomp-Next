@@ -678,7 +678,118 @@ void test_native_menu_kit_6tab_mouse_ini_and_sync() {
     CHECK_EQ(cli.hdr, ps2::host::HdrOutputMode::Hdr10);
     CHECK_EQ(cli.smooth_motion, ps2::host::SmoothMotionMode::On);
 
-    std::cout << "[INFO] Test 5 passed: NativeMenuKit 6-Tab Mouse/Keyboard + INI + Live Sync\n";
+    // Verify PS2 GS canonical RGBA8 byte order (R=bits 0..7, G=8..15, B=16..23, A=24..31)
+    {
+        struct CapturedRect {
+            float         x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+            uint32_t      rgba8 = 0u;
+            NativeUiLayer layer = NativeUiLayer::Backdrop;
+        };
+        std::vector<CapturedRect> rects;
+        NativeOptionsBackend cap{};
+        cap.user_data = &rects;
+        cap.draw_rect = [](void* u, float x, float y, float w, float h, uint32_t rgba8, NativeUiLayer layer) {
+            static_cast<std::vector<CapturedRect>*>(u)->push_back({x, y, w, h, rgba8, layer});
+        };
+
+        auto ch_r = [](uint32_t c) noexcept -> uint8_t { return static_cast<uint8_t>(c & 0xFFu); };
+        auto ch_g = [](uint32_t c) noexcept -> uint8_t { return static_cast<uint8_t>((c >> 8u) & 0xFFu); };
+        auto ch_b = [](uint32_t c) noexcept -> uint8_t { return static_cast<uint8_t>((c >> 16u) & 0xFFu); };
+        auto ch_a = [](uint32_t c) noexcept -> uint8_t { return static_cast<uint8_t>((c >> 24u) & 0xFFu); };
+
+        PortSdkSuite color_sdk{};
+        color_sdk.menu.open(false);
+        color_sdk.menu.set_active_tab(MenuTab::Audio);
+        color_sdk.menu.settings().master_vol = 80;
+        color_sdk.menu.render(cap, &color_sdk.input, &color_sdk.prompt_icons, &color_sdk.cursor);
+
+        bool saw_backdrop    = false;
+        bool saw_panel       = false;
+        bool saw_active_tab  = false;
+        bool saw_slider_fill = false;
+        for (const CapturedRect& rc : rects) {
+            if (rc.layer == NativeUiLayer::Backdrop) {
+                saw_backdrop = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0x0Au);
+                CHECK_EQ(ch_g(rc.rgba8), 0x0Eu);
+                CHECK_EQ(ch_b(rc.rgba8), 0x16u);
+                CHECK_EQ(ch_a(rc.rgba8), 0xB8u);
+                CHECK_TRUE(ch_b(rc.rgba8) > ch_r(rc.rgba8));
+            } else if (rc.layer == NativeUiLayer::Panel) {
+                saw_panel = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0x14u);
+                CHECK_EQ(ch_g(rc.rgba8), 0x1Bu);
+                CHECK_EQ(ch_b(rc.rgba8), 0x29u);
+                CHECK_EQ(ch_a(rc.rgba8), 0xE6u);
+                CHECK_TRUE(ch_b(rc.rgba8) > ch_r(rc.rgba8));
+            } else if (rc.layer == NativeUiLayer::Widget && std::fabs(rc.y - 32.0f) < 0.5f && ch_b(rc.rgba8) == 0xE6u) {
+                saw_active_tab = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0x2Du);
+                CHECK_EQ(ch_g(rc.rgba8), 0x6Cu);
+                CHECK_EQ(ch_b(rc.rgba8), 0xE6u);
+                CHECK_EQ(ch_a(rc.rgba8), 0xFFu);
+                CHECK_TRUE(ch_b(rc.rgba8) > ch_r(rc.rgba8));
+            } else if (rc.layer == NativeUiLayer::Widget && std::fabs(rc.h - 10.0f) < 0.5f && ch_b(rc.rgba8) == 0xFFu) {
+                saw_slider_fill = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0x47u);
+                CHECK_EQ(ch_g(rc.rgba8), 0xA0u);
+                CHECK_EQ(ch_b(rc.rgba8), 0xFFu);
+                CHECK_EQ(ch_a(rc.rgba8), 0xFFu);
+                CHECK_TRUE(ch_b(rc.rgba8) > ch_r(rc.rgba8));
+            }
+        }
+        CHECK_TRUE(saw_backdrop);
+        CHECK_TRUE(saw_panel);
+        CHECK_TRUE(saw_active_tab);
+        CHECK_TRUE(saw_slider_fill);
+
+        // Verify scrollbar thumb (Graphics tab > 9 rows) also uses cobalt/sky blue (B > R)
+        rects.clear();
+        color_sdk.menu.set_active_tab(MenuTab::Graphics);
+        color_sdk.menu.render(cap, &color_sdk.input, &color_sdk.prompt_icons, &color_sdk.cursor);
+        bool saw_scroll_thumb = false;
+        for (const CapturedRect& rc : rects) {
+            if (rc.layer == NativeUiLayer::Widget && std::fabs(rc.w - 4.0f) < 0.5f && ch_b(rc.rgba8) == 0xFFu) {
+                saw_scroll_thumb = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0x47u);
+                CHECK_EQ(ch_g(rc.rgba8), 0xA0u);
+                CHECK_EQ(ch_b(rc.rgba8), 0xFFu);
+                CHECK_TRUE(ch_b(rc.rgba8) > ch_r(rc.rgba8));
+            }
+        }
+        CHECK_TRUE(saw_scroll_thumb);
+
+        // Verify ConfirmQuit selected Confirm button uses crimson red (R > B)
+        color_sdk.menu.set_active_tab(MenuTab::System);
+        HostInputFrame click_quit{};
+        click_quit.mouse_x       = to_win_x(200.0f);
+        click_quit.mouse_y       = to_win_y(214.0f);
+        click_quit.mouse_buttons = static_cast<uint8_t>(MouseButton::Lmb);
+        color_sdk.menu.update(1.0f / 60.0f, click_quit, 1280.0f, 720.0f,
+                              color_sdk.input, color_sdk.prompt_icons, color_sdk.cursor, cap);
+        color_sdk.menu.update(1.0f / 60.0f, rel, 1280.0f, 720.0f,
+                              color_sdk.input, color_sdk.prompt_icons, color_sdk.cursor, cap);
+        HostInputFrame move_left{};
+        move_left.set_key(KeyCode::A, true);
+        color_sdk.menu.update(1.0f / 60.0f, move_left, 1280.0f, 720.0f,
+                              color_sdk.input, color_sdk.prompt_icons, color_sdk.cursor, cap);
+        rects.clear();
+        color_sdk.menu.render(cap, &color_sdk.input, &color_sdk.prompt_icons, &color_sdk.cursor);
+        bool saw_confirm_red = false;
+        for (const CapturedRect& rc : rects) {
+            if (rc.layer == NativeUiLayer::Modal && std::fabs(rc.x - 185.0f) < 0.5f && std::fabs(rc.y - 240.0f) < 0.5f) {
+                saw_confirm_red = true;
+                CHECK_EQ(ch_r(rc.rgba8), 0xB8u);
+                CHECK_EQ(ch_g(rc.rgba8), 0x32u);
+                CHECK_EQ(ch_b(rc.rgba8), 0x32u);
+                CHECK_EQ(ch_a(rc.rgba8), 0xFFu);
+                CHECK_TRUE(ch_r(rc.rgba8) > ch_b(rc.rgba8));
+            }
+        }
+        CHECK_TRUE(saw_confirm_red);
+    }
+
+    std::cout << "[INFO] Test 5 passed: NativeMenuKit 6-Tab Mouse/Keyboard + RGBA8 Byte Order + INI + Live Sync\n";
 }
 
 // ============================================================================

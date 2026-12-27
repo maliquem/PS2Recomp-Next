@@ -1855,6 +1855,17 @@ SsaEmitResult SsaLifterEmitter::emit_to_directory(
         shard_buf.s(")\n");
         shard_buf.s("#if defined(__clang__) || defined(__GNUC__)\n");
         shard_buf.s("#pragma STDC FP_CONTRACT OFF\n");
+        shard_buf.s("#pragma GCC diagnostic push\n");
+        shard_buf.s("#pragma GCC diagnostic ignored \"-Wunused-label\"\n");
+        shard_buf.s("#pragma GCC diagnostic ignored \"-Wunused-variable\"\n");
+        shard_buf.s("#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n");
+        shard_buf.s("#pragma GCC diagnostic ignored \"-Wconversion\"\n");
+        shard_buf.s("#if defined(__clang__)\n");
+        shard_buf.s("#pragma GCC diagnostic ignored \"-Wself-assign\"\n");
+        shard_buf.s("#endif\n");
+        shard_buf.s("#elif defined(_MSC_VER)\n");
+        shard_buf.s("#pragma warning(push)\n");
+        shard_buf.s("#pragma warning(disable : 4100 4101 4102)\n");
         shard_buf.s("#endif\n");
         shard_buf.s("#include \"recomp_functions.hpp\"\n");
         shard_buf.s("#include \"ee/r5900_runtime_ops.hpp\"\n\n");
@@ -1870,6 +1881,11 @@ SsaEmitResult SsaLifterEmitter::emit_to_directory(
         }
 
         shard_buf.s("} // namespace "); shard_buf.s(ns_name); shard_buf.s("\n");
+        shard_buf.s("#if defined(__clang__) || defined(__GNUC__)\n");
+        shard_buf.s("#pragma GCC diagnostic pop\n");
+        shard_buf.s("#elif defined(_MSC_VER)\n");
+        shard_buf.s("#pragma warning(pop)\n");
+        shard_buf.s("#endif\n");
 
         char fname[64];
         std::snprintf(fname, sizeof(fname), "recomp_shard_%03zu.cpp", sh);

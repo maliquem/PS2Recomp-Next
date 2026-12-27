@@ -91,6 +91,29 @@ struct Elf32Phdr {
     return phys <= ps2::ee::kFastMemRdramBytes && len <= (ps2::ee::kFastMemRdramBytes - phys);
 }
 
+enum class ScratchpadClassify : uint8_t {
+    NotScratchpad = 0,
+    Valid         = 1,
+    OutOfBounds   = 2,
+};
+
+[[nodiscard]] inline ScratchpadClassify classify_ee_scratchpad_segment(
+    uint32_t raw_vaddr, uint32_t memsz, uint32_t& out_spr_offset) noexcept
+{
+    for (const uint32_t spr_base : ps2::ee::kScratchpadMirrorOffsets) {
+        if ((raw_vaddr & 0xF0000000u) == spr_base) {
+            const uint64_t ofs = static_cast<uint64_t>(raw_vaddr - spr_base);
+            if (ofs <= ps2::ee::kFastMemScratchpadActive &&
+                static_cast<uint64_t>(memsz) <= (ps2::ee::kFastMemScratchpadActive - ofs)) {
+                out_spr_offset = static_cast<uint32_t>(ofs);
+                return ScratchpadClassify::Valid;
+            }
+            return ScratchpadClassify::OutOfBounds;
+        }
+    }
+    return ScratchpadClassify::NotScratchpad;
+}
+
 [[nodiscard]] inline uint8_t* ee_rdram_ptr(ps2::ee::FastMemArena& arena,
                                            uint32_t               guest_addr,
                                            std::size_t            len) noexcept {
@@ -759,24 +782,48 @@ ElfLoadInfo Ps2VmRuntime::load_elf_memory(const uint8_t* elf_bytes, std::size_t 
                                static_cast<std::size_t>(eh.e_phnum) * eh.e_phentsize;
     if (ph_end > elf_size) return fail("Truncated ELF program header table");
 
-    uint8_t* const rdram = arena_.rdram_ptr();
-    uint32_t min_vaddr   = 0xFFFFFFFFu;
-    uint32_t max_end     = 0u;
-    uint32_t segs_loaded = 0u;
+    uint8_t* const rdram      = arena_.rdram_ptr();
+    uint8_t* const scratchpad = arena_.scratchpad_ptr();
+    uint32_t min_vaddr        = 0xFFFFFFFFu;
+    uint32_t max_end          = 0u;
+    uint32_t segs_loaded      = 0u;
+    uint32_t rdram_segs       = 0u;
 
     for (uint16_t i = 0u; i < eh.e_phnum; ++i) {
         Elf32Phdr ph{};
         std::memcpy(&ph, elf_bytes + eh.e_phoff + static_cast<std::size_t>(i) * eh.e_phentsize, sizeof(ph));
         if (ph.p_type != 1u || ph.p_memsz == 0u) continue; // PT_LOAD only
 
-        if (static_cast<std::size_t>(ph.p_offset) + ph.p_filesz > elf_size) {
+        if (ph.p_filesz > ph.p_memsz) {
+            return fail("PT_LOAD segment filesz exceeds memsz");
+        }
+        if (static_cast<uint64_t>(ph.p_offset) + static_cast<uint64_t>(ph.p_filesz) > elf_size) {
             return fail("Truncated PT_LOAD segment payload");
         }
-        const uint32_t phys = ph.p_vaddr & 0x01FFFFFFu;
-        if (static_cast<uint64_t>(phys) + static_cast<uint64_t>(ph.p_memsz) > ps2::ee::kFastMemRdramBytes) {
-            return fail("PT_LOAD segment exceeds 32 MiB EE RDRAM");
+
+        uint32_t spr_offset = 0u;
+        const ScratchpadClassify spr_class = classify_ee_scratchpad_segment(ph.p_vaddr, ph.p_memsz, spr_offset);
+        if (spr_class == ScratchpadClassify::OutOfBounds) {
+            return fail("PT_LOAD segment exceeds 16 KiB EE Scratchpad");
+        }
+        if (spr_class == ScratchpadClassify::Valid) {
+            if (scratchpad == nullptr) {
+                return fail("FastMemArena scratchpad unmapped");
+            }
+            if (ph.p_filesz > 0u) {
+                std::memcpy(scratchpad + spr_offset, elf_bytes + ph.p_offset, ph.p_filesz);
+            }
+            if (ph.p_memsz > ph.p_filesz) {
+                std::memset(scratchpad + spr_offset + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
+            }
+            ++segs_loaded;
+            continue;
         }
 
+        if (!is_valid_ee_rdram(ph.p_vaddr, ph.p_memsz)) {
+            return fail("PT_LOAD segment exceeds 32 MiB EE RDRAM");
+        }
+        const uint32_t phys = ph.p_vaddr & 0x01FFFFFFu;
         if (ph.p_filesz > 0u) {
             std::memcpy(rdram + phys, elf_bytes + ph.p_offset, ph.p_filesz);
         }
@@ -787,9 +834,10 @@ ElfLoadInfo Ps2VmRuntime::load_elf_memory(const uint8_t* elf_bytes, std::size_t 
         min_vaddr = std::min(min_vaddr, phys);
         max_end   = std::max(max_end, phys + ph.p_memsz);
         ++segs_loaded;
+        ++rdram_segs;
     }
 
-    if (segs_loaded == 0u) return fail("ELF contains zero PT_LOAD segments");
+    if (rdram_segs == 0u) return fail("ELF contains zero RDRAM PT_LOAD segments");
 
     const uint32_t aligned_end = (max_end + 63u) & ~63u;
     const uint32_t heap_end = (aligned_end < ps2::ee::EeKernel::kMaxGuestHeapEnd)

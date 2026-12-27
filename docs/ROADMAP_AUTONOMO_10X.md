@@ -1,6 +1,6 @@
 # PS2Recomp-Next — Estudo Arquitetural 10x e Roadmap de Autonomia Total
 
-**Status:** Fases 1–9 Concluídas (`19/19` suítes CTest verdes) — Arquitetura Oficial  
+**Status:** Fases 1–11 Concluídas (`19/19` suítes CTest verdes) — Arquitetura Oficial & Portfólio Comercial Validado  
 **Repositório Alvo:** `C:\src\PS2Recomp-Next` (`ps2_recomp_engine`)  
 **Objetivo:** Tornar o `PS2Recomp-Next` um framework de recompilação estática de PlayStation 2 **100% autônomo** (zero dependência de código, headers ou ferramentas do `PS2Recomp` legado), superando o `PCSX2 Vulkan` em velocidade bruta, precisão visual/acústica e ergonomia de porte nativo para PC.
 
@@ -104,7 +104,7 @@ flowchart LR
 
 ---
 
-## 4. Roadmap de Implementação em 9 Fases
+## 4. Roadmap de Implementação em 11 Fases
 
 > **Nota de Baseline Verificada (`2d65e6a`):** As Etapas 5.1 a 8.4 do GS Vulkan Uncork (HW ROP Dual-Source, Command Tape Compute Pre-Batching, `AFAIL` 2-pass coalescing, Lossless Tile Pruning, Lazy Texture Pages e SPSC Batch Publish) **já estão 100% integradas e sincronizadas** com `Busin Project Recomp/ps2_recomp_engine@08d1caa` (zero diferenças de código).
 
@@ -119,6 +119,8 @@ flowchart LR
 | **Fase 7** *(Concluída)* | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo (`Ps2VmRuntime`, `MpegHleBridge` sem FFmpeg, `PortSdkSuite` sem ImGui/RmlUi, duplo-buffer `DISPFB` e isolamento `UI_2D` em `kUiVirtualFbp = 0x8000u`). | **16/16 suítes CTest verdes em `PS2Recomp-Next`**, **2/2 suítes CTest + `test_extract_disc.py` verdes em `Busin Project Recomp`**, QA visual 6x `agy-vision` e multimodal verificado em cenas comerciais, e frametimes P50 em 6x (4K) / 300 VBlanks de **`2,38 ms/frame` (87,9% HW ROP)** no Busin 1 e **`2,28 ms/frame` (98,0% HW ROP)** no Busin 0. | `neon-high` + `helium-medium` |
 | **Fase 8** *(Concluída)* | **Pipeline Universal Next-Gen Post-FX & Otimização 10x** | Exportação hardware `VK_FORMAT_D32_SFLOAT` (`prepare_present_frame_ex` com latch automático Normal-Z / Reversed-Z e zero passe extra de geometria), `include/host/postfx_profile.hpp` (`Off`, `AuthenticPlus`, `DungeonAtmospheric`, `OutdoorCinematic`, `UltraNextGen`, `Custom`), 5 compute shaders SPIR-V Vulkan 1.3 (`gs_postfx_gtao_ssgi.comp`, `gs_postfx_fog_pcss.comp`, `gs_postfx_bloom_down.comp`, `gs_postfx_bloom_up.comp`, `gs_postfx_dlaa_compose.comp`), linhas roláveis Graphics no `NativeMenuKit` + persistência `[PostFX]` em `.ini` e gating lazy `output_flags` (~85% menos banda de escrita em storage images em 4K). | **17/17 suítes CTest verdes (`23,83s`, `0` warnings `-Werror`, `0` erros Vulkan Validation)**; QA comercial 6x (`4096x2688`, `16:9`, `scRGB`) `agy-vision` `passed: true` (`failed_rules: []`, zero bleed de UI) em Busin 1 e Busin 0; frametimes 300 VBlanks em 6x 4K de **`~3,06 ms/frame` P50 (`2,48 ms` min)** em Busin 1 e **`3,51–3,82 ms/frame` P50 (`100%` HW ROP)** em Busin 0. | `neon-xhigh` + `neon-high` |
 | **Fase 9** *(Concluída)* | **Performance 120–240 Hz VRR, Visual SOTA PBR/SSR, Áudio Hi-Fi & BC7 Baker (9A + 9B)** | **Fase 9A:** Smooth Motion sub-frame `120–240 Hz` VRR (`step_interpolated_subframe`), `SplitRateCameraInterpolator` (menor arco `[-π, π]`, cut-snap e ângulos Sony 12/16-bit), contador `O(1)` `micro_mem_generation` + cache JIT VU1 de 32 slots, promoção Dual-Source Fast-ROP para fades 2D (`RevAlpha`/`DstAttenuate`/`SrcModulate`) + promoção `PSMZ32` com Z desabilitado, worker assíncrono `VkFrameGraph` e CTest #18 (`ps2_phase9a_perf_splitrate_tests`). **Fase 9B:** `Vu1SceneProbe`, half-res Rough SSR (`gs_postfx_ssr.comp`) + GPU Auto-Exposure HDR zero-stall pré-`UI_2D` (`gs_postfx_auto_exposure.comp`), `HdTexManager` v2 com companheiros PBR `_n`/`_orm` + encoder PNG + baker DDS BC7 Mode-6 mipmapped + `--dump-textures`/`--bake-hd-pack`, `Spu2Avx2` `HiFiPolyphaseSinc` + crossfeed binaural de fone e deblocking adaptativo 8×8 MPEG-2 `.PSS` + CTest #19 (`ps2_phase9b_visual_audio_bc7_tests`). | **19/19 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation)**; `av_verify_visual` `PASS` em `ps2_next_host --postfx ultra --smooth-motion on`; revisão limpa `/analise` concluída. | `neon-xhigh` + `neon-high` |
+| **Fase 10** *(Concluída)* | **`Busin Project Recomp` — Adoção Completa & Polimento de Produção** | Consolidação final do `Busin Project Recomp` (*Wizardry: Tale of the Forsaken Land* `SLPM_620.98` e *Busin 0: Wizardry Alternative Neo* `SLPM_653.78` v2.01) 100% sobre o núcleo `PS2Recomp-Next` (Fases 1–9), integrando Smooth Motion `120–240 Hz`, `SplitRateCameraInterpolator`, Post-FX Next-Gen (GTAO/SSGI/PCSS/Volumetric Fog/SSR/Auto-Exposure/Bloom/DLAA), áudio Hi-Fi Sinc + crossfeed binaural, pacotes 4x HD BC7 e menu nativo de 6 abas em produção. | Suítes de teste e QA visual `agy-vision` 100% verdes em Busin 1 e Busin 0 em escala 6x (4K) + `16:9` + `scRGB`, zero dependência legada (`PS2Recomp`/`ImGui`/`RmlUi`/`FFmpeg`). | `neon-high` + `hydrogen-high` |
+| **Fase 11** *(Concluída)* | **Expansão do Portfólio PS2 (*Hungry Ghosts*, *Kowloon Youma Gakuenki re:charge*, *Fuuun Bakumatsuden*) & Endurecimento Upstream** | Validação multi-estúdio e multi-compilador em três títulos comerciais adicionais de arquiteturas distintas — **Hungry Ghosts (`SCPS-15046`, Metrowerks CodeWarrior)**, **Kowloon Youma Gakuenki re:charge** e **Fuuun Bakumatsuden** — somada ao endurecimento upstream no `PS2Recomp-Next` (**Fase 11D**): suporte nativo a segmentos `PT_LOAD` nos 16 KiB de EE Scratchpad (`0x70000000`/`0xF0000000`) em `ElfImage` e `Ps2VmRuntime`, cabeçalho portável de pragmas de diagnóstico nos shards C++20 do `SsaLifterEmitter` para compilação limpa sob `-Werror`/`/WX` sem overrides por jogo e correção canônica da ordem de bytes RGBA8 (`pack_rgba`) no `NativeMenuKit::render` em paridade com `GsPrimitiveUiDrawer`. | **19/19 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation)** com regressões de Scratchpad `PT_LOAD` (BSS + payload + KSEG3 + rejeição 20 KiB), shards `-Wall -Wextra -Wconversion -Werror` out-of-the-box e RGBA8 `NativeMenuKit`; QA visual `ps2_next_host --postfx ultra --hdr scrgb` `PASS` em `av_check_dump` e `av_verify_visual`. | `neon-high` |
 
 ---
 
@@ -798,3 +800,36 @@ A Fase 8 introduz no nível do framework `PS2Recomp-Next` um pipeline de pós-pr
 | **Suíte CTest #17 (`ps2_nextgen_postfx_tests`)** | **17/17 suítes CTest verdes (`23,83s`, `0` warnings `-Werror`, `0` erros Vulkan Validation)**. |
 | **QA Visual Comercial 6x (`agy-vision`)** | `passed: true` (`failed_rules: []`, zero bleed de UI) em 6x (`4096x2688`, `16:9`, `scRGB`) em **Busin 1** e **Busin 0**. |
 | **Largura de Banda 4K (`output_flags`) & Frametimes 300 VBlanks** | Redução de ~85% na banda de escrita de storage images em 4K; **Busin 1:** `~3,06 ms/frame` P50 (`2,48 ms` min); **Busin 0:** `3,51–3,82 ms/frame` P50 (`100%` HW ROP). |
+
+---
+
+## 13. Fase 10 — `Busin Project Recomp` em Produção Completa *(Concluída)*
+
+A Fase 10 consolidou o projeto piloto comercial **`Busin Project Recomp`** (*Wizardry: Tale of the Forsaken Land* `SLPM_620.98` e *Busin 0: Wizardry Alternative Neo* `SLPM_653.78` v2.01) utilizando integralmente todas as capacidades entregues nas Fases 1–9 do `PS2Recomp-Next`:
+- **Pipeline Visual & VRR Completo:** `VkGsRenderer` (HW ROP Dual-Source + Early-Z + isolamento `UI_2D`), `VkFrameGraph` 4K/6x `16:9` `scRGB`, Smooth Motion sub-frame `120–240 Hz` + `SplitRateCameraInterpolator` e pipeline Next-Gen Post-FX completo (GTAO/SSGI/PCSS/Volumetric Fog/SSR/Auto-Exposure/Bloom/DLAA) controlável em tempo real pelo menu nativo.
+- **Áudio Hi-Fi & Assets 4x HD:** `Spu2Avx2` em modo `HiFiPolyphaseSinc` com crossfeed binaural de fone, `HdTexManager` v2 com pacotes BC7 mipmapped e companheiros PBR `_n`/`_orm`, além de FMVs `.PSS` nativos sem FFmpeg.
+- **Selo de Produção:** zero resíduos do `PS2Recomp` legado, `ImGui`, `RmlUi` ou `FFmpeg`; suítes automatizadas e auditorias visuais `agy-vision` 100% aprovadas.
+
+---
+
+## 14. Fase 11 — Expansão do Portfólio PS2 & Endurecimento Upstream *(Concluída)*
+
+A Fase 11 validou a universalidade do `PS2Recomp-Next` além da franquia *Busin* em três novos títulos comerciais de arquiteturas, toolchains e gêneros distintos — **Hungry Ghosts (`SCPS-15046`)**, **Kowloon Youma Gakuenki re:charge** e **Fuuun Bakumatsuden** — convertendo os achados de campo em endurecimentos definitivos no núcleo upstream (**Fase 11D**):
+
+### 14.1 Endurecimentos Upstream Integrados na Fase 11D
+1. **Suporte Nativo a `PT_LOAD` nos 16 KiB de EE Scratchpad (`src/recomp/elf_analyzer.cpp`, `src/host/ps2_vm_runtime.cpp`):**
+   - ELFs comerciais compilados com Metrowerks CodeWarrior (ex.: *Hungry Ghosts* `SCPS-15046`) emitem program headers `PT_LOAD` apontando diretamente para a janela virtual de 16 KiB do EE Scratchpad (`0x70000000..0x70003FFF` e alias KSEG3 `0xF0000000..0xF0003FFF`).
+   - `ElfImage::load_from_bytes` valida o endereço virtual bruto antes da máscara de 29 bits, aceita segmentos integralmente contidos nos 16 KiB de Scratchpad sem expandir `image_bytes_` nem `loaded_min_vaddr_`/`loaded_max_vaddr_`, e continua rejeitando qualquer estouro (`> 16 KiB`, `p_filesz > p_memsz` ou payload truncado).
+   - `Ps2VmRuntime::load_elf_memory` valida `ph.p_vaddr` antes da máscara de RDRAM, copia `p_filesz` para `arena_.scratchpad_ptr() + offset` e zera `p_memsz - p_filesz` no Scratchpad sem jamais sobrescrever `RDRAM[0..16384)` nem alterar os limites de heap `min_vaddr`/`max_end`.
+2. **Shards C++20 SSA Limpos Out-of-the-Box sob `-Werror` / `/WX` (`src/recomp/ssa_lifter_emitter.cpp`):**
+   - Cada `recomp_shard_NNN.cpp` gerado pelo `SsaLifterEmitter` passa a emitir um bloco portável de pragmas de diagnóstico (`#pragma GCC diagnostic push/ignored` para `-Wunused-label`, `-Wunused-variable`, `-Wunused-parameter`, `-Wconversion` e `-Wself-assign` sob `__clang__`; `#pragma warning(push/disable : 4100 4101 4102)` no MSVC, com `pop` simétrico ao fim do shard), permitindo compilar shards comerciais de 8.000–18.000 funções sob `-Werror`/`/WX` sem gambiarras de flags por jogo no `CMakeLists.txt`.
+3. **Ordem Canônica PS2 GS RGBA8 no `NativeMenuKit` (`src/sdk/native_menu_kit.cpp`, `tests/ps2_port_sdk_tests.cpp`):**
+   - Introdução do helper `constexpr pack_rgba(r, g, b, a)` em `NativeMenuKit::render`, convertendo todas as cores de fundo, painel, abas, linhas, sliders, steppers, barra de rolagem e modais de `0xAARRGGBB` para a ordem canônica PS2 GS RGBA8 (`R` em `[0..7]`, `G` em `[8..15]`, `B` em `[16..23]`, `A` em `[24..31]`), alinhada ao `GsPrimitiveUiDrawer`.
+
+### 14.2 Matriz de Sign-Off da Fase 11D
+| Gate de Verificação | Critério & Resultado |
+| :--- | :--- |
+| **Regressão EE Scratchpad `PT_LOAD` (`ps2_vm_runtime_tests` Test 10)** | Valida BSS-only `16 KiB`, payload inicializado + BSS, alias KSEG3 `0xF0001000`, isolamento intacto de `RDRAM[0..16384)` e bounds de heap, além da rejeição determinística de Scratchpad `20 KiB`, overflow parcial (`0x70003F00`) e payload truncado. |
+| **Compilação Estrita de Shards SSA (`ps2_r5900_vu0_lifter_tests`)** | Shards compilados diretamente com `clang++ -Wall -Wextra -Wconversion -Werror` sem `-Wno-unused-label` externo, validando presença dos pragmas portáveis Clang/GCC/MSVC no arquivo gerado. |
+| **Cores Canônicas RGBA8 (`ps2_port_sdk_tests` Test 5)** | Confirma canal azul dominante (`B > R`) em aba ativa, preenchimento de slider, barra de rolagem, painel e backdrop, e canal vermelho dominante (`R > B`) no botão `Confirm` do modal de saída. |
+| **Build, `19/19` CTest & QA Visual (`ps2_next_host`)** | **19/19 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation)** + captura headless `ps2_next_host --upscale 4 --widescreen 16:9 --hdr scrgb --postfx ultra --qa-frames 2` aprovada em `av_check_dump` e `av_verify_visual`. |

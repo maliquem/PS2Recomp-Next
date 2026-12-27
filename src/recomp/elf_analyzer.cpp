@@ -1,6 +1,8 @@
 // src/recomp/elf_analyzer.cpp
 #include "recomp/elf_analyzer.hpp"
 
+#include "ee/fastmem_arena.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -24,6 +26,29 @@ namespace {
            (static_cast<uint32_t>(p[1]) << 8u) |
            (static_cast<uint32_t>(p[2]) << 16u) |
            (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+enum class ScratchpadClassify : uint8_t {
+    NotScratchpad = 0,
+    Valid         = 1,
+    OutOfBounds   = 2,
+};
+
+[[nodiscard]] inline ScratchpadClassify classify_ee_scratchpad_segment(
+    uint32_t raw_vaddr, uint32_t memsz, uint32_t& out_spr_offset) noexcept
+{
+    for (const uint32_t spr_base : ps2::ee::kScratchpadMirrorOffsets) {
+        if ((raw_vaddr & 0xF0000000u) == spr_base) {
+            const uint64_t ofs = static_cast<uint64_t>(raw_vaddr - spr_base);
+            if (ofs <= ps2::ee::kFastMemScratchpadActive &&
+                static_cast<uint64_t>(memsz) <= (ps2::ee::kFastMemScratchpadActive - ofs)) {
+                out_spr_offset = static_cast<uint32_t>(ofs);
+                return ScratchpadClassify::Valid;
+            }
+            return ScratchpadClassify::OutOfBounds;
+        }
+    }
+    return ScratchpadClassify::NotScratchpad;
 }
 
 [[nodiscard]] bool addr_in_ranges(const std::vector<ElfAddrRange>& ranges, uint32_t vaddr) noexcept {
@@ -904,18 +929,36 @@ bool ElfImage::load_from_bytes(const uint8_t* data, std::size_t size, std::strin
         const uint32_t p_type = read_le32(ph + 0u);
         if (p_type != 1u) continue; // PT_LOAD
 
+        const uint32_t raw_vaddr = read_le32(ph + 8u);
         RawPhdr rp{};
         rp.offset = read_le32(ph + 4u);
-        rp.vaddr  = read_le32(ph + 8u) & 0x1FFFFFFFu; // canonical physical RDRAM address
         rp.filesz = read_le32(ph + 16u);
         rp.memsz  = read_le32(ph + 20u);
         rp.flags  = read_le32(ph + 24u);
 
         if (rp.memsz == 0u) continue;
+        if (rp.filesz > rp.memsz) {
+            out_error = "PT_LOAD segment filesz exceeds memsz";
+            return false;
+        }
         if (static_cast<uint64_t>(rp.offset) + rp.filesz > size) {
             out_error = "PT_LOAD segment exceeds ELF file size";
             return false;
         }
+
+        uint32_t spr_offset = 0u;
+        const ScratchpadClassify spr_class = classify_ee_scratchpad_segment(raw_vaddr, rp.memsz, spr_offset);
+        if (spr_class == ScratchpadClassify::OutOfBounds) {
+            out_error = "PT_LOAD segment exceeds 16 KiB EE Scratchpad bounds";
+            return false;
+        }
+        if (spr_class == ScratchpadClassify::Valid) {
+            // Valid 16 KiB EE Scratchpad PT_LOAD (e.g., Metrowerks CodeWarrior ELFs):
+            // do not merge into the 32 MiB RDRAM image_bytes_ span or loaded_min/max_vaddr_.
+            continue;
+        }
+
+        rp.vaddr = raw_vaddr & 0x1FFFFFFFu; // canonical physical RDRAM address
         if (static_cast<uint64_t>(rp.vaddr) + rp.memsz > kMaxRdramBytes) {
             out_error = "PT_LOAD segment exceeds 32 MiB PS2 RDRAM bounds";
             return false;

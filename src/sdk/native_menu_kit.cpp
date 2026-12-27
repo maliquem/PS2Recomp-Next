@@ -27,6 +27,15 @@ constexpr std::size_t kVisibleRows = 9u;
 constexpr float kWidgetX    = 320.0f;
 constexpr float kWidgetW    = 260.0f;
 
+// PS2 GS canonical RGBA8 byte order (R in bits 0..7, G in 8..15, B in 16..23, A in 24..31),
+// matching GsPrimitiveUiDrawer::draw_rect / draw_text / to_ps2_modulate_rgba.
+constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 0xFFu) noexcept {
+    return static_cast<uint32_t>(r) |
+           (static_cast<uint32_t>(g) << 8u) |
+           (static_cast<uint32_t>(b) << 16u) |
+           (static_cast<uint32_t>(a) << 24u);
+}
+
 constexpr std::array<const char*, NativeMenuKit::kTabCount> kTabNames = {
     "DISPLAY", "GRAPHICS", "AUDIO", "CONTROLS", "BINDS", "SYSTEM"
 };
@@ -850,16 +859,18 @@ void NativeMenuKit::render(const NativeOptionsBackend& backend,
     };
 
     // Backdrop + main panel
-    rect(0.0f, 0.0f, kVirtualWidth, kVirtualHeight, 0xB80A0E16u, NativeUiLayer::Backdrop);
-    rect(kPanelX, kPanelY, kPanelW, kPanelH, 0xE6141B29u, NativeUiLayer::Panel);
+    rect(0.0f, 0.0f, kVirtualWidth, kVirtualHeight, pack_rgba(0x0Au, 0x0Eu, 0x16u, 0xB8u), NativeUiLayer::Backdrop);
+    rect(kPanelX, kPanelY, kPanelW, kPanelH, pack_rgba(0x14u, 0x1Bu, 0x29u, 0xE6u), NativeUiLayer::Panel);
 
     // 6-tab bar
     const float tab_w = kPanelW / static_cast<float>(kTabCount);
     for (std::size_t i = 0u; i < kTabCount; ++i) {
         const bool active = (i == static_cast<std::size_t>(active_tab_));
         const float tx    = kPanelX + static_cast<float>(i) * tab_w;
-        rect(tx + 2.0f, kTabBarY, tab_w - 4.0f, kTabBarH, active ? 0xFF2D6CE6u : 0xFF1F293Du, NativeUiLayer::Widget);
-        text(tx + 10.0f, kTabBarY + 5.0f, kTabNames[i], 0.55f, active ? 0xFFFFFFFFu : 0xFFB0BCD0u, NativeUiLayer::Text);
+        rect(tx + 2.0f, kTabBarY, tab_w - 4.0f, kTabBarH,
+             active ? pack_rgba(0x2Du, 0x6Cu, 0xE6u) : pack_rgba(0x1Fu, 0x29u, 0x3Du), NativeUiLayer::Widget);
+        text(tx + 10.0f, kTabBarY + 5.0f, kTabNames[i], 0.55f,
+             active ? pack_rgba(0xFFu, 0xFFu, 0xFFu) : pack_rgba(0xB0u, 0xBCu, 0xD0u), NativeUiLayer::Text);
     }
 
     // Items
@@ -875,20 +886,20 @@ void NativeMenuKit::render(const NativeOptionsBackend& backend,
         const float ry = kListTopY + static_cast<float>(vr) * kRowH;
 
         rect(kPanelX + 10.0f, ry, kPanelW - 20.0f, kRowH - 3.0f,
-             sel ? 0xFF23385Cu : 0xCC192234u, NativeUiLayer::Widget);
+             sel ? pack_rgba(0x23u, 0x38u, 0x5Cu) : pack_rgba(0x19u, 0x22u, 0x34u, 0xCCu), NativeUiLayer::Widget);
         text(kPanelX + 20.0f, ry + 5.0f, item.label, 0.58f,
-             sel ? 0xFFFFFFFFu : 0xFFD0D8E8u, NativeUiLayer::Text);
+             sel ? pack_rgba(0xFFu, 0xFFu, 0xFFu) : pack_rgba(0xD0u, 0xD8u, 0xE8u), NativeUiLayer::Text);
 
         if (item.kind == WidgetKind::Slider) {
-            rect(kWidgetX, ry + 9.0f, kWidgetW - 60.0f, 10.0f, 0xFF0E1420u, NativeUiLayer::Widget);
-            rect(kWidgetX, ry + 9.0f, (kWidgetW - 60.0f) * item.slider_norm, 10.0f, 0xFF47A0FFu, NativeUiLayer::Widget);
-            text(kWidgetX + kWidgetW - 52.0f, ry + 5.0f, item.value_text, 0.55f, 0xFFFFFFFFu, NativeUiLayer::Text);
+            rect(kWidgetX, ry + 9.0f, kWidgetW - 60.0f, 10.0f, pack_rgba(0x0Eu, 0x14u, 0x20u), NativeUiLayer::Widget);
+            rect(kWidgetX, ry + 9.0f, (kWidgetW - 60.0f) * item.slider_norm, 10.0f, pack_rgba(0x47u, 0xA0u, 0xFFu), NativeUiLayer::Widget);
+            text(kWidgetX + kWidgetW - 52.0f, ry + 5.0f, item.value_text, 0.55f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Text);
         } else if (item.kind == WidgetKind::Stepper) {
-            text(kWidgetX + 4.0f, ry + 5.0f, "<", 0.58f, 0xFF8FB8FFu, NativeUiLayer::Text);
-            text(kWidgetX + 30.0f, ry + 5.0f, item.value_text, 0.58f, 0xFFFFFFFFu, NativeUiLayer::Text);
-            text(kWidgetX + kWidgetW - 20.0f, ry + 5.0f, ">", 0.58f, 0xFF8FB8FFu, NativeUiLayer::Text);
+            text(kWidgetX + 4.0f, ry + 5.0f, "<", 0.58f, pack_rgba(0x8Fu, 0xB8u, 0xFFu), NativeUiLayer::Text);
+            text(kWidgetX + 30.0f, ry + 5.0f, item.value_text, 0.58f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Text);
+            text(kWidgetX + kWidgetW - 20.0f, ry + 5.0f, ">", 0.58f, pack_rgba(0x8Fu, 0xB8u, 0xFFu), NativeUiLayer::Text);
         } else {
-            text(kWidgetX + 12.0f, ry + 5.0f, item.value_text, 0.58f, 0xFF9EE6FFu, NativeUiLayer::Text);
+            text(kWidgetX + 12.0f, ry + 5.0f, item.value_text, 0.58f, pack_rgba(0x9Eu, 0xE6u, 0xFFu), NativeUiLayer::Text);
         }
     }
 
@@ -901,28 +912,30 @@ void NativeMenuKit::render(const NativeOptionsBackend& backend,
         const float max_off = static_cast<float>(items.size() - kVisibleRows);
         const float frac    = (max_off > 0.0f) ? (static_cast<float>(scroll_offset_) / max_off) : 0.0f;
         const float thumb_y = track_y + frac * (track_h - thumb_h);
-        rect(track_x, track_y, 4.0f, track_h, 0xFF0E1420u, NativeUiLayer::Widget);
-        rect(track_x, thumb_y, 4.0f, thumb_h, 0xFF47A0FFu, NativeUiLayer::Widget);
+        rect(track_x, track_y, 4.0f, track_h, pack_rgba(0x0Eu, 0x14u, 0x20u), NativeUiLayer::Widget);
+        rect(track_x, thumb_y, 4.0f, thumb_h, pack_rgba(0x47u, 0xA0u, 0xFFu), NativeUiLayer::Widget);
     }
 
     // Footer bar with inline prompt tokens
-    rect(kPanelX + 10.0f, 384.0f, kPanelW - 20.0f, 30.0f, 0xFF0E1420u, NativeUiLayer::Widget);
+    rect(kPanelX + 10.0f, 384.0f, kPanelW - 20.0f, 30.0f, pack_rgba(0x0Eu, 0x14u, 0x20u), NativeUiLayer::Widget);
     text(kPanelX + 20.0f, 388.0f,
          "[BTN:Confirm] Select   [BTN:Cancel] Close   [BTN:PagePrev]/[BTN:PageNext] Tab",
-         0.52f, 0xFFC8D4E8u, NativeUiLayer::Text);
+         0.52f, pack_rgba(0xC8u, 0xD4u, 0xE8u), NativeUiLayer::Text);
 
     // Active modals
     if (modal_ == ModalKind::CaptureBind) {
-        rect(140.0f, 150.0f, 360.0f, 130.0f, 0xF5121926u, NativeUiLayer::Modal);
-        text(165.0f, 175.0f, "Press any Key or Gamepad Button...", 0.65f, 0xFFFFFFFFu, NativeUiLayer::Modal);
-        text(195.0f, 220.0f, "Press [ESC] to Cancel", 0.55f, 0xFFB0C0D8u, NativeUiLayer::Modal);
+        rect(140.0f, 150.0f, 360.0f, 130.0f, pack_rgba(0x12u, 0x19u, 0x26u, 0xF5u), NativeUiLayer::Modal);
+        text(165.0f, 175.0f, "Press any Key or Gamepad Button...", 0.65f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Modal);
+        text(195.0f, 220.0f, "Press [ESC] to Cancel", 0.55f, pack_rgba(0xB0u, 0xC0u, 0xD8u), NativeUiLayer::Modal);
     } else if (modal_ == ModalKind::ConfirmQuit) {
-        rect(150.0f, 145.0f, 340.0f, 145.0f, 0xF5121926u, NativeUiLayer::Modal);
-        text(200.0f, 172.0f, "Quit to Desktop?", 0.72f, 0xFFFFFFFFu, NativeUiLayer::Modal);
-        rect(185.0f, 240.0f, 120.0f, 34.0f, (quit_modal_choice_ == 0) ? 0xFFB83232u : 0xFF283244u, NativeUiLayer::Modal);
-        text(205.0f, 247.0f, "Confirm", 0.58f, 0xFFFFFFFFu, NativeUiLayer::Modal);
-        rect(335.0f, 240.0f, 120.0f, 34.0f, (quit_modal_choice_ == 1) ? 0xFF2D6CE6u : 0xFF283244u, NativeUiLayer::Modal);
-        text(360.0f, 247.0f, "Cancel", 0.58f, 0xFFFFFFFFu, NativeUiLayer::Modal);
+        rect(150.0f, 145.0f, 340.0f, 145.0f, pack_rgba(0x12u, 0x19u, 0x26u, 0xF5u), NativeUiLayer::Modal);
+        text(200.0f, 172.0f, "Quit to Desktop?", 0.72f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Modal);
+        rect(185.0f, 240.0f, 120.0f, 34.0f,
+             (quit_modal_choice_ == 0) ? pack_rgba(0xB8u, 0x32u, 0x32u) : pack_rgba(0x28u, 0x32u, 0x44u), NativeUiLayer::Modal);
+        text(205.0f, 247.0f, "Confirm", 0.58f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Modal);
+        rect(335.0f, 240.0f, 120.0f, 34.0f,
+             (quit_modal_choice_ == 1) ? pack_rgba(0x2Du, 0x6Cu, 0xE6u) : pack_rgba(0x28u, 0x32u, 0x44u), NativeUiLayer::Modal);
+        text(360.0f, 247.0f, "Cancel", 0.58f, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Modal);
     }
 
     // Hardware-synced custom cursor quad on top
@@ -931,7 +944,7 @@ void NativeMenuKit::render(const NativeOptionsBackend& backend,
         if (cq.visible) {
             backend.draw_uv_quad(backend.user_data, AtlasKind::Cursor,
                                  cq.x0, cq.y0, cq.x1 - cq.x0, cq.y1 - cq.y0,
-                                 cq.u0, cq.v0, cq.u1, cq.v1, 0xFFFFFFFFu, NativeUiLayer::Cursor);
+                                 cq.u0, cq.v0, cq.u1, cq.v1, pack_rgba(0xFFu, 0xFFu, 0xFFu), NativeUiLayer::Cursor);
         }
     }
     (void)icons;

@@ -15,6 +15,7 @@
 #include "iop_hle/iop_subsystem.hpp"
 #include "iop_hle/irx_loader.hpp"
 #include "iop_hle/spu2_avx2.hpp"
+#include "recomp/elf_analyzer.hpp"
 #include "sdk/hook_registry.hpp"
 #include "sdk/ps2_port_sdk.hpp"
 #include "vif_vu1/vif1_unpack.hpp"
@@ -634,6 +635,89 @@ std::vector<uint8_t> build_synthetic_ee_elf(uint32_t entry_vaddr, uint32_t gp_va
     wr32(phoff + 20u, memsz);                                // p_memsz
     wr32(phoff + 24u, 7u);                                   // PF_R|W|X
     wr32(phoff + 28u, 16u);                                  // p_align
+    return elf;
+}
+
+struct SyntheticPhdrSpec {
+    uint32_t             vaddr = 0u;
+    uint32_t             memsz = 0u;
+    uint32_t             flags = 6u; // PF_R|W
+    std::vector<uint8_t> payload{};
+    uint32_t             override_filesz = 0u; // if non-zero, overrides p_filesz for truncation tests
+};
+
+std::vector<uint8_t> build_synthetic_ee_elf_multi_phdr(
+    uint32_t                              entry_vaddr,
+    uint32_t                              gp_val,
+    const std::vector<SyntheticPhdrSpec>& specs)
+{
+    std::vector<uint8_t> elf(52u, 0u);
+    elf[0] = 0x7Fu; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 1u; elf[5] = 1u; elf[6] = 1u;
+
+    pad_to(elf, 16u);
+    const uint32_t phoff = static_cast<uint32_t>(elf.size());
+    elf.resize(elf.size() + specs.size() * 32u, 0u);
+
+    std::vector<uint32_t> seg_offs(specs.size(), 0u);
+    for (std::size_t i = 0u; i < specs.size(); ++i) {
+        pad_to(elf, 16u);
+        seg_offs[i] = static_cast<uint32_t>(elf.size());
+        elf.insert(elf.end(), specs[i].payload.begin(), specs[i].payload.end());
+    }
+
+    pad_to(elf, 16u);
+    const uint32_t reginfo_off = static_cast<uint32_t>(elf.size());
+    for (int i = 0; i < 5; ++i) append_u32(elf, 0u);
+    append_u32(elf, gp_val);
+
+    pad_to(elf, 16u);
+    const uint32_t shoff = static_cast<uint32_t>(elf.size());
+    auto emit_shdr = [&](uint32_t type, uint32_t flags, uint32_t addr, uint32_t off, uint32_t sz) {
+        append_u32(elf, 0u);
+        append_u32(elf, type);
+        append_u32(elf, flags);
+        append_u32(elf, addr);
+        append_u32(elf, off);
+        append_u32(elf, sz);
+        append_u32(elf, 0u);
+        append_u32(elf, 0u);
+        append_u32(elf, 16u);
+        append_u32(elf, 0u);
+    };
+    emit_shdr(0u, 0u, 0u, 0u, 0u);
+    emit_shdr(1u, 0x06u, entry_vaddr, seg_offs.empty() ? 0u : seg_offs[0],
+              specs.empty() ? 0u : static_cast<uint32_t>(specs[0].payload.size()));
+    emit_shdr(0x70000006u, 0x02u, 0u, reginfo_off, 24u);
+
+    auto wr16 = [&](std::size_t o, uint16_t v) { std::memcpy(elf.data() + o, &v, 2u); };
+    auto wr32 = [&](std::size_t o, uint32_t v) { std::memcpy(elf.data() + o, &v, 4u); };
+    wr16(16u, 2u);                                        // ET_EXEC
+    wr16(18u, 8u);                                        // EM_MIPS
+    wr32(20u, 1u);                                        // EV_CURRENT
+    wr32(24u, entry_vaddr);                               // e_entry
+    wr32(28u, phoff);                                     // e_phoff
+    wr32(32u, shoff);                                     // e_shoff
+    wr16(40u, 52u);                                       // e_ehsize
+    wr16(42u, 32u);                                       // e_phentsize
+    wr16(44u, static_cast<uint16_t>(specs.size()));       // e_phnum
+    wr16(46u, 40u);                                       // e_shentsize
+    wr16(48u, 3u);                                        // e_shnum
+
+    for (std::size_t i = 0u; i < specs.size(); ++i) {
+        const std::size_t po = static_cast<std::size_t>(phoff) + i * 32u;
+        const uint32_t filesz = (specs[i].override_filesz != 0u)
+                                    ? specs[i].override_filesz
+                                    : static_cast<uint32_t>(specs[i].payload.size());
+        wr32(po + 0u, 1u);                 // PT_LOAD
+        wr32(po + 4u, seg_offs[i]);        // p_offset
+        wr32(po + 8u, specs[i].vaddr);     // p_vaddr
+        wr32(po + 12u, specs[i].vaddr);    // p_paddr
+        wr32(po + 16u, filesz);            // p_filesz
+        wr32(po + 20u, specs[i].memsz);    // p_memsz
+        wr32(po + 24u, specs[i].flags);    // p_flags
+        wr32(po + 28u, 16u);               // p_align
+    }
     return elf;
 }
 
@@ -2581,6 +2665,159 @@ void test_vm_runtime_lazy_ui_overlay_and_combined_telemetry() {
 #endif
 }
 
+// ============================================================================
+// Test 10: Native 16 KiB EE Scratchpad PT_LOAD Support (ElfImage + Ps2VmRuntime)
+// ============================================================================
+void test_ee_scratchpad_pt_load_rdram_isolation_and_bounds() {
+    std::cout << "[Test 10] Native 16 KiB EE Scratchpad PT_LOAD (BSS + Payload + Bounds Rejection)...\n";
+
+    ps2::host::Ps2VmRuntime vm;
+    ps2::host::VmBootConfig cfg{};
+    cfg.enable_vulkan     = false;
+    cfg.enable_audio_sink = false;
+    CHECK_TRUE(vm.init(cfg));
+
+    constexpr uint32_t kRdramVaddr = 0x00100000u;
+    constexpr uint32_t kRdramMemsz = 0x00001000u;
+    constexpr uint32_t kGpVal      = 0x00440000u;
+    std::vector<uint8_t> rdram_payload(0x100u, 0x33u);
+    rdram_payload[0] = 0x08u;
+    rdram_payload[1] = 0x00u;
+    rdram_payload[2] = 0xE0u;
+    rdram_payload[3] = 0x03u; // JR $ra
+
+    // Case A: Normal RDRAM PT_LOAD + full 16 KiB BSS-only Scratchpad PT_LOAD (0x70000000)
+    {
+        const auto elf = build_synthetic_ee_elf_multi_phdr(
+            kRdramVaddr, kGpVal,
+            {
+                SyntheticPhdrSpec{kRdramVaddr, kRdramMemsz, 7u, rdram_payload, 0u},
+                SyntheticPhdrSpec{0x70000000u, ps2::ee::kFastMemScratchpadActive, 6u, {}, 0u},
+            });
+
+        ps2::recomp::ElfImage img{};
+        std::string err;
+        CHECK_TRUE(img.load_from_bytes(elf.data(), elf.size(), err));
+        CHECK_EQ(img.segments().size(), 1u);
+        CHECK_EQ(img.segments()[0].vaddr, kRdramVaddr);
+        uint32_t w0 = 0u;
+        CHECK_TRUE(img.read32(kRdramVaddr, w0));
+        CHECK_EQ(w0, 0x03E00008u);
+
+        // Fill low RDRAM[0..16384) with sentinel 0xA5 and Scratchpad[0..16384) with 0xDD
+        std::memset(vm.arena().rdram_ptr(), 0xA5, ps2::ee::kFastMemScratchpadActive);
+        std::memset(vm.arena().scratchpad_ptr(), 0xDD, ps2::ee::kFastMemScratchpadActive);
+
+        const auto info = vm.load_elf_memory(elf.data(), elf.size());
+        CHECK_TRUE(info.ok);
+        CHECK_EQ(info.min_vaddr, kRdramVaddr);
+        CHECK_EQ(info.max_loaded_end, kRdramVaddr + kRdramMemsz);
+        CHECK_EQ(info.heap_start, kRdramVaddr + kRdramMemsz);
+        CHECK_EQ(info.heap_end, 0x01FE0000u);
+        CHECK_EQ(info.segments_loaded, 2u);
+
+        // Verify Scratchpad zeroed and RDRAM[0..16384) completely untouched
+        bool spr_all_zero = true;
+        bool rdram_intact = true;
+        for (uint32_t i = 0u; i < ps2::ee::kFastMemScratchpadActive; ++i) {
+            if (vm.arena().scratchpad_ptr()[i] != 0x00u) spr_all_zero = false;
+            if (vm.arena().rdram_ptr()[i] != 0xA5u)      rdram_intact = false;
+        }
+        CHECK_TRUE(spr_all_zero);
+        CHECK_TRUE(rdram_intact);
+    }
+
+    // Case B: Initialized payload + trailing BSS in KUSEG (0x70000200) and KSEG3 alias (0xF0001000)
+    {
+        std::vector<uint8_t> spr_payload(0x100u, 0u);
+        for (std::size_t i = 0u; i < spr_payload.size(); ++i) {
+            spr_payload[i] = static_cast<uint8_t>((i * 7u + 0x11u) & 0xFFu);
+        }
+        std::vector<uint8_t> kseg3_payload(0x40u, 0x9Au);
+
+        const auto elf = build_synthetic_ee_elf_multi_phdr(
+            kRdramVaddr, kGpVal,
+            {
+                SyntheticPhdrSpec{kRdramVaddr, kRdramMemsz, 7u, rdram_payload, 0u},
+                SyntheticPhdrSpec{0x70000200u, 0x0800u, 6u, spr_payload, 0u},
+                SyntheticPhdrSpec{0xF0001000u, 0x0080u, 6u, kseg3_payload, 0u},
+            });
+
+        ps2::recomp::ElfImage img{};
+        std::string err;
+        CHECK_TRUE(img.load_from_bytes(elf.data(), elf.size(), err));
+        CHECK_EQ(img.segments().size(), 1u);
+
+        std::memset(vm.arena().rdram_ptr(), 0x5C, ps2::ee::kFastMemScratchpadActive);
+        std::memset(vm.arena().scratchpad_ptr(), 0xEE, ps2::ee::kFastMemScratchpadActive);
+
+        const auto info = vm.load_elf_memory(elf.data(), elf.size());
+        CHECK_TRUE(info.ok);
+        CHECK_EQ(info.min_vaddr, kRdramVaddr);
+        CHECK_EQ(info.max_loaded_end, kRdramVaddr + kRdramMemsz);
+        CHECK_EQ(info.segments_loaded, 3u);
+
+        // Untouched prefix before 0x200 remains 0xEE
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x0000u], 0xEEu);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x01FFu], 0xEEu);
+        // Payload [0x200..0x300) copied verbatim
+        for (uint32_t i = 0u; i < 0x100u; ++i) {
+            CHECK_EQ(vm.arena().scratchpad_ptr()[0x0200u + i], spr_payload[i]);
+        }
+        // Trailing BSS [0x300..0xA00) zeroed
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x0300u], 0x00u);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x09FFu], 0x00u);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x0A00u], 0xEEu);
+        // KSEG3 alias [0x1000..0x1040) payload + [0x1040..0x1080) zeroed
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x1000u], 0x9Au);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x103Fu], 0x9Au);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x1040u], 0x00u);
+        CHECK_EQ(vm.arena().scratchpad_ptr()[0x107Fu], 0x00u);
+
+        // Low RDRAM[0..16384) remains completely untouched
+        bool rdram_intact = true;
+        for (uint32_t i = 0u; i < ps2::ee::kFastMemScratchpadActive; ++i) {
+            if (vm.arena().rdram_ptr()[i] != 0x5Cu) rdram_intact = false;
+        }
+        CHECK_TRUE(rdram_intact);
+    }
+
+    // Case C: Reject overflowing 20 KiB Scratchpad, partial overflow at 0x70003F00, and truncated payload
+    {
+        const auto elf_20k = build_synthetic_ee_elf_multi_phdr(
+            kRdramVaddr, kGpVal,
+            {
+                SyntheticPhdrSpec{kRdramVaddr, kRdramMemsz, 7u, rdram_payload, 0u},
+                SyntheticPhdrSpec{0x70000000u, 0x5000u, 6u, {}, 0u},
+            });
+        ps2::recomp::ElfImage img{};
+        std::string err;
+        CHECK_TRUE(!img.load_from_bytes(elf_20k.data(), elf_20k.size(), err));
+        CHECK_TRUE(!vm.load_elf_memory(elf_20k.data(), elf_20k.size()).ok);
+
+        const auto elf_partial = build_synthetic_ee_elf_multi_phdr(
+            kRdramVaddr, kGpVal,
+            {
+                SyntheticPhdrSpec{kRdramVaddr, kRdramMemsz, 7u, rdram_payload, 0u},
+                SyntheticPhdrSpec{0x70003F00u, 0x0200u, 6u, {}, 0u},
+            });
+        CHECK_TRUE(!img.load_from_bytes(elf_partial.data(), elf_partial.size(), err));
+        CHECK_TRUE(!vm.load_elf_memory(elf_partial.data(), elf_partial.size()).ok);
+
+        const auto elf_trunc = build_synthetic_ee_elf_multi_phdr(
+            kRdramVaddr, kGpVal,
+            {
+                SyntheticPhdrSpec{kRdramVaddr, kRdramMemsz, 7u, rdram_payload, 0u},
+                SyntheticPhdrSpec{0x70000000u, 0x4000u, 6u, {0x01u, 0x02u}, 0x2000u},
+            });
+        CHECK_TRUE(!img.load_from_bytes(elf_trunc.data(), elf_trunc.size(), err));
+        CHECK_TRUE(!vm.load_elf_memory(elf_trunc.data(), elf_trunc.size()).ok);
+    }
+
+    vm.shutdown();
+    std::cout << "[INFO] Test 10 passed: 16 KiB EE Scratchpad PT_LOAD (BSS + payload + KSEG3 + bounds rejection)\n";
+}
+
 } // namespace
 
 int main() {
@@ -2593,9 +2830,10 @@ int main() {
     test_vk_gs_virtual_ui_fbp_isolation_and_host_rgba8_textures();
     test_vm_runtime_double_buffered_dispfb_presentation();
     test_vm_runtime_lazy_ui_overlay_and_combined_telemetry();
+    test_ee_scratchpad_pt_load_rdram_isolation_and_bounds();
 
     if (g_failures == 0) {
-        std::cout << "[PASS] ps2_vm_runtime_tests (9/9 tests passed)\n";
+        std::cout << "[PASS] ps2_vm_runtime_tests (10/10 tests passed)\n";
         return 0;
     }
     std::cerr << "[FAIL] ps2_vm_runtime_tests (" << g_failures << " failure(s))\n";
