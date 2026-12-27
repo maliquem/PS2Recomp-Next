@@ -28,6 +28,148 @@ constexpr std::array<int64_t, 256> make_gauss_quad_64() noexcept {
 
 alignas(64) inline constexpr std::array<int64_t, 256> kPs2GaussQuad64 = make_gauss_quad_64();
 
+// Constexpr Bessel I0, sqrt, and sin helpers for compile-time .rodata 256-phase x 4-tap
+// Kaiser-windowed polyphase sinc table (zero runtime init, exact Q15 tap sum == 32767)
+constexpr double constexpr_abs(double x) noexcept { return (x < 0.0) ? -x : x; }
+
+constexpr double constexpr_sqrt(double x) noexcept {
+    if (x <= 0.0) return 0.0;
+    double g = (x >= 1.0) ? x : 1.0;
+    for (int i = 0; i < 20; ++i) {
+        g = 0.5 * (g + x / g);
+    }
+    return g;
+}
+
+constexpr double constexpr_bessel_i0(double x) noexcept {
+    const double half_x = 0.5 * x;
+    const double sq     = half_x * half_x;
+    double sum  = 1.0;
+    double term = 1.0;
+    for (int k = 1; k <= 20; ++k) {
+        term *= sq / static_cast<double>(k * k);
+        sum += term;
+    }
+    return sum;
+}
+
+constexpr double constexpr_sin(double x) noexcept {
+    constexpr double kPi    = 3.14159265358979323846;
+    constexpr double kTwoPi = 2.0 * kPi;
+    while (x > kPi) x -= kTwoPi;
+    while (x < -kPi) x += kTwoPi;
+    double sign = 1.0;
+    if (x > 0.5 * kPi) {
+        x = kPi - x;
+    } else if (x < -0.5 * kPi) {
+        x = -kPi - x;
+    }
+    const double x2 = x * x;
+    double term = x;
+    double sum  = x;
+    for (int k = 1; k <= 12; ++k) {
+        term *= -x2 / static_cast<double>((2 * k) * (2 * k + 1));
+        sum += term;
+    }
+    return sign * sum;
+}
+
+constexpr double constexpr_sinc(double x) noexcept {
+    constexpr double kPi = 3.14159265358979323846;
+    if (constexpr_abs(x) < 1e-12) return 1.0;
+    const double px = kPi * x;
+    return constexpr_sin(px) / px;
+}
+
+constexpr int32_t constexpr_round_i32(double x) noexcept {
+    return (x >= 0.0) ? static_cast<int32_t>(x + 0.5) : static_cast<int32_t>(x - 0.5);
+}
+
+struct PolyphaseSincTables {
+    alignas(64) std::array<std::array<int16_t, 4>, 256> taps{};
+    alignas(64) std::array<int64_t, 256>                quad64{};
+};
+
+constexpr PolyphaseSincTables make_polyphase_sinc_tables() noexcept {
+    // 4-tap Kaiser window (beta = 2.0, half-width = 2.0 samples) centered on tap 1 + f
+    // to match PS2 Gaussian phase alignment and exact 0x7F80 DC unity gain (0.000 dB match
+    // with kPs2GaussTable, giving ample headroom so raw[1]/sum > 1.0 near f=0 never overflows int16_t).
+    constexpr double  kBeta   = 2.0;
+    constexpr double  kInvI0B = 1.0 / constexpr_bessel_i0(kBeta);
+    constexpr int32_t kTapSum = 0x7F80; // 32640: exact match to kPs2GaussTable quartet sum, zero int16 overflow
+
+    PolyphaseSincTables tbl{};
+    for (std::size_t idx = 0u; idx < 256u; ++idx) {
+        const double f = static_cast<double>(idx) / 256.0;
+        const double d[4] = {-(1.0 + f), -f, 1.0 - f, 2.0 - f};
+
+        double raw[4]{};
+        double sum = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const double u = d[k] * 0.5; // normalized to [-1, 1] over 4-tap support
+            const double u2 = u * u;
+            const double win = (u2 < 1.0)
+                                   ? (constexpr_bessel_i0(kBeta * constexpr_sqrt(1.0 - u2)) * kInvI0B)
+                                   : 0.0;
+            raw[k] = constexpr_sinc(d[k]) * win;
+            sum += raw[k];
+        }
+
+        int32_t q[4]{};
+        int32_t qsum = 0;
+        int     dom  = 1;
+        double  dom_abs = -1.0;
+        for (int k = 0; k < 4; ++k) {
+            const double norm = raw[k] / sum;
+            q[k] = constexpr_round_i32(norm * static_cast<double>(kTapSum));
+            if (q[k] > 32767)  q[k] = 32767;
+            if (q[k] < -32768) q[k] = -32768;
+            qsum += q[k];
+            if (constexpr_abs(raw[k]) > dom_abs) {
+                dom_abs = constexpr_abs(raw[k]);
+                dom     = k;
+            }
+        }
+
+        int32_t residual = kTapSum - qsum;
+        if (residual != 0) {
+            const int32_t cand = q[dom] + residual;
+            if (cand <= 32767 && cand >= -32768) {
+                q[dom] = cand;
+            } else {
+                const int alt = (dom == 1) ? 2 : 1;
+                const int32_t take = (cand > 32767) ? (32767 - q[dom]) : (-32768 - q[dom]);
+                q[dom] += take;
+                q[alt] += (residual - take);
+            }
+        }
+
+        for (int k = 0; k < 4; ++k) {
+            tbl.taps[idx][static_cast<std::size_t>(k)] = static_cast<int16_t>(q[k]);
+        }
+        const uint64_t g0 = static_cast<uint16_t>(tbl.taps[idx][0]);
+        const uint64_t g1 = static_cast<uint16_t>(tbl.taps[idx][1]);
+        const uint64_t g2 = static_cast<uint16_t>(tbl.taps[idx][2]);
+        const uint64_t g3 = static_cast<uint16_t>(tbl.taps[idx][3]);
+        tbl.quad64[idx] = static_cast<int64_t>(g0 | (g1 << 16u) | (g2 << 32u) | (g3 << 48u));
+    }
+    return tbl;
+}
+
+inline constexpr PolyphaseSincTables kPolyphaseSinc = make_polyphase_sinc_tables();
+
+constexpr bool verify_polyphase_sinc_table() noexcept {
+    for (std::size_t i = 0u; i < 256u; ++i) {
+        const auto& t = kPolyphaseSinc.taps[i];
+        const int32_t s = static_cast<int32_t>(t[0]) + static_cast<int32_t>(t[1]) +
+                          static_cast<int32_t>(t[2]) + static_cast<int32_t>(t[3]);
+        if (s != 0x7F80) return false;
+    }
+    return kPolyphaseSinc.taps[0][0] == 0 && kPolyphaseSinc.taps[0][1] == 0x7F80 &&
+           kPolyphaseSinc.taps[0][2] == 0 && kPolyphaseSinc.taps[0][3] == 0;
+}
+static_assert(verify_polyphase_sinc_table(), "Polyphase sinc Q15 taps must sum exactly to 0x7F80 without int16 overflow");
+
 [[nodiscard]] inline int64_t load_i64_unaligned(const void* p) noexcept {
     int64_t v = 0;
     std::memcpy(&v, p, sizeof(v));
@@ -155,7 +297,28 @@ void Spu2Avx2::reset() noexcept {
     bus_gain_    = {1.0f, 1.0f, 1.0f, 1.0f};
     bus_samples_ = {0u, 0u, 0u, 0u};
 
+    // Reset binaural crossfeed filter/delay state cleanly (preserve user-configured mode & enable flags)
+    crossfeed_lpf_l_     = 0.0f;
+    crossfeed_lpf_r_     = 0.0f;
+    crossfeed_delay_idx_ = 0u;
+    crossfeed_delay_l_.fill(0.0f);
+    crossfeed_delay_r_.fill(0.0f);
+
     clear_qa_tap();
+}
+
+void Spu2Avx2::set_binaural_crossfeed(bool enabled, float strength) noexcept {
+    crossfeed_enabled_ = enabled;
+    if (std::isfinite(strength)) {
+        crossfeed_strength_ = std::clamp(strength, 0.0f, 0.65f);
+    }
+    if (!enabled) {
+        crossfeed_lpf_l_     = 0.0f;
+        crossfeed_lpf_r_     = 0.0f;
+        crossfeed_delay_idx_ = 0u;
+        crossfeed_delay_l_.fill(0.0f);
+        crossfeed_delay_r_.fill(0.0f);
+    }
 }
 
 void Spu2Avx2::set_voice_bus(uint32_t core, uint32_t voice, Spu2AudioBus bus) noexcept {
@@ -330,6 +493,74 @@ void Spu2Avx2::interpolate_gaussian_avx2_8(const int16_t*  sm3,
 #else
     for (std::size_t k = 0u; k < 8u; ++k) {
         out8[k] = interpolate_gaussian_scalar(sm3[k], sm2[k], sm1[k], s0[k], phase_12bit[k]);
+    }
+#endif
+}
+
+// ============================================================================
+// Hi-Fi Studio 256-Phase x 4-Tap Kaiser-Windowed Polyphase Sinc (Bit-Exact Scalar == AVX2)
+// ============================================================================
+int16_t Spu2Avx2::interpolate_polyphase_sinc_scalar(int16_t  sm3,
+                                                    int16_t  sm2,
+                                                    int16_t  sm1,
+                                                    int16_t  s0,
+                                                    uint32_t phase_12bit) noexcept {
+    const uint32_t idx = (phase_12bit >> 4u) & 0xFFu;
+    const auto&    t   = kPolyphaseSinc.taps[idx];
+    const int32_t  sum =
+        static_cast<int32_t>(t[0]) * static_cast<int32_t>(sm3) +
+        static_cast<int32_t>(t[1]) * static_cast<int32_t>(sm2) +
+        static_cast<int32_t>(t[2]) * static_cast<int32_t>(sm1) +
+        static_cast<int32_t>(t[3]) * static_cast<int32_t>(s0);
+    return clamp_i16(sum >> 15);
+}
+
+void Spu2Avx2::interpolate_polyphase_sinc_avx2_8(const int16_t*  sm3,
+                                                 const int16_t*  sm2,
+                                                 const int16_t*  sm1,
+                                                 const int16_t*  s0,
+                                                 const uint32_t* phase_12bit,
+                                                 int16_t*        out8) noexcept {
+#if defined(__AVX2__)
+    const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm3));
+    const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm2));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm1));
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0));
+
+    const __m128i t01_lo = _mm_unpacklo_epi16(v3, v2);
+    const __m128i t01_hi = _mm_unpackhi_epi16(v3, v2);
+    const __m128i t23_lo = _mm_unpacklo_epi16(v1, v0);
+    const __m128i t23_hi = _mm_unpackhi_epi16(v1, v0);
+
+    const __m128i q01 = _mm_unpacklo_epi32(t01_lo, t23_lo);
+    const __m128i q23 = _mm_unpackhi_epi32(t01_lo, t23_lo);
+    const __m128i q45 = _mm_unpacklo_epi32(t01_hi, t23_hi);
+    const __m128i q67 = _mm_unpackhi_epi32(t01_hi, t23_hi);
+
+    const __m256i vs_lo = _mm256_set_m128i(q23, q01);
+    const __m256i vs_hi = _mm256_set_m128i(q67, q45);
+
+    const int64_t* const sq = kPolyphaseSinc.quad64.data();
+    const __m256i vg_lo = _mm256_set_epi64x(
+        sq[(phase_12bit[3] >> 4u) & 0xFFu],
+        sq[(phase_12bit[2] >> 4u) & 0xFFu],
+        sq[(phase_12bit[1] >> 4u) & 0xFFu],
+        sq[(phase_12bit[0] >> 4u) & 0xFFu]);
+    const __m256i vg_hi = _mm256_set_epi64x(
+        sq[(phase_12bit[7] >> 4u) & 0xFFu],
+        sq[(phase_12bit[6] >> 4u) & 0xFFu],
+        sq[(phase_12bit[5] >> 4u) & 0xFFu],
+        sq[(phase_12bit[4] >> 4u) & 0xFFu]);
+
+    const __m256i m_lo   = _mm256_madd_epi16(vs_lo, vg_lo);
+    const __m256i m_hi   = _mm256_madd_epi16(vs_hi, vg_hi);
+    const __m256i sum8   = _mm256_permute4x64_epi64(_mm256_hadd_epi32(m_lo, m_hi), 0xD8);
+    const __m256i res32  = _mm256_srai_epi32(sum8, 15);
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(res32, res32), 0xD8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out8), _mm256_castsi256_si128(packed));
+#else
+    for (std::size_t k = 0u; k < 8u; ++k) {
+        out8[k] = interpolate_polyphase_sinc_scalar(sm3[k], sm2[k], sm1[k], s0[k], phase_12bit[k]);
     }
 #endif
 }
@@ -883,11 +1114,16 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
     alignas(32) int16_t noise_buf[kChunk];
 
 #if defined(__AVX2__)
-    const __m256 v_inv32k = _mm256_set1_ps(1.0f / 32768.0f);
-    const __m256 v_min16f = _mm256_set1_ps(-32768.0f);
-    const __m256 v_max16f = _mm256_set1_ps(32767.0f);
-    const int64_t* const gq = kPs2GaussQuad64.data();
+    const __m256  v_inv32k = _mm256_set1_ps(1.0f / 32768.0f);
+    const __m256  v_min16f = _mm256_set1_ps(-32768.0f);
+    const __m256  v_max16f = _mm256_set1_ps(32767.0f);
+    const __m256i v_min16i = _mm256_set1_epi32(-32768);
+    const __m256i v_max16i = _mm256_set1_epi32(32767);
+    const int64_t* const gq = (interp_mode_ == Spu2InterpMode::HiFiPolyphaseSinc)
+                                  ? kPolyphaseSinc.quad64.data()
+                                  : kPs2GaussQuad64.data();
 #endif
+    const bool use_hifi_sinc = (interp_mode_ == Spu2InterpMode::HiFiPolyphaseSinc);
 
     std::size_t frame_off = 0u;
     const float master_bus_gain = bus_gain_[static_cast<std::size_t>(Spu2AudioBus::Master)];
@@ -1015,7 +1251,7 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
                                 const __m256i m_lo = _mm256_madd_epi16(vs_lo, vg_lo);
                                 const __m256i m_hi = _mm256_madd_epi16(vs_hi, vg_hi);
                                 const __m256i gsum = _mm256_permute4x64_epi64(_mm256_hadd_epi32(m_lo, m_hi), 0xD8);
-                                const __m256i g16  = _mm256_srai_epi32(gsum, 15);
+                                const __m256i g16  = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(gsum, 15), v_min16i), v_max16i);
 
                                 __m256i venv{};
                                 if (adsr_is_steady_for_8(v)) {
@@ -1073,9 +1309,13 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
                             raw_sample = noise_buf[t];
                         } else {
                             const uint32_t cur = voices_.sample_cursor[v];
-                            raw_sample = interpolate_gaussian_scalar(
-                                win[cur + 0u], win[cur + 1u], win[cur + 2u], win[cur + 3u],
-                                voices_.phase_fp[v]);
+                            raw_sample = use_hifi_sinc
+                                             ? interpolate_polyphase_sinc_scalar(
+                                                   win[cur + 0u], win[cur + 1u], win[cur + 2u], win[cur + 3u],
+                                                   voices_.phase_fp[v])
+                                             : interpolate_gaussian_scalar(
+                                                   win[cur + 0u], win[cur + 1u], win[cur + 2u], win[cur + 3u],
+                                                   voices_.phase_fp[v]);
                         }
 
                         step_voice_adsr(c_idx, v);
@@ -1185,6 +1425,29 @@ void Spu2Avx2::mix_stereo_frames(std::size_t num_frames,
                     out_l[t] += dry_l[t] * mvl;
                     out_r[t] += dry_r[t] * mvr;
                 }
+            }
+        }
+
+        // Optional Energy-Preserving Headphone Binaural Crossfeed (~250 us ITD + ~700 Hz LPF)
+        if (crossfeed_enabled_ && crossfeed_strength_ > 1e-5f) {
+            constexpr float kLpfAlpha = 0.0875567f; // 1 - exp(-2 * pi * 700 / 48000)
+            const float s             = crossfeed_strength_;
+            const float g_direct      = 1.0f / std::sqrt(1.0f + s * s);
+            const float g_cross       = s * g_direct;
+            for (std::size_t t = 0u; t < n; ++t) {
+                const float in_l  = out_l[t];
+                const float in_r  = out_r[t];
+                const float del_l = crossfeed_delay_l_[crossfeed_delay_idx_];
+                const float del_r = crossfeed_delay_r_[crossfeed_delay_idx_];
+                crossfeed_delay_l_[crossfeed_delay_idx_] = in_l;
+                crossfeed_delay_r_[crossfeed_delay_idx_] = in_r;
+                crossfeed_delay_idx_ = (crossfeed_delay_idx_ + 1u) % static_cast<uint32_t>(kCrossfeedDelaySamples);
+
+                crossfeed_lpf_l_ += kLpfAlpha * (del_l - crossfeed_lpf_l_);
+                crossfeed_lpf_r_ += kLpfAlpha * (del_r - crossfeed_lpf_r_);
+
+                out_l[t] = in_l * g_direct + crossfeed_lpf_r_ * g_cross;
+                out_r[t] = in_r * g_direct + crossfeed_lpf_l_ * g_cross;
             }
         }
 
@@ -2386,6 +2649,11 @@ bool Spu2Avx2::deserialize_state(const uint8_t* data, std::size_t size) {
     input_bus_        = staged_ibus;
     bus_gain_         = staged_bgain;
     bus_samples_      = staged_bsamp;
+    crossfeed_lpf_l_     = 0.0f;
+    crossfeed_lpf_r_     = 0.0f;
+    crossfeed_delay_idx_ = 0u;
+    crossfeed_delay_l_.fill(0.0f);
+    crossfeed_delay_r_.fill(0.0f);
     return true;
 }
 

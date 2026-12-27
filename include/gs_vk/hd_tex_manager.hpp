@@ -41,6 +41,13 @@ struct HdTexEntry {
     HdAlphaMode alpha_mode = HdAlphaMode::Ps2_128;
     uint64_t    file_xxh3  = 0u;
     std::string rel_path{};
+    std::string normal_rel_path{}; // Optional sibling <stem>_n.dds or <stem>_n.png
+    HdTexFormat normal_format = HdTexFormat::Unknown;
+    std::string orm_rel_path{};    // Optional sibling <stem>_orm.dds or <stem>_orm.png
+    HdTexFormat orm_format    = HdTexFormat::Unknown;
+
+    [[nodiscard]] bool has_normal_map() const noexcept { return !normal_rel_path.empty(); }
+    [[nodiscard]] bool has_orm_map() const noexcept { return !orm_rel_path.empty(); }
 };
 
 struct HdWidescreenEntry {
@@ -118,6 +125,37 @@ void compute_rgba8_alpha_range(
     HdAlphaMode alpha_mode,
     uint8_t& out_min_ps2, uint8_t& out_max_ps2) noexcept;
 
+// Zero-dependency PNG RGBA8 encoder (using engine RFC 1950 zlib + IEEE CRC-32)
+[[nodiscard]] bool encode_png_rgba8(
+    const uint8_t* rgba8, uint32_t width, uint32_t height,
+    std::vector<uint8_t>& out_png, std::string* out_err = nullptr);
+
+// SIMD/CPU Mode-6 BC7 4x4 block encoder (full 7-bit RGBA endpoints + p-bits + 4-bit indices)
+void encode_bc7_block_mode6_rgba8(
+    const uint8_t rgba_4x4[64], uint8_t out_block[16]) noexcept;
+
+// Box-filtered mipmap generator + DX10 BC7_UNORM DDS writer
+[[nodiscard]] bool bake_rgba8_to_bc7_dds(
+    const uint8_t* rgba8, uint32_t width, uint32_t height,
+    bool generate_mipmaps,
+    std::vector<uint8_t>& out_dds, std::string* out_err = nullptr);
+
+struct HdPackBakeStats {
+    uint32_t textures_baked     = 0u;
+    uint32_t textures_copied    = 0u;
+    uint32_t companions_baked   = 0u;
+    uint32_t widescreen_baked   = 0u;
+    uint64_t total_output_bytes = 0u;
+};
+
+// Converts PNG assets in an HD texture pack into mipmapped BC7 .dds files and emits
+// updated pack.toml + textures.tsv (+ optional widescreen.tsv) with verified XXH3-64 hashes.
+[[nodiscard]] bool bake_hd_pack_directory(
+    const std::string& src_pack_dir,
+    const std::string& dst_pack_dir,
+    HdPackBakeStats*   out_stats = nullptr,
+    std::string*       out_err   = nullptr);
+
 // Parsed immutable HD texture pack (pack.toml + textures.tsv + optional widescreen.tsv)
 class HdTexturePack {
     std::filesystem::path                        root_dir_{};
@@ -141,6 +179,8 @@ public:
     [[nodiscard]] std::size_t                  widescreen_count() const noexcept { return widescreen_.size(); }
     [[nodiscard]] const HdTexEntry*            find_texture(uint64_t canonical_key) const noexcept;
     [[nodiscard]] const HdWidescreenEntry*     find_widescreen(uint64_t scene_key) const noexcept;
+    [[nodiscard]] const std::unordered_map<uint64_t, HdTexEntry>&        textures() const noexcept { return textures_; }
+    [[nodiscard]] const std::unordered_map<uint64_t, HdWidescreenEntry>& widescreen() const noexcept { return widescreen_; }
 };
 
 #if PS2_HAS_VULKAN_HEADERS
@@ -160,6 +200,8 @@ struct HdResidentTexture {
     uint32_t       height          = 0u;
     uint32_t       mip_count       = 1u;
     uint32_t       slot            = VkBindlessTable::kInvalidSlot;
+    uint32_t       normal_slot     = VkBindlessTable::kInvalidSlot;
+    uint32_t       orm_slot        = VkBindlessTable::kInvalidSlot;
     HdAlphaMode    alpha_mode      = HdAlphaMode::Ps2_128;
     uint8_t        min_ps2_alpha   = 0u;
     uint8_t        max_ps2_alpha   = 128u;
@@ -167,13 +209,32 @@ struct HdResidentTexture {
     VkImage        image           = VK_NULL_HANDLE;
     VkDeviceMemory memory          = VK_NULL_HANDLE;
     VkImageView    view            = VK_NULL_HANDLE;
+    VkImage        normal_image    = VK_NULL_HANDLE;
+    VkDeviceMemory normal_memory   = VK_NULL_HANDLE;
+    VkImageView    normal_view     = VK_NULL_HANDLE;
+    VkImage        orm_image       = VK_NULL_HANDLE;
+    VkDeviceMemory orm_memory      = VK_NULL_HANDLE;
+    VkImageView    orm_view        = VK_NULL_HANDLE;
     std::size_t    vram_bytes      = 0u;
     uint64_t       last_used_frame = 0u;
+
+    [[nodiscard]] bool has_normal_map() const noexcept { return normal_slot != VkBindlessTable::kInvalidSlot; }
+    [[nodiscard]] bool has_orm_map() const noexcept { return orm_slot != VkBindlessTable::kInvalidSlot; }
 };
 
 // Lock-free async streaming HD texture manager integrated with VkGsRenderer & VkBindlessTable
 class HdTexManager {
 public:
+    struct DecodedCompanionSurface {
+        uint32_t                     width      = 0u;
+        uint32_t                     height     = 0u;
+        uint32_t                     mip_count  = 1u;
+        bool                         is_bc7_gpu = false;
+        bool                         valid      = false;
+        std::vector<DecodedMipLevel> mips{};
+        std::vector<uint8_t>         bytes{};
+    };
+
     struct DecodedUploadPayload {
         uint64_t                     canonical_key = 0u;
         uint32_t                     width         = 0u;
@@ -186,6 +247,8 @@ public:
         bool                         ok            = false;
         std::vector<DecodedMipLevel> mips{};
         std::vector<uint8_t>         bytes{};
+        DecodedCompanionSurface      normal{};
+        DecodedCompanionSurface      orm{};
     };
 
 private:

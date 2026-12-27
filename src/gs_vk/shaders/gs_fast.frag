@@ -179,9 +179,10 @@ void main() {
         const uint sel_a = st.alpha_reg & 3u;
         const uint sel_b = (st.alpha_reg >> 2) & 3u;
         const uint sel_c = (st.alpha_reg >> 4) & 3u;
+        const uint sel_d = (st.alpha_reg >> 6) & 3u;
         const int  C     = (sel_c == 0u) ? Cs.a : int((st.alpha_reg >> 8) & 0xFFu);
-        if (sel_a == 0u && sel_b == 1u) {
-            // (Cs - Cd) * (C / 128) + Cd com C <= 0x80 via SRC1_COLOR / ONE_MINUS_SRC1_COLOR.
+        if (sel_a == 0u && sel_b == 1u && sel_d == 1u) {
+            // Alpha: ((Cs - Cd) * C >> 7) + Cd com C <= 0x80 via SRC1_COLOR / ONE_MINUS_SRC1_COLOR.
             // O ROP UNORM8 quantiza out_color/out_blend em 8 bits e usa round() vs >> 7 (floor) do GS.
             // Emite fb_u8 exato e limita k*fb_u8 <= 127 (C in 1..63) para manter Cs==Cd exato cortando vies +0.5 LSB.
             const int fb_u8 = (C * 255 + 64) >> 7;
@@ -191,11 +192,21 @@ void main() {
                 const int k = min((128 - q + C) / (C * 2), 127 / max(fb_u8, 1));
                 out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
             }
-        } else if (sel_a == 0u) {
-            // Aditivo (Cs - 0) * C >> 7 + Cd: pre-multiplica p/ suportar C > 0x80 exato em UNORM
+        } else if (sel_a == 1u && sel_b == 0u && sel_d == 0u) {
+            // RevAlpha: ((Cd - Cs) * C >> 7) + Cs = Cs * (1 - f) + Cd * f, C <= 0x80 via ONE_MINUS_SRC1_COLOR / SRC1_COLOR
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+        } else if (sel_a == 2u && sel_b == 1u && sel_d == 1u) {
+            // DstAttenuate: ((0 - Cd) * C >> 7) + Cd = Cd * (1 - f), C <= 0x80 via ZERO / ONE_MINUS_SRC1_COLOR
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+            out_rgb_f = vec3(0.0);
+        } else if (sel_a == 0u && sel_b == 2u) {
+            // Aditivo (D=1): ((Cs - 0) * C >> 7) + Cd; SrcModulate (D=2): ((Cs - 0) * C >> 7) + 0
+            // Pre-multiplica p/ suportar >> 7 exato e C > 0x80 em UNORM sob COLCLAMP
             out_rgb_f = vec3(min((Cs.rgb * C) >> 7, ivec3(255)));
         } else {
-            // Subtrativo ((0 - Cs) * C >> 7) + Cd: (-x)>>7 == -((x+127)>>7)
+            // Subtrativo (A=2, B=0, D=1): ((0 - Cs) * C >> 7) + Cd: (-x)>>7 == -((x+127)>>7)
             out_rgb_f = vec3(min((Cs.rgb * C + 127) >> 7, ivec3(255)));
         }
     }

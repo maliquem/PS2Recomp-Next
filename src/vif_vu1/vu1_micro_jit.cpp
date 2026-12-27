@@ -813,9 +813,23 @@ vu1_exit:
 
 struct Vu1MicroJit::Impl {
     static constexpr std::size_t kMaxCachedPrograms = 256u;
+    static constexpr std::size_t kGenSlotCount      = 32u;
+
+    struct GenMemoSlot {
+        uint64_t               gen         = 0u;
+        uint16_t               entry       = 0u;
+        std::size_t            window      = 0u;
+        const Vu1KernelEntry*  aot         = nullptr;
+        const CompiledProgram* jit_program = nullptr;
+    };
 
     std::unordered_map<CacheKey, CompiledProgram, CacheKeyHash> cache{};
-    std::unique_ptr<VU1Context> vu0_scratch{};
+    std::array<GenMemoSlot, kGenSlotCount>                      gen_slots_{};
+    std::unique_ptr<VU1Context>                                 vu0_scratch{};
+
+    void clear_gen_slots() noexcept {
+        gen_slots_.fill(GenMemoSlot{});
+    }
 };
 
 Vu1MicroJit::Vu1MicroJit() : impl_(std::make_unique<Impl>()) {}
@@ -826,6 +840,7 @@ Vu1MicroJit& Vu1MicroJit::operator=(Vu1MicroJit&&) noexcept = default;
 void Vu1MicroJit::clear_cache() noexcept {
     if (impl_) {
         impl_->cache.clear();
+        impl_->clear_gen_slots();
     }
 }
 
@@ -871,11 +886,79 @@ bool Vu1MicroJit::execute_or_compile(VU1Context& ctx,
     try {
         if (impl_->cache.size() >= Impl::kMaxCachedPrograms) {
             impl_->cache.clear();
+            impl_->clear_gen_slots();
         }
         CompiledProgram compiled = compile_vu1_program(micro_mem, entry, hash);
         ++jit_compiles_;
         auto [inserted_it, ok] = impl_->cache.emplace(key, std::move(compiled));
         (void)ok;
+        return execute_compiled_program(inserted_it->second, ctx, max_steps);
+    } catch (...) {
+        ctx.abnormal_exit = true;
+        return false;
+    }
+}
+
+bool Vu1MicroJit::execute_or_compile_with_generation(VU1Context& ctx,
+                                                     const uint64_t* micro_mem,
+                                                     uint16_t entry_pc_qword,
+                                                     uint64_t micro_mem_gen,
+                                                     std::size_t code_qwords,
+                                                     uint32_t max_steps) noexcept
+{
+    if (micro_mem == nullptr || !impl_) {
+        ctx.abnormal_exit = true;
+        return false;
+    }
+    if (micro_mem_gen == 0u) {
+        return execute_or_compile(ctx, micro_mem, entry_pc_qword, code_qwords, max_steps);
+    }
+
+    const uint16_t    entry  = static_cast<uint16_t>(entry_pc_qword & 0x7FFu);
+    const std::size_t window = (code_qwords == 0u || code_qwords > 2048u) ? 2048u : code_qwords;
+    Impl::GenMemoSlot& slot  = impl_->gen_slots_[entry & (Impl::kGenSlotCount - 1u)];
+
+    // O(1) 1-cycle generation hit: skips 16 KiB micro_mem hashing completely!
+    if (slot.gen == micro_mem_gen && slot.entry == entry && slot.window == window) {
+        if (slot.aot != nullptr && slot.aot->fn != nullptr) {
+            ++aot_hits_;
+            slot.aot->fn(ctx);
+            return !ctx.abnormal_exit;
+        }
+        if (slot.jit_program != nullptr) {
+            ++jit_cache_hits_;
+            return execute_compiled_program(*slot.jit_program, ctx, max_steps);
+        }
+    }
+
+    const uint64_t hash = Vu1AotRegistry::hash_micro_program(micro_mem, entry, window);
+
+    if (const Vu1KernelEntry* aot = Vu1AotRegistry::instance().find(hash, entry);
+        aot != nullptr && aot->fn != nullptr)
+    {
+        slot = Impl::GenMemoSlot{micro_mem_gen, entry, window, aot, nullptr};
+        ++aot_hits_;
+        aot->fn(ctx);
+        return !ctx.abnormal_exit;
+    }
+
+    const CacheKey key{hash, entry};
+    if (auto it = impl_->cache.find(key); it != impl_->cache.end()) {
+        slot = Impl::GenMemoSlot{micro_mem_gen, entry, window, nullptr, &it->second};
+        ++jit_cache_hits_;
+        return execute_compiled_program(it->second, ctx, max_steps);
+    }
+
+    try {
+        if (impl_->cache.size() >= Impl::kMaxCachedPrograms) {
+            impl_->cache.clear();
+            impl_->clear_gen_slots();
+        }
+        CompiledProgram compiled = compile_vu1_program(micro_mem, entry, hash);
+        ++jit_compiles_;
+        auto [inserted_it, ok] = impl_->cache.emplace(key, std::move(compiled));
+        (void)ok;
+        slot = Impl::GenMemoSlot{micro_mem_gen, entry, window, nullptr, &inserted_it->second};
         return execute_compiled_program(inserted_it->second, ctx, max_steps);
     } catch (...) {
         ctx.abnormal_exit = true;

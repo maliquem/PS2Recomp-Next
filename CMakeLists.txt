@@ -151,6 +151,8 @@ set(PS2_CANONICAL_SHADERS
     "src/gs_vk/shaders/gs_smooth_motion_interp.comp"
     "src/gs_vk/shaders/gs_postfx_gtao_ssgi.comp"
     "src/gs_vk/shaders/gs_postfx_fog_pcss.comp"
+    "src/gs_vk/shaders/gs_postfx_ssr.comp"
+    "src/gs_vk/shaders/gs_postfx_auto_exposure.comp"
     "src/gs_vk/shaders/gs_postfx_bloom_down.comp"
     "src/gs_vk/shaders/gs_postfx_bloom_up.comp"
     "src/gs_vk/shaders/gs_postfx_dlaa_compose.comp"
@@ -200,6 +202,7 @@ set(PS2_CANONICAL_CORE_SOURCES
     "src/ee/ee_kernel.cpp"
     "src/ee/savestate.cpp"
     "src/vif_vu1/vif1_unpack_avx2.cpp"
+    "src/vif_vu1/vu1_scene_probe.cpp"
     "src/vif_vu1/xgkick_parser.cpp"
     "src/vif_vu1/vu1_micro_jit.cpp"
     "src/gif/gif_arbitrator.cpp"
@@ -425,6 +428,14 @@ if(BUILD_TESTING AND PS2_BUILD_TESTS)
             PS2_HOST_EXE="$<TARGET_FILE:ps2_next_host>"
         )
         add_dependencies(ps2_nextgen_postfx_tests ps2_next_host)
+    endif()
+    ps2_register_test_suite(ps2_phase9a_perf_splitrate_tests "ps2_phase9a_perf_splitrate_tests.cpp" "Phase9A;VU1Gen;SmoothMotion;SplitRateCamera;FastRop2DFade;PSMZ32;AsyncFrameGraph")
+    ps2_register_test_suite(ps2_phase9b_visual_audio_bc7_tests "ps2_phase9b_visual_audio_bc7_tests.cpp" "Phase9B;Vu1SceneProbe;SSR;AutoExposure;BC7Baker;PbrCompanion;Spu2HiFi;Binaural;PssDeblock")
+    if(TARGET ps2_phase9b_visual_audio_bc7_tests AND TARGET ps2_next_host)
+        target_compile_definitions(ps2_phase9b_visual_audio_bc7_tests PRIVATE
+            PS2_HOST_EXE="$<TARGET_FILE:ps2_next_host>"
+        )
+        add_dependencies(ps2_phase9b_visual_audio_bc7_tests ps2_next_host)
     endif()
 endif()
 

@@ -68,6 +68,7 @@ struct Vif1StreamCallbacks {
     void (*on_direct)(void* user, const uint8_t* gif_data, uint32_t byte_len, bool is_hl) = nullptr;
     void (*on_mskpath3)(void* user, bool masked) = nullptr;
     void (*on_flush)(void* user, uint8_t flush_cmd) = nullptr;
+    void (*on_unpack)(void* user, uint32_t vifcode, uint16_t dst_addr, uint32_t num_qw, const __m128i* vu_mem_qwords) = nullptr;
 };
 
 // Decodifica e executa um bloco de VIFcodes (proveniente do DMAC Walker)

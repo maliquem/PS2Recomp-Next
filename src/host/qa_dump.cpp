@@ -658,6 +658,21 @@ bool parse_host_cli(int                argc,
             out_opts.hd_pack_dir = val;
             continue;
         }
+        if (match_value_opt(argc, argv, i, "--dump-textures", val, opt_err)) {
+            if (!opt_err.empty()) { out_error = opt_err; return false; }
+            out_opts.dump_textures_dir = val;
+            continue;
+        }
+        if (std::strcmp(arg, "--bake-hd-pack") == 0) {
+            if (i + 2 >= argc || argv[i + 1] == nullptr || argv[i + 2] == nullptr ||
+                argv[i + 1][0] == '\0' || argv[i + 2][0] == '\0') {
+                out_error = "Missing <src_dir> <dst_dir> for --bake-hd-pack";
+                return false;
+            }
+            out_opts.bake_hd_pack_src = argv[++i];
+            out_opts.bake_hd_pack_dst = argv[++i];
+            continue;
+        }
         if (match_value_opt(argc, argv, i, "--pss", val, opt_err)) {
             if (!opt_err.empty()) { out_error = opt_err; return false; }
             out_opts.pss_path = val;

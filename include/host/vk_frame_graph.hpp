@@ -62,9 +62,13 @@ public:
     [[nodiscard]] bool resize(uint32_t new_scene_w, uint32_t new_scene_h);
 
     void reset_history() noexcept {
-        has_prev_scene_ = false;
-        has_giao_hist_  = false;
-        has_dlaa_hist_  = false;
+        has_prev_scene_             = false;
+        has_curr_scene_             = false;
+        pending_prev_scene_promote_ = false;
+        last_mv_valid_              = false;
+        has_giao_hist_              = false;
+        has_dlaa_hist_              = false;
+        has_ae_hist_                = false;
     }
 
     void set_runtime_options(HdrOutputMode    hdr_mode,
@@ -76,6 +80,11 @@ public:
 
     void set_postfx_config(const PostFxConfig& postfx) noexcept;
     [[nodiscard]] const PostFxConfig& postfx_config() const noexcept { return cfg_.postfx; }
+
+    // Overrides the effective scene directional light (e.g. from Vu1SceneProbe) without mutating
+    // user-saved PostFxConfig::light_dir or resetting temporal Post-FX histories.
+    void set_dynamic_light_dir(const float dir[3], bool active) noexcept;
+    [[nodiscard]] std::array<float, 3> effective_light_dir() const noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] const VkFrameGraphConfig& config() const noexcept { return cfg_; }
@@ -110,6 +119,11 @@ public:
                                      float         interp_alpha    = 1.0f,
                                      bool          advance_history = true);
 
+    // Lightweight 120-240 Hz VRR sub-frame replay: reuses cached prev_scene_, curr_scene_, ui_src_,
+    // mv_field_, and unwarped t=1.0 GI/PCSS/Fog buffers; runs only interp -> optional Bloom -> spatial DLAA+compose
+    // without touching temporal GI/DLAA history slots or re-reading external VkGsRenderer FrameSlot handles.
+    [[nodiscard]] bool execute_interpolated_subframe(float interp_alpha);
+
     [[nodiscard]] VkImage     final_sdr_image() const noexcept { return final_sdr_.image; }
     [[nodiscard]] VkImage     final_hdr_image() const noexcept { return final_hdr_.image; }
     [[nodiscard]] VkImageView final_sdr_view() const noexcept { return final_sdr_.view; }
@@ -131,6 +145,7 @@ public:
     [[nodiscard]] bool readback_mv_field_rgba16f(std::vector<float>& out_mv_xyzw,
                                                  uint32_t&           out_mv_w,
                                                  uint32_t&           out_mv_h) const;
+    [[nodiscard]] bool readback_auto_exposure(float& out_adapted_luma, float& out_exposure_mult) const;
 
     // Emits scene_raw, scene_postfx, ui_plane, final (+ optional native_1x & depth) to QaDumper
     [[nodiscard]] bool dump_frame_to_qa(QaDumper&      dumper,
@@ -182,8 +197,12 @@ private:
         float    scene_cut_thresh     = 0.35f;
         float    fog_blend            = 1.0f;
         float    depth_mv_shift       = 0.0f;
+        float    ssr_intensity        = 0.45f;
     };
-    static_assert(sizeof(DlaaComposePushConstants) == 84u);
+    static_assert(sizeof(DlaaComposePushConstants) == 88u);
+    static_assert(sizeof(DlaaComposePushConstants) <= 128u);
+
+    static constexpr VkDeviceSize kAutoExposureBufBytes = 16u;
 
     [[nodiscard]] uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const noexcept;
     [[nodiscard]] VkShaderModule load_shader_module(const std::string& path) const noexcept;
@@ -197,6 +216,8 @@ private:
 
     [[nodiscard]] bool create_fallback_images() noexcept;
     void destroy_fallback_images() noexcept;
+    [[nodiscard]] bool create_auto_exposure_buffer() noexcept;
+    void destroy_auto_exposure_buffer() noexcept;
     [[nodiscard]] bool create_pipelines() noexcept;
     [[nodiscard]] bool create_size_dependent_resources(uint32_t w, uint32_t h) noexcept;
     void destroy_size_dependent_resources() noexcept;
@@ -208,7 +229,10 @@ private:
                                         VkImageView gtao_scene_view,
                                         VkImageView depth_in_view,
                                         bool        depth_is_external,
+                                        VkImageView ae_depth_view,
+                                        bool        ae_depth_is_external,
                                         bool        depth_active,
+                                        bool        ssr_active,
                                         bool        bloom_active,
                                         uint32_t    giao_out_idx,
                                         uint32_t    dlaa_read_idx,
@@ -235,15 +259,25 @@ private:
     uint32_t half_h_             = 0u;
     uint32_t giao_hist_idx_      = 0u;
     uint32_t dlaa_hist_idx_      = 0u;
-    bool     has_prev_scene_     = false;
-    bool     has_giao_hist_      = false;
-    bool     has_dlaa_hist_      = false;
-    bool     last_used_smooth_   = false;
-    bool     last_depth_active_  = false;
-    bool     last_bloom_active_  = false;
-    uint32_t last_giao_out_idx_  = 0u;
-    uint32_t last_dlaa_read_idx_ = 0u;
-    uint32_t last_dlaa_write_idx_ = 1u;
+    bool     has_prev_scene_             = false;
+    bool     has_curr_scene_             = false;
+    bool     pending_prev_scene_promote_ = false;
+    bool     last_mv_valid_              = false;
+    bool     has_giao_hist_              = false;
+    bool     has_dlaa_hist_              = false;
+    bool     has_ae_hist_                = false;
+    bool     ae_buf_neutral_             = true;
+    bool     last_used_smooth_           = false;
+    bool     last_depth_active_          = false;
+    bool     last_ssr_active_            = false;
+    bool     last_ae_active_             = false;
+    bool     last_bloom_active_          = false;
+    uint32_t last_giao_out_idx_          = 0u;
+    uint32_t last_dlaa_read_idx_         = 0u;
+    uint32_t last_dlaa_write_idx_        = 1u;
+
+    bool                 has_dynamic_light_dir_ = false;
+    std::array<float, 3> dynamic_light_dir_     = {0.420956f, 0.821867f, 0.390888f};
 
     mutable bool                     has_executed_frame_    = false;
     mutable bool                     last_sdr_valid_        = false;
@@ -254,12 +288,16 @@ private:
     // Cached dynamic descriptor bindings to skip redundant vkUpdateDescriptorSets calls
     VkImageView bound_gtao_scene_view_    = VK_NULL_HANDLE;
     VkImageView bound_gtao_depth_view_    = VK_NULL_HANDLE;
+    VkImageView bound_ssr_scene_view_     = VK_NULL_HANDLE;
+    VkImageView bound_ae_scene_view_      = VK_NULL_HANDLE;
+    VkImageView bound_ae_depth_view_      = VK_NULL_HANDLE;
     VkImageView bound_bloom0_scene_view_  = VK_NULL_HANDLE;
     VkImageView bound_compose_scene_view_ = VK_NULL_HANDLE;
     VkImageView bound_compose_ui_view_    = VK_NULL_HANDLE;
     VkImageView bound_compose_giao_view_  = VK_NULL_HANDLE;
     VkImageView bound_compose_pcss_view_  = VK_NULL_HANDLE;
     VkImageView bound_compose_fog_view_   = VK_NULL_HANDLE;
+    VkImageView bound_compose_ssr_view_   = VK_NULL_HANDLE;
     VkImageView bound_compose_bloom_view_ = VK_NULL_HANDLE;
     VkImageView bound_compose_h_in_view_  = VK_NULL_HANDLE;
     VkImageView bound_compose_h_out_view_ = VK_NULL_HANDLE;
@@ -270,46 +308,59 @@ private:
     VkSampler       linear_sampler_  = VK_NULL_HANDLE;
     VkSampler       nearest_sampler_ = VK_NULL_HANDLE;
 
-    VkDescriptorSetLayout me_set_layout_           = VK_NULL_HANDLE;
-    VkDescriptorSetLayout interp_set_layout_       = VK_NULL_HANDLE;
-    VkDescriptorSetLayout gtao_ssgi_set_layout_    = VK_NULL_HANDLE;
-    VkDescriptorSetLayout fog_pcss_set_layout_     = VK_NULL_HANDLE;
-    VkDescriptorSetLayout bloom_down_set_layout_   = VK_NULL_HANDLE;
-    VkDescriptorSetLayout bloom_up_set_layout_     = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dlaa_compose_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout me_set_layout_            = VK_NULL_HANDLE;
+    VkDescriptorSetLayout interp_set_layout_        = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gtao_ssgi_set_layout_     = VK_NULL_HANDLE;
+    VkDescriptorSetLayout fog_pcss_set_layout_      = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ssr_set_layout_           = VK_NULL_HANDLE;
+    VkDescriptorSetLayout auto_exposure_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bloom_down_set_layout_    = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bloom_up_set_layout_      = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dlaa_compose_set_layout_  = VK_NULL_HANDLE;
 
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 
-    VkDescriptorSet                        me_set_           = VK_NULL_HANDLE;
-    VkDescriptorSet                        interp_set_       = VK_NULL_HANDLE;
-    VkDescriptorSet                        gtao_ssgi_set_    = VK_NULL_HANDLE;
+    VkDescriptorSet                        me_set_            = VK_NULL_HANDLE;
+    VkDescriptorSet                        interp_set_        = VK_NULL_HANDLE;
+    VkDescriptorSet                        gtao_ssgi_set_     = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2u>        fog_pcss_sets_{};
+    VkDescriptorSet                        ssr_set_           = VK_NULL_HANDLE;
+    VkDescriptorSet                        auto_exposure_set_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, kBloomMipCount>      bloom_down_sets_{};
     std::array<VkDescriptorSet, kBloomMipCount - 1u> bloom_up_sets_{};
-    VkDescriptorSet                        dlaa_compose_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet                        dlaa_compose_set_  = VK_NULL_HANDLE;
 
-    VkPipelineLayout me_pipe_layout_           = VK_NULL_HANDLE;
-    VkPipelineLayout interp_pipe_layout_       = VK_NULL_HANDLE;
-    VkPipelineLayout gtao_ssgi_pipe_layout_    = VK_NULL_HANDLE;
-    VkPipelineLayout fog_pcss_pipe_layout_     = VK_NULL_HANDLE;
-    VkPipelineLayout bloom_down_pipe_layout_   = VK_NULL_HANDLE;
-    VkPipelineLayout bloom_up_pipe_layout_     = VK_NULL_HANDLE;
-    VkPipelineLayout dlaa_compose_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout me_pipe_layout_            = VK_NULL_HANDLE;
+    VkPipelineLayout interp_pipe_layout_        = VK_NULL_HANDLE;
+    VkPipelineLayout gtao_ssgi_pipe_layout_     = VK_NULL_HANDLE;
+    VkPipelineLayout fog_pcss_pipe_layout_      = VK_NULL_HANDLE;
+    VkPipelineLayout ssr_pipe_layout_           = VK_NULL_HANDLE;
+    VkPipelineLayout auto_exposure_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout bloom_down_pipe_layout_    = VK_NULL_HANDLE;
+    VkPipelineLayout bloom_up_pipe_layout_      = VK_NULL_HANDLE;
+    VkPipelineLayout dlaa_compose_pipe_layout_  = VK_NULL_HANDLE;
 
-    VkPipeline me_pipe_           = VK_NULL_HANDLE;
-    VkPipeline interp_pipe_       = VK_NULL_HANDLE;
-    VkPipeline gtao_ssgi_pipe_    = VK_NULL_HANDLE;
-    VkPipeline fog_pcss_pipe_     = VK_NULL_HANDLE;
-    VkPipeline bloom_down_pipe_   = VK_NULL_HANDLE;
-    VkPipeline bloom_up_pipe_     = VK_NULL_HANDLE;
-    VkPipeline dlaa_compose_pipe_ = VK_NULL_HANDLE;
+    VkPipeline me_pipe_            = VK_NULL_HANDLE;
+    VkPipeline interp_pipe_        = VK_NULL_HANDLE;
+    VkPipeline gtao_ssgi_pipe_     = VK_NULL_HANDLE;
+    VkPipeline fog_pcss_pipe_      = VK_NULL_HANDLE;
+    VkPipeline ssr_pipe_           = VK_NULL_HANDLE;
+    VkPipeline auto_exposure_pipe_ = VK_NULL_HANDLE;
+    VkPipeline bloom_down_pipe_    = VK_NULL_HANDLE;
+    VkPipeline bloom_up_pipe_      = VK_NULL_HANDLE;
+    VkPipeline dlaa_compose_pipe_  = VK_NULL_HANDLE;
 
     // Static 1x1 neutral fallbacks (zero cost when Post-FX or depth passes are inactive)
     GpuImage fallback_neutral_giao_{};
     GpuImage fallback_white_pcss_{};
     GpuImage fallback_neutral_fog_{};
+    GpuImage fallback_black_ssr_{};
     GpuImage fallback_black_bloom_{};
     GpuImage fallback_depth_{};
+
+    // Persistent GPU Auto-Exposure SSBO (adapted_luma, exposure_mult, initialized, frame_counter)
+    VkBuffer       auto_exposure_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory auto_exposure_mem_ = VK_NULL_HANDLE;
 
     // Full-res core & QA targets
     GpuImage                  prev_scene_{};
@@ -334,6 +385,7 @@ private:
     std::array<GpuImage, 2u> gtao_ssgi_hist_{};
     GpuImage                 pcss_shadow_{};
     GpuImage                 vol_fog_{};
+    GpuImage                 ssr_refl_{};
 
     // 5-Mip HDR Bloom pyramid (down chain + separate up accumulation chain for zero R/W layout hazards)
     std::array<GpuImage, kBloomMipCount>      bloom_mips_{};

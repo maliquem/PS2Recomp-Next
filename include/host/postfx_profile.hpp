@@ -61,6 +61,19 @@ struct PostFxConfig {
     float dlaa_temporal_weight = 0.85f; // [0.0 .. 0.96]
     float dlaa_rcas_sharpness  = 0.35f; // [0.0 .. 1.0]
 
+    // 7) Half-Res Rough Screen-Space Reflections (SSR)
+    bool  ssr_enabled       = false;
+    float ssr_intensity     = 0.45f; // [0.0 .. 1.5]
+    float ssr_max_roughness = 0.55f; // [0.05 .. 1.0]
+
+    // 8) GPU Temporal Log-Luminance Auto-Exposure HDR
+    bool  auto_exposure_enabled = false;
+    float auto_exposure_key     = 0.18f; // [0.05 .. 0.60]
+    float auto_exposure_speed   = 2.5f;  // [0.25 .. 10.0]
+
+    // 9) Automatic VU1 Constant-Upload Directional Light Probe
+    bool  auto_vu1_light_probe  = false;
+
     // Depth Linearization Calibration (PS2 GS 24-bit D32_SFLOAT)
     float depth_near      = 0.15f;  // [0.01 .. 10.0]
     float depth_far       = 250.0f; // [depth_near + 1.0 .. 10000.0]
@@ -71,11 +84,12 @@ struct PostFxConfig {
 
     [[nodiscard]] constexpr bool any_active() const noexcept {
         return gtao_enabled || ssgi_enabled || pcss_enabled ||
-               volumetric_fog_enabled || bloom_enabled || dlaa_enabled;
+               volumetric_fog_enabled || bloom_enabled || dlaa_enabled ||
+               ssr_enabled || auto_exposure_enabled;
     }
 
     [[nodiscard]] constexpr bool needs_depth_passes() const noexcept {
-        return gtao_enabled || ssgi_enabled || pcss_enabled || volumetric_fog_enabled;
+        return gtao_enabled || ssgi_enabled || pcss_enabled || volumetric_fog_enabled || ssr_enabled;
     }
 };
 
@@ -153,6 +167,11 @@ namespace detail {
     cfg.dlaa_temporal_weight = detail::sanitize_float(cfg.dlaa_temporal_weight, 0.0f, 0.96f, 0.85f);
     cfg.dlaa_rcas_sharpness  = detail::sanitize_float(cfg.dlaa_rcas_sharpness, 0.0f, 1.0f, 0.35f);
 
+    cfg.ssr_intensity         = detail::sanitize_float(cfg.ssr_intensity, 0.0f, 1.50f, 0.45f);
+    cfg.ssr_max_roughness     = detail::sanitize_float(cfg.ssr_max_roughness, 0.05f, 1.0f, 0.55f);
+    cfg.auto_exposure_key     = detail::sanitize_float(cfg.auto_exposure_key, 0.05f, 0.60f, 0.18f);
+    cfg.auto_exposure_speed   = detail::sanitize_float(cfg.auto_exposure_speed, 0.25f, 10.0f, 2.5f);
+
     cfg.depth_near      = detail::sanitize_float(cfg.depth_near, 0.01f, 10.0f, 0.15f);
     cfg.depth_far       = detail::sanitize_float(cfg.depth_far, cfg.depth_near + 1.0f, 10000.0f, 250.0f);
     cfg.depth_fov_y_deg = detail::sanitize_float(cfg.depth_fov_y_deg, 20.0f, 120.0f, 58.0f);
@@ -215,6 +234,12 @@ namespace detail {
             cfg.dlaa_enabled           = true;
             cfg.dlaa_temporal_weight   = 0.85f;
             cfg.dlaa_rcas_sharpness    = 0.35f;
+            cfg.ssr_enabled            = true;
+            cfg.ssr_intensity          = 0.35f;
+            cfg.ssr_max_roughness      = 0.50f;
+            cfg.auto_exposure_enabled  = true;
+            cfg.auto_exposure_key      = 0.18f;
+            cfg.auto_exposure_speed    = 2.0f;
             break;
 
         case PostFxPreset::OutdoorCinematic:
@@ -249,6 +274,12 @@ namespace detail {
             cfg.dlaa_enabled           = true;
             cfg.dlaa_temporal_weight   = 0.86f;
             cfg.dlaa_rcas_sharpness    = 0.32f;
+            cfg.ssr_enabled            = true;
+            cfg.ssr_intensity          = 0.40f;
+            cfg.ssr_max_roughness      = 0.55f;
+            cfg.auto_exposure_enabled  = true;
+            cfg.auto_exposure_key      = 0.20f;
+            cfg.auto_exposure_speed    = 2.5f;
             break;
 
         case PostFxPreset::UltraNextGen:
@@ -283,6 +314,13 @@ namespace detail {
             cfg.dlaa_enabled           = true;
             cfg.dlaa_temporal_weight   = 0.88f;
             cfg.dlaa_rcas_sharpness    = 0.40f;
+            cfg.ssr_enabled            = true;
+            cfg.ssr_intensity          = 0.55f;
+            cfg.ssr_max_roughness      = 0.60f;
+            cfg.auto_exposure_enabled  = true;
+            cfg.auto_exposure_key      = 0.18f;
+            cfg.auto_exposure_speed    = 2.5f;
+            cfg.auto_vu1_light_probe   = true;
             break;
 
         case PostFxPreset::Custom:

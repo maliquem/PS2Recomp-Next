@@ -50,6 +50,15 @@ public:
                             std::size_t code_qwords = 2048u,
                             uint32_t max_steps = 65536u) noexcept;
 
+    // O(1) generation-keyed entry point: replaces 16 KiB microcode hashing with a 1-cycle integer
+    // generation comparison across repeated MSCAL/MSCNT kicks until VIF1 MPG / ELF load / reset bumps `micro_mem_gen`.
+    bool execute_or_compile_with_generation(VU1Context& ctx,
+                                            const uint64_t* micro_mem,
+                                            uint16_t entry_pc_qword,
+                                            uint64_t micro_mem_gen,
+                                            std::size_t code_qwords = 2048u,
+                                            uint32_t max_steps = 65536u) noexcept;
+
     // COP2 VU0 Micro Mode bridge (VCALLMS / VCALLMSR): syncs EEContext VU0 state + 4 KiB
     // VU0 code/data memory in FastMemArena, executes microprogram, and commits state back.
     bool execute_vu0_micro(ps2::ee::EEContext& ee_ctx,

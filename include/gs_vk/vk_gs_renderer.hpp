@@ -7,6 +7,7 @@
 #include "gs_vk/vram_page_tracker.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ps2::gs_vk {
@@ -544,11 +546,14 @@ private:
     uint32_t                 phys_device_id_           = 0u;
     std::array<uint8_t, VK_UUID_SIZE> phys_cache_uuid_{};
     bool                     swapchain_enabled_        = false;
-    uint32_t                 validation_errors_        = 0;
+    std::atomic<uint32_t>    validation_errors_{0u};
     VkGsTelemetry            telemetry_{};
     VkPipelineCache          pipeline_cache_           = VK_NULL_HANDLE;
     std::unique_ptr<HdTexManager> hd_tex_mgr_{};
     std::vector<uint8_t>     vram_cpu_mirror_{};
+    std::string              texture_dump_dir_{};
+    std::unordered_set<uint64_t> dumped_texture_keys_{};
+    uint64_t                 dumped_texture_count_     = 0u;
 
     // VRAM canônica de 4 MiB + Staging upload
     RingBuffer               vram_ssbo_{};
@@ -637,7 +642,7 @@ private:
     DirtyRect                rov_dirty_rect_{};
     DirtyRect                fast_dirty_rect_{};
 
-    // Pipelines e layouts (32 variantes Fast-Path criadas sob demanda + Z-sync D32<->R32)
+    // Pipelines e layouts (64 variantes Fast-Path criadas sob demanda + Z-sync D32<->R32)
     VkShaderModule           vert_mod_               = VK_NULL_HANDLE;
     VkShaderModule           fast_frag_mod_          = VK_NULL_HANDLE;
     VkShaderModule           fast_earlyz_frag_mod_   = VK_NULL_HANDLE;
@@ -786,6 +791,10 @@ private:
     void destroy_host_textures() noexcept;
     void destroy_hd_caches(bool destroy_present = true) noexcept;
     void destroy_tex_cache(bool destroy_host_textures = false) noexcept;
+    void dump_guest_texture_if_needed(uint64_t canonical_key,
+                                      uint32_t tbp0, uint32_t tbw, uint32_t psm,
+                                      uint32_t cbp, uint32_t cpsm, uint32_t csm, uint32_t csa,
+                                      uint32_t w, uint32_t h) noexcept;
 
 public:
     VkGsRenderer();
@@ -803,11 +812,19 @@ public:
     [[nodiscard]] bool supports_bc7() const noexcept { return bc7_supported_; }
     [[nodiscard]] bool hd_pack_loaded() const noexcept;
     [[nodiscard]] bool save_pipeline_cache() const noexcept;
+    // Optional unique-key guest texture dumping (writes deduplicated ps2t-v1-<hex>.png + textures.tsv + pack.toml)
+    [[nodiscard]] bool set_texture_dump_dir(const std::string& dir);
+    [[nodiscard]] const std::string& texture_dump_dir() const noexcept { return texture_dump_dir_; }
+    [[nodiscard]] uint64_t dumped_texture_count() const noexcept { return dumped_texture_count_; }
     [[nodiscard]] bool fast_rop_enabled() const noexcept { return cfg_.enable_fast_rop; }
     void set_fast_rop_enabled(bool enabled) noexcept { cfg_.enable_fast_rop = enabled; }
     [[nodiscard]] bool swapchain_enabled() const noexcept { return swapchain_enabled_; }
-    [[nodiscard]] uint32_t validation_error_count() const noexcept { return validation_errors_; }
-    void increment_validation_error() noexcept { ++validation_errors_; }
+    [[nodiscard]] uint32_t validation_error_count() const noexcept {
+        return validation_errors_.load(std::memory_order_relaxed);
+    }
+    void increment_validation_error() noexcept {
+        validation_errors_.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     // Handles Vulkan para integração zero-copy com swapchain/presenter do host
     [[nodiscard]] VkInstance       vk_instance() const noexcept { return instance_; }

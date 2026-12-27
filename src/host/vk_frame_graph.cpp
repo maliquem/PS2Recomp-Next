@@ -45,10 +45,24 @@ constexpr uint32_t kFxSsgi       = 4u;
 constexpr uint32_t kFxPcss       = 8u;
 constexpr uint32_t kFxFog        = 16u;
 constexpr uint32_t kFxBloom      = 32u;
-constexpr uint32_t kFxDlaa       = 64u;
-constexpr uint32_t kFxHasHistory = 128u;
-constexpr uint32_t kFxHasMv      = 256u;
-constexpr uint32_t kFxHasDepth   = 512u;
+constexpr uint32_t kFxDlaa         = 64u;
+constexpr uint32_t kFxHasHistory   = 128u;
+constexpr uint32_t kFxHasMv        = 256u;
+constexpr uint32_t kFxHasDepth     = 512u;
+constexpr uint32_t kFxSsr          = 1024u;
+constexpr uint32_t kFxAutoExposure = 2048u;
+
+// gs_postfx_ssr.comp flags
+constexpr uint32_t kSsrFlagEnabled      = 1u;
+constexpr uint32_t kSsrFlagAuto2dBypass = 2u;
+
+// gs_postfx_auto_exposure.comp flags
+constexpr uint32_t kAeFlagEnabled        = 1u;
+constexpr uint32_t kAeFlagReversedZ      = 2u;
+constexpr uint32_t kAeFlagAuto2dBypass   = 4u;
+constexpr uint32_t kAeFlagHasDepth       = 8u;
+constexpr uint32_t kAeFlagForceReset     = 16u;
+constexpr uint32_t kAeFlagAdvanceHistory = 32u;
 
 struct MePushConstants {
     uint32_t width          = 0u;
@@ -141,6 +155,68 @@ struct BloomUpPushConstants {
     uint32_t _pad          = 0u;
 };
 static_assert(sizeof(BloomUpPushConstants) == 32u);
+
+struct SsrPushConstants {
+    uint32_t half_w            = 0u;
+    uint32_t half_h            = 0u;
+    uint32_t full_w            = 0u;
+    uint32_t full_h            = 0u;
+    uint32_t flags             = 0u;
+    float    depth_near        = 0.15f;
+    float    depth_far         = 250.0f;
+    float    tan_half_fov_x    = 0.74f;
+    float    tan_half_fov_y    = 0.55f;
+    float    ssr_intensity     = 0.45f;
+    float    ssr_max_roughness = 0.55f;
+    float    _pad0             = 0.0f;
+};
+static_assert(sizeof(SsrPushConstants) == 48u);
+
+struct AutoExposurePushConstants {
+    uint32_t scene_w      = 0u;
+    uint32_t scene_h      = 0u;
+    uint32_t flags        = 0u;
+    float    key_value    = 0.18f;
+    float    adapt_speed  = 2.5f;
+    float    dt_sec       = 1.0f / 60.0f;
+    float    min_exposure = 0.35f;
+    float    max_exposure = 2.75f;
+};
+static_assert(sizeof(AutoExposurePushConstants) == 32u);
+
+struct AutoExposureGpuState {
+    float    adapted_luma  = 0.18f;
+    float    exposure_mult = 1.0f;
+    uint32_t initialized   = 0u;
+    uint32_t frame_counter = 0u;
+};
+static_assert(sizeof(AutoExposureGpuState) == 16u);
+
+void cmd_buffer_barrier2(VkCommandBuffer       cmd,
+                         VkBuffer              buffer,
+                         VkDeviceSize          size,
+                         VkPipelineStageFlags2 src_stage,
+                         VkAccessFlags2        src_access,
+                         VkPipelineStageFlags2 dst_stage,
+                         VkAccessFlags2        dst_access) noexcept {
+    VkBufferMemoryBarrier2 barrier{};
+    barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    barrier.srcStageMask        = src_stage;
+    barrier.srcAccessMask       = src_access;
+    barrier.dstStageMask        = dst_stage;
+    barrier.dstAccessMask       = dst_access;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer              = buffer;
+    barrier.offset              = 0u;
+    barrier.size                = size;
+
+    VkDependencyInfo dep{};
+    dep.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.bufferMemoryBarrierCount = 1u;
+    dep.pBufferMemoryBarriers    = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
 
 void cmd_image_barrier2(VkCommandBuffer       cmd,
                         VkImage               image,
@@ -419,6 +495,7 @@ bool VkFrameGraph::create_fallback_images() noexcept {
     if (!create_gpu_image(1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, fb_usage, fallback_neutral_giao_) ||
         !create_gpu_image(1u, 1u, VK_FORMAT_R16_SFLOAT,          fb_usage, fallback_white_pcss_)   ||
         !create_gpu_image(1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, fb_usage, fallback_neutral_fog_)  ||
+        !create_gpu_image(1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, fb_usage, fallback_black_ssr_)    ||
         !create_gpu_image(1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, fb_usage, fallback_black_bloom_)  ||
         !create_gpu_image(1u, 1u, VK_FORMAT_D32_SFLOAT,          fb_usage, fallback_depth_, VK_IMAGE_ASPECT_DEPTH_BIT)) {
         destroy_fallback_images();
@@ -466,6 +543,7 @@ bool VkFrameGraph::create_fallback_images() noexcept {
     clear_color_fb(fallback_neutral_giao_, 0.0f, 0.0f, 0.0f, 1.0f);
     clear_color_fb(fallback_white_pcss_,   1.0f, 0.0f, 0.0f, 0.0f);
     clear_color_fb(fallback_neutral_fog_,  0.0f, 0.0f, 0.0f, 1.0f);
+    clear_color_fb(fallback_black_ssr_,    0.0f, 0.0f, 0.0f, 0.0f);
     clear_color_fb(fallback_black_bloom_,  0.0f, 0.0f, 0.0f, 0.0f);
 
     cmd_image_barrier2(cmd_buf_, fallback_depth_.image,
@@ -518,8 +596,109 @@ void VkFrameGraph::destroy_fallback_images() noexcept {
     destroy_gpu_image(fallback_neutral_giao_);
     destroy_gpu_image(fallback_white_pcss_);
     destroy_gpu_image(fallback_neutral_fog_);
+    destroy_gpu_image(fallback_black_ssr_);
     destroy_gpu_image(fallback_black_bloom_);
     destroy_gpu_image(fallback_depth_);
+}
+
+bool VkFrameGraph::create_auto_exposure_buffer() noexcept {
+    destroy_auto_exposure_buffer();
+
+    VkBufferCreateInfo bci{};
+    bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size        = kAutoExposureBufBytes;
+    bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &auto_exposure_buf_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, auto_exposure_buf_, &req);
+    uint32_t mem_idx = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_idx == UINT32_MAX) {
+        mem_idx = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    if (mem_idx == UINT32_MAX) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize  = req.size;
+    mai.memoryTypeIndex = mem_idx;
+    if (vkAllocateMemory(device_, &mai, nullptr, &auto_exposure_mem_) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, auto_exposure_buf_, auto_exposure_mem_, 0u) != VK_SUCCESS) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+
+    // Seed neutral state {adapted_luma=0.18, exposure_mult=1.0, initialized=0, frame_counter=0}
+    if (vkResetFences(device_, 1u, &exec_fence_) != VK_SUCCESS ||
+        vkResetCommandPool(device_, cmd_pool_, 0u) != VK_SUCCESS) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_buf_, &cbi) != VK_SUCCESS) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+    const AutoExposureGpuState init_state{};
+    vkCmdUpdateBuffer(cmd_buf_, auto_exposure_buf_, 0u, kAutoExposureBufBytes, &init_state);
+    cmd_buffer_barrier2(cmd_buf_, auto_exposure_buf_, kAutoExposureBufBytes,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+
+    VkCommandBufferSubmitInfo cbsi{};
+    cbsi.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbsi.commandBuffer = cmd_buf_;
+    VkSubmitInfo2 si{};
+    si.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.commandBufferInfoCount = 1u;
+    si.pCommandBufferInfos    = &cbsi;
+    {
+        std::unique_lock<std::mutex> lk;
+        if (queue_mutex_ != nullptr) {
+            lk = std::unique_lock<std::mutex>(*queue_mutex_);
+        }
+        if (vkQueueSubmit2(queue_, 1u, &si, exec_fence_) != VK_SUCCESS) {
+            destroy_auto_exposure_buffer();
+            return false;
+        }
+    }
+    if (vkWaitForFences(device_, 1u, &exec_fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        destroy_auto_exposure_buffer();
+        return false;
+    }
+    ae_buf_neutral_ = true;
+    has_ae_hist_    = false;
+    return true;
+}
+
+void VkFrameGraph::destroy_auto_exposure_buffer() noexcept {
+    if (device_ != VK_NULL_HANDLE) {
+        if (auto_exposure_buf_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(device_, auto_exposure_buf_, nullptr);
+            auto_exposure_buf_ = VK_NULL_HANDLE;
+        }
+        if (auto_exposure_mem_ != VK_NULL_HANDLE) {
+            vkFreeMemory(device_, auto_exposure_mem_, nullptr);
+            auto_exposure_mem_ = VK_NULL_HANDLE;
+        }
+    }
+    ae_buf_neutral_ = true;
+    has_ae_hist_    = false;
 }
 
 bool VkFrameGraph::ensure_readback_buffer(VkDeviceSize min_bytes) const noexcept {
@@ -646,7 +825,28 @@ bool VkFrameGraph::create_pipelines() noexcept {
         return false;
     }
 
-    // 1e. Bloom Down: 0=SrcTex (sampler), 1=DstOut (storage)
+    // 1e. Half-Res Rough SSR: 0=SceneColor, 1=HalfLinearDepth, 2=HalfNormal (samplers), 3=SsrOut (storage)
+    const std::array<VkDescriptorSetLayoutBinding, 4> ssr_bindings = {{
+        {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    }};
+    if (!make_set_layout(ssr_bindings.data(), static_cast<uint32_t>(ssr_bindings.size()), ssr_set_layout_)) {
+        return false;
+    }
+
+    // 1f. GPU Temporal Auto-Exposure: 0=SceneColor, 1=DepthRaw (samplers), 2=AutoExposureState (SSBO)
+    const std::array<VkDescriptorSetLayoutBinding, 3> ae_bindings = {{
+        {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    }};
+    if (!make_set_layout(ae_bindings.data(), static_cast<uint32_t>(ae_bindings.size()), auto_exposure_set_layout_)) {
+        return false;
+    }
+
+    // 1g. Bloom Down: 0=SrcTex (sampler), 1=DstOut (storage)
     const std::array<VkDescriptorSetLayoutBinding, 2> bdown_bindings = {{
         {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -655,7 +855,7 @@ bool VkFrameGraph::create_pipelines() noexcept {
         return false;
     }
 
-    // 1f. Bloom Up: 0=SrcLowMip, 1=SrcHighMip (samplers), 2=DstOut (storage)
+    // 1h. Bloom Up: 0=SrcLowMip, 1=SrcHighMip (samplers), 2=DstOut (storage)
     const std::array<VkDescriptorSetLayoutBinding, 3> bup_bindings = {{
         {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -665,26 +865,29 @@ bool VkFrameGraph::create_pipelines() noexcept {
         return false;
     }
 
-    // 1g. DLAA + TAA + RCAS + HDR + UI Compose: 0..7 samplers, 8..15 storage
-    std::array<VkDescriptorSetLayoutBinding, 16> compose_bindings{};
+    // 1i. DLAA + TAA + RCAS + SSR + AutoExposure + HDR + UI Compose: 0..7 samplers, 8..15 storage, 16=SSR, 17=AutoExp SSBO
+    std::array<VkDescriptorSetLayoutBinding, 18> compose_bindings{};
     for (uint32_t b = 0u; b < 8u; ++b) {
         compose_bindings[b] = {b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     for (uint32_t b = 8u; b < 16u; ++b) {
         compose_bindings[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
+    compose_bindings[16] = {16u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    compose_bindings[17] = {17u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     if (!make_set_layout(compose_bindings.data(), static_cast<uint32_t>(compose_bindings.size()), dlaa_compose_set_layout_)) {
         return false;
     }
 
-    // 2. Descriptor Pool + Sets (15 total sets: 38 samplers, 28 storage images)
-    const std::array<VkDescriptorPoolSize, 2> pool_sizes = {{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          36u},
+    // 2. Descriptor Pool + Sets (17 total sets: 44 samplers, 29 storage images, 2 storage buffers)
+    const std::array<VkDescriptorPoolSize, 3> pool_sizes = {{
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          40u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,          4u},
     }};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets       = 16u;
+    dpci.maxSets       = 20u;
     dpci.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
     dpci.pPoolSizes    = pool_sizes.data();
     if (vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -704,6 +907,8 @@ bool VkFrameGraph::create_pipelines() noexcept {
         !alloc_set(gtao_ssgi_set_layout_, gtao_ssgi_set_) ||
         !alloc_set(fog_pcss_set_layout_, fog_pcss_sets_[0]) ||
         !alloc_set(fog_pcss_set_layout_, fog_pcss_sets_[1]) ||
+        !alloc_set(ssr_set_layout_, ssr_set_) ||
+        !alloc_set(auto_exposure_set_layout_, auto_exposure_set_) ||
         !alloc_set(dlaa_compose_set_layout_, dlaa_compose_set_)) {
         return false;
     }
@@ -732,13 +937,15 @@ bool VkFrameGraph::create_pipelines() noexcept {
         plci.pPushConstantRanges    = &pcr;
         return vkCreatePipelineLayout(device_, &plci, nullptr, &out_pl) == VK_SUCCESS;
     };
-    if (!make_pipe_layout(me_set_layout_,           sizeof(MePushConstants),          me_pipe_layout_)           ||
-        !make_pipe_layout(interp_set_layout_,       sizeof(InterpPushConstants),      interp_pipe_layout_)       ||
-        !make_pipe_layout(gtao_ssgi_set_layout_,    sizeof(GtaoSsgiPushConstants),    gtao_ssgi_pipe_layout_)    ||
-        !make_pipe_layout(fog_pcss_set_layout_,     sizeof(FogPcssPushConstants),     fog_pcss_pipe_layout_)     ||
-        !make_pipe_layout(bloom_down_set_layout_,   sizeof(BloomDownPushConstants),   bloom_down_pipe_layout_)   ||
-        !make_pipe_layout(bloom_up_set_layout_,     sizeof(BloomUpPushConstants),     bloom_up_pipe_layout_)     ||
-        !make_pipe_layout(dlaa_compose_set_layout_, sizeof(DlaaComposePushConstants), dlaa_compose_pipe_layout_)) {
+    if (!make_pipe_layout(me_set_layout_,            sizeof(MePushConstants),           me_pipe_layout_)            ||
+        !make_pipe_layout(interp_set_layout_,        sizeof(InterpPushConstants),       interp_pipe_layout_)        ||
+        !make_pipe_layout(gtao_ssgi_set_layout_,     sizeof(GtaoSsgiPushConstants),     gtao_ssgi_pipe_layout_)     ||
+        !make_pipe_layout(fog_pcss_set_layout_,      sizeof(FogPcssPushConstants),      fog_pcss_pipe_layout_)      ||
+        !make_pipe_layout(ssr_set_layout_,           sizeof(SsrPushConstants),          ssr_pipe_layout_)           ||
+        !make_pipe_layout(auto_exposure_set_layout_, sizeof(AutoExposurePushConstants), auto_exposure_pipe_layout_) ||
+        !make_pipe_layout(bloom_down_set_layout_,    sizeof(BloomDownPushConstants),    bloom_down_pipe_layout_)    ||
+        !make_pipe_layout(bloom_up_set_layout_,      sizeof(BloomUpPushConstants),      bloom_up_pipe_layout_)      ||
+        !make_pipe_layout(dlaa_compose_set_layout_,  sizeof(DlaaComposePushConstants),  dlaa_compose_pipe_layout_)) {
         return false;
     }
 
@@ -748,6 +955,8 @@ bool VkFrameGraph::create_pipelines() noexcept {
     const VkShaderModule interp_mod  = load_shader_module((sdir / "gs_smooth_motion_interp.comp.spv").string());
     const VkShaderModule gtao_mod    = load_shader_module((sdir / "gs_postfx_gtao_ssgi.comp.spv").string());
     const VkShaderModule fog_mod     = load_shader_module((sdir / "gs_postfx_fog_pcss.comp.spv").string());
+    const VkShaderModule ssr_mod     = load_shader_module((sdir / "gs_postfx_ssr.comp.spv").string());
+    const VkShaderModule ae_mod      = load_shader_module((sdir / "gs_postfx_auto_exposure.comp.spv").string());
     const VkShaderModule bdown_mod   = load_shader_module((sdir / "gs_postfx_bloom_down.comp.spv").string());
     const VkShaderModule bup_mod     = load_shader_module((sdir / "gs_postfx_bloom_up.comp.spv").string());
     const VkShaderModule compose_mod = load_shader_module((sdir / "gs_postfx_dlaa_compose.comp.spv").string());
@@ -757,14 +966,16 @@ bool VkFrameGraph::create_pipelines() noexcept {
         if (interp_mod != VK_NULL_HANDLE)  vkDestroyShaderModule(device_, interp_mod, nullptr);
         if (gtao_mod != VK_NULL_HANDLE)    vkDestroyShaderModule(device_, gtao_mod, nullptr);
         if (fog_mod != VK_NULL_HANDLE)     vkDestroyShaderModule(device_, fog_mod, nullptr);
+        if (ssr_mod != VK_NULL_HANDLE)     vkDestroyShaderModule(device_, ssr_mod, nullptr);
+        if (ae_mod != VK_NULL_HANDLE)      vkDestroyShaderModule(device_, ae_mod, nullptr);
         if (bdown_mod != VK_NULL_HANDLE)   vkDestroyShaderModule(device_, bdown_mod, nullptr);
         if (bup_mod != VK_NULL_HANDLE)     vkDestroyShaderModule(device_, bup_mod, nullptr);
         if (compose_mod != VK_NULL_HANDLE) vkDestroyShaderModule(device_, compose_mod, nullptr);
     };
 
     if (me_mod == VK_NULL_HANDLE || interp_mod == VK_NULL_HANDLE || gtao_mod == VK_NULL_HANDLE ||
-        fog_mod == VK_NULL_HANDLE || bdown_mod == VK_NULL_HANDLE || bup_mod == VK_NULL_HANDLE ||
-        compose_mod == VK_NULL_HANDLE) {
+        fog_mod == VK_NULL_HANDLE || ssr_mod == VK_NULL_HANDLE || ae_mod == VK_NULL_HANDLE ||
+        bdown_mod == VK_NULL_HANDLE || bup_mod == VK_NULL_HANDLE || compose_mod == VK_NULL_HANDLE) {
         cleanup_mods();
         return false;
     }
@@ -780,13 +991,15 @@ bool VkFrameGraph::create_pipelines() noexcept {
         return vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1u, &cpci, nullptr, &out_pipe) == VK_SUCCESS;
     };
 
-    const bool ok = make_compute_pipe(me_mod,      me_pipe_layout_,           me_pipe_)           &&
-                    make_compute_pipe(interp_mod,  interp_pipe_layout_,       interp_pipe_)       &&
-                    make_compute_pipe(gtao_mod,    gtao_ssgi_pipe_layout_,    gtao_ssgi_pipe_)    &&
-                    make_compute_pipe(fog_mod,     fog_pcss_pipe_layout_,     fog_pcss_pipe_)     &&
-                    make_compute_pipe(bdown_mod,   bloom_down_pipe_layout_,   bloom_down_pipe_)   &&
-                    make_compute_pipe(bup_mod,     bloom_up_pipe_layout_,     bloom_up_pipe_)     &&
-                    make_compute_pipe(compose_mod, dlaa_compose_pipe_layout_, dlaa_compose_pipe_);
+    const bool ok = make_compute_pipe(me_mod,      me_pipe_layout_,            me_pipe_)            &&
+                    make_compute_pipe(interp_mod,  interp_pipe_layout_,        interp_pipe_)        &&
+                    make_compute_pipe(gtao_mod,    gtao_ssgi_pipe_layout_,     gtao_ssgi_pipe_)     &&
+                    make_compute_pipe(fog_mod,     fog_pcss_pipe_layout_,      fog_pcss_pipe_)      &&
+                    make_compute_pipe(ssr_mod,     ssr_pipe_layout_,           ssr_pipe_)           &&
+                    make_compute_pipe(ae_mod,      auto_exposure_pipe_layout_, auto_exposure_pipe_) &&
+                    make_compute_pipe(bdown_mod,   bloom_down_pipe_layout_,    bloom_down_pipe_)    &&
+                    make_compute_pipe(bup_mod,     bloom_up_pipe_layout_,      bloom_up_pipe_)      &&
+                    make_compute_pipe(compose_mod, dlaa_compose_pipe_layout_,  dlaa_compose_pipe_);
     cleanup_mods();
     return ok;
 }
@@ -840,7 +1053,8 @@ bool VkFrameGraph::create_size_dependent_resources(uint32_t w, uint32_t h) noexc
         !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16G16B16A16_SFLOAT, storage_sampled_dst, gtao_ssgi_hist_[0]) ||
         !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16G16B16A16_SFLOAT, storage_sampled_dst, gtao_ssgi_hist_[1]) ||
         !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16_SFLOAT,          storage_sampled,     pcss_shadow_)       ||
-        !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16G16B16A16_SFLOAT, storage_sampled,     vol_fog_)) {
+        !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16G16B16A16_SFLOAT, storage_sampled,     vol_fog_)           ||
+        !create_gpu_image(half_w_, half_h_, VK_FORMAT_R16G16B16A16_SFLOAT, storage_sampled,     ssr_refl_)) {
         destroy_size_dependent_resources();
         return false;
     }
@@ -871,15 +1085,21 @@ bool VkFrameGraph::create_size_dependent_resources(uint32_t w, uint32_t h) noexc
         }
     }
 
-    giao_hist_idx_         = 0u;
-    dlaa_hist_idx_         = 0u;
-    has_prev_scene_        = false;
-    has_giao_hist_         = false;
-    has_dlaa_hist_         = false;
-    has_executed_frame_    = false;
-    last_sdr_valid_        = false;
-    last_hdr_valid_        = false;
-    last_qa_outputs_valid_ = false;
+    giao_hist_idx_              = 0u;
+    dlaa_hist_idx_              = 0u;
+    has_prev_scene_             = false;
+    has_curr_scene_             = false;
+    pending_prev_scene_promote_ = false;
+    last_mv_valid_              = false;
+    has_giao_hist_              = false;
+    has_dlaa_hist_              = false;
+    has_ae_hist_                = false;
+    has_executed_frame_         = false;
+    last_sdr_valid_             = false;
+    last_hdr_valid_             = false;
+    last_qa_outputs_valid_      = false;
+    last_ssr_active_            = false;
+    last_ae_active_             = false;
     update_static_descriptor_sets();
     return true;
 }
@@ -905,32 +1125,43 @@ void VkFrameGraph::destroy_size_dependent_resources() noexcept {
     for (auto& h : gtao_ssgi_hist_) destroy_gpu_image(h);
     destroy_gpu_image(pcss_shadow_);
     destroy_gpu_image(vol_fog_);
+    destroy_gpu_image(ssr_refl_);
 
     for (auto& m : bloom_mips_)    destroy_gpu_image(m);
     for (auto& m : bloom_up_mips_) destroy_gpu_image(m);
 
-    mv_w_                  = 0u;
-    mv_h_                  = 0u;
-    half_w_                = 0u;
-    half_h_                = 0u;
-    giao_hist_idx_         = 0u;
-    dlaa_hist_idx_         = 0u;
-    has_prev_scene_        = false;
-    has_giao_hist_         = false;
-    has_dlaa_hist_         = false;
-    has_executed_frame_    = false;
-    last_sdr_valid_        = false;
-    last_hdr_valid_        = false;
-    last_qa_outputs_valid_ = false;
+    mv_w_                       = 0u;
+    mv_h_                       = 0u;
+    half_w_                     = 0u;
+    half_h_                     = 0u;
+    giao_hist_idx_              = 0u;
+    dlaa_hist_idx_              = 0u;
+    has_prev_scene_             = false;
+    has_curr_scene_             = false;
+    pending_prev_scene_promote_ = false;
+    last_mv_valid_              = false;
+    has_giao_hist_              = false;
+    has_dlaa_hist_              = false;
+    has_ae_hist_                = false;
+    has_executed_frame_         = false;
+    last_sdr_valid_             = false;
+    last_hdr_valid_             = false;
+    last_qa_outputs_valid_      = false;
+    last_ssr_active_            = false;
+    last_ae_active_             = false;
 
     bound_gtao_scene_view_    = VK_NULL_HANDLE;
     bound_gtao_depth_view_    = VK_NULL_HANDLE;
+    bound_ssr_scene_view_     = VK_NULL_HANDLE;
+    bound_ae_scene_view_      = VK_NULL_HANDLE;
+    bound_ae_depth_view_      = VK_NULL_HANDLE;
     bound_bloom0_scene_view_  = VK_NULL_HANDLE;
     bound_compose_scene_view_ = VK_NULL_HANDLE;
     bound_compose_ui_view_    = VK_NULL_HANDLE;
     bound_compose_giao_view_  = VK_NULL_HANDLE;
     bound_compose_pcss_view_  = VK_NULL_HANDLE;
     bound_compose_fog_view_   = VK_NULL_HANDLE;
+    bound_compose_ssr_view_   = VK_NULL_HANDLE;
     bound_compose_bloom_view_ = VK_NULL_HANDLE;
     bound_compose_h_in_view_  = VK_NULL_HANDLE;
     bound_compose_h_out_view_ = VK_NULL_HANDLE;
@@ -960,6 +1191,7 @@ bool VkFrameGraph::ensure_resized_depth_image(uint32_t w, uint32_t h) noexcept {
         return false;
     }
     bound_gtao_depth_view_ = VK_NULL_HANDLE;
+    bound_ae_depth_view_   = VK_NULL_HANDLE;
     return true;
 }
 
@@ -1041,6 +1273,35 @@ void VkFrameGraph::update_static_descriptor_sets() noexcept {
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(fp_writes.size()), fp_writes.data(), 0u, nullptr);
     }
 
+    // 4b. Half-Res Rough SSR set (static half-res depth/normal/output + dynamic scene)
+    const VkDescriptorImageInfo ssr_out{VK_NULL_HANDLE, ssr_refl_.view, VK_IMAGE_LAYOUT_GENERAL};
+    const std::array<VkWriteDescriptorSet, 4> ssr_writes = {{
+        make_write(ssr_set_, 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &me_curr),
+        make_write(ssr_set_, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fp_z),
+        make_write(ssr_set_, 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fp_n),
+        make_write(ssr_set_, 3u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &ssr_out),
+    }};
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ssr_writes.size()), ssr_writes.data(), 0u, nullptr);
+    bound_ssr_scene_view_ = curr_scene_.view;
+
+    // 4c. GPU Temporal Auto-Exposure set (scene + depth + persistent SSBO)
+    const VkDescriptorBufferInfo ae_buf_info{auto_exposure_buf_, 0u, kAutoExposureBufBytes};
+    VkWriteDescriptorSet ae_buf_write{};
+    ae_buf_write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ae_buf_write.dstSet          = auto_exposure_set_;
+    ae_buf_write.dstBinding      = 2u;
+    ae_buf_write.descriptorCount = 1u;
+    ae_buf_write.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    ae_buf_write.pBufferInfo     = &ae_buf_info;
+    const std::array<VkWriteDescriptorSet, 3> ae_writes = {{
+        make_write(auto_exposure_set_, 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &me_curr),
+        make_write(auto_exposure_set_, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gtao_d0),
+        ae_buf_write,
+    }};
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ae_writes.size()), ae_writes.data(), 0u, nullptr);
+    bound_ae_scene_view_ = curr_scene_.view;
+    bound_ae_depth_view_ = fallback_depth_.view;
+
     // 5. 5-Mip Bloom Downsample sets
     for (uint32_t i = 0u; i < kBloomMipCount; ++i) {
         const VkImageView src_v = (i == 0u) ? curr_scene_.view : bloom_mips_[i - 1u].view;
@@ -1074,6 +1335,7 @@ void VkFrameGraph::update_static_descriptor_sets() noexcept {
     const VkDescriptorImageInfo c_giao{linear_sampler_, fallback_neutral_giao_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo c_pcss{linear_sampler_, fallback_white_pcss_.view,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo c_fog{linear_sampler_,  fallback_neutral_fog_.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo c_ssr{linear_sampler_,  fallback_black_ssr_.view,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo c_blm{linear_sampler_,  fallback_black_bloom_.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo c_hin{linear_sampler_,  dlaa_hist_[0].view,          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo c_hout{VK_NULL_HANDLE,  dlaa_hist_[1].view,          VK_IMAGE_LAYOUT_GENERAL};
@@ -1085,7 +1347,15 @@ void VkFrameGraph::update_static_descriptor_sets() noexcept {
     const VkDescriptorImageInfo c_b14{VK_NULL_HANDLE,   qa_ui_hdr_.view,             VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo c_b15{VK_NULL_HANDLE,   qa_final_hdr_.view,          VK_IMAGE_LAYOUT_GENERAL};
 
-    const std::array<VkWriteDescriptorSet, 16> c_writes = {{
+    VkWriteDescriptorSet c_ae_write{};
+    c_ae_write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    c_ae_write.dstSet          = dlaa_compose_set_;
+    c_ae_write.dstBinding      = 17u;
+    c_ae_write.descriptorCount = 1u;
+    c_ae_write.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    c_ae_write.pBufferInfo     = &ae_buf_info;
+
+    const std::array<VkWriteDescriptorSet, 18> c_writes = {{
         make_write(dlaa_compose_set_, 0u,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &me_curr),
         make_write(dlaa_compose_set_, 1u,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &c_ui),
         make_write(dlaa_compose_set_, 2u,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &c_giao),
@@ -1102,6 +1372,8 @@ void VkFrameGraph::update_static_descriptor_sets() noexcept {
         make_write(dlaa_compose_set_, 13u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &c_b13),
         make_write(dlaa_compose_set_, 14u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &c_b14),
         make_write(dlaa_compose_set_, 15u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &c_b15),
+        make_write(dlaa_compose_set_, 16u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &c_ssr),
+        c_ae_write,
     }};
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(c_writes.size()), c_writes.data(), 0u, nullptr);
 
@@ -1110,6 +1382,7 @@ void VkFrameGraph::update_static_descriptor_sets() noexcept {
     bound_compose_giao_view_  = fallback_neutral_giao_.view;
     bound_compose_pcss_view_  = fallback_white_pcss_.view;
     bound_compose_fog_view_   = fallback_neutral_fog_.view;
+    bound_compose_ssr_view_   = fallback_black_ssr_.view;
     bound_compose_bloom_view_ = fallback_black_bloom_.view;
     bound_compose_h_in_view_  = dlaa_hist_[0].view;
     bound_compose_h_out_view_ = dlaa_hist_[1].view;
@@ -1119,17 +1392,25 @@ void VkFrameGraph::update_dynamic_descriptor_sets(VkImageView scene_in_view,
                                                   VkImageView gtao_scene_view,
                                                   VkImageView depth_in_view,
                                                   bool        depth_is_external,
+                                                  VkImageView ae_depth_view,
+                                                  bool        ae_depth_is_external,
                                                   bool        depth_active,
+                                                  bool        ssr_active,
                                                   bool        bloom_active,
                                                   uint32_t    giao_out_idx,
                                                   uint32_t    dlaa_read_idx,
                                                   uint32_t    dlaa_write_idx) noexcept {
-    std::array<VkDescriptorImageInfo, 11> infos{};
-    std::array<VkWriteDescriptorSet, 11>  writes{};
-    uint32_t                              n = 0u;
+    constexpr std::size_t                                 kBatchCapacity = 24u;
+    std::array<VkDescriptorImageInfo, kBatchCapacity>     infos{};
+    std::array<VkWriteDescriptorSet, kBatchCapacity>      writes{};
+    uint32_t                                              n = 0u;
 
     auto push_update = [&](VkDescriptorSet set, uint32_t binding, VkDescriptorType type,
                            VkSampler sampler, VkImageView view, VkImageLayout layout) {
+        if (static_cast<std::size_t>(n) >= infos.size()) {
+            vkUpdateDescriptorSets(device_, n, writes.data(), 0u, nullptr);
+            n = 0u;
+        }
         infos[n] = {sampler, view, layout};
         VkWriteDescriptorSet w{};
         w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1156,6 +1437,23 @@ void VkFrameGraph::update_dynamic_descriptor_sets(VkImageView scene_in_view,
         }
     }
 
+    if (ssr_active && bound_ssr_scene_view_ != gtao_scene_view) {
+        push_update(ssr_set_, 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    linear_sampler_, gtao_scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        bound_ssr_scene_view_ = gtao_scene_view;
+    }
+
+    if (bound_ae_scene_view_ != gtao_scene_view) {
+        push_update(auto_exposure_set_, 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    linear_sampler_, gtao_scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        bound_ae_scene_view_ = gtao_scene_view;
+    }
+    if (ae_depth_is_external || bound_ae_depth_view_ != ae_depth_view) {
+        push_update(auto_exposure_set_, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    nearest_sampler_, ae_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        bound_ae_depth_view_ = ae_depth_view;
+    }
+
     if (bloom_active && bound_bloom0_scene_view_ != scene_in_view) {
         push_update(bloom_down_sets_[0], 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     linear_sampler_, scene_in_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1165,6 +1463,7 @@ void VkFrameGraph::update_dynamic_descriptor_sets(VkImageView scene_in_view,
     const VkImageView giao_v  = depth_active ? gtao_ssgi_hist_[giao_out_idx].view : fallback_neutral_giao_.view;
     const VkImageView pcss_v  = depth_active ? pcss_shadow_.view                  : fallback_white_pcss_.view;
     const VkImageView fog_v   = depth_active ? vol_fog_.view                      : fallback_neutral_fog_.view;
+    const VkImageView ssr_v   = ssr_active   ? ssr_refl_.view                     : fallback_black_ssr_.view;
     const VkImageView bloom_v = bloom_active ? bloom_up_mips_[0].view             : fallback_black_bloom_.view;
     const VkImageView hin_v   = dlaa_hist_[dlaa_read_idx].view;
     const VkImageView hout_v  = dlaa_hist_[dlaa_write_idx].view;
@@ -1208,6 +1507,11 @@ void VkFrameGraph::update_dynamic_descriptor_sets(VkImageView scene_in_view,
         push_update(dlaa_compose_set_, 8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     VK_NULL_HANDLE, hout_v, VK_IMAGE_LAYOUT_GENERAL);
         bound_compose_h_out_view_ = hout_v;
+    }
+    if (bound_compose_ssr_view_ != ssr_v) {
+        push_update(dlaa_compose_set_, 16u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    linear_sampler_, ssr_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        bound_compose_ssr_view_ = ssr_v;
     }
 
     if (n > 0u) {
@@ -1294,6 +1598,11 @@ bool VkFrameGraph::init(VkDevice                  device,
         return false;
     }
 
+    if (!create_auto_exposure_buffer()) {
+        shutdown();
+        return false;
+    }
+
     if (!create_pipelines()) {
         shutdown();
         return false;
@@ -1320,6 +1629,7 @@ void VkFrameGraph::shutdown() noexcept {
         destroy_size_dependent_resources();
         destroy_gpu_image(ui_src_);
         destroy_fallback_images();
+        destroy_auto_exposure_buffer();
 
         if (readback_buf_ != VK_NULL_HANDLE) {
             if (readback_mapped_ != nullptr) {
@@ -1347,6 +1657,8 @@ void VkFrameGraph::shutdown() noexcept {
         destroy_pipe(interp_pipe_);
         destroy_pipe(gtao_ssgi_pipe_);
         destroy_pipe(fog_pcss_pipe_);
+        destroy_pipe(ssr_pipe_);
+        destroy_pipe(auto_exposure_pipe_);
         destroy_pipe(bloom_down_pipe_);
         destroy_pipe(bloom_up_pipe_);
         destroy_pipe(dlaa_compose_pipe_);
@@ -1355,6 +1667,8 @@ void VkFrameGraph::shutdown() noexcept {
         destroy_pl(interp_pipe_layout_);
         destroy_pl(gtao_ssgi_pipe_layout_);
         destroy_pl(fog_pcss_pipe_layout_);
+        destroy_pl(ssr_pipe_layout_);
+        destroy_pl(auto_exposure_pipe_layout_);
         destroy_pl(bloom_down_pipe_layout_);
         destroy_pl(bloom_up_pipe_layout_);
         destroy_pl(dlaa_compose_pipe_layout_);
@@ -1368,6 +1682,8 @@ void VkFrameGraph::shutdown() noexcept {
         destroy_dsl(interp_set_layout_);
         destroy_dsl(gtao_ssgi_set_layout_);
         destroy_dsl(fog_pcss_set_layout_);
+        destroy_dsl(ssr_set_layout_);
+        destroy_dsl(auto_exposure_set_layout_);
         destroy_dsl(bloom_down_set_layout_);
         destroy_dsl(bloom_up_set_layout_);
         destroy_dsl(dlaa_compose_set_layout_);
@@ -1378,26 +1694,36 @@ void VkFrameGraph::shutdown() noexcept {
         if (cmd_pool_ != VK_NULL_HANDLE)        { vkDestroyCommandPool(device_, cmd_pool_, nullptr);    cmd_pool_        = VK_NULL_HANDLE; }
     }
 
-    me_set_           = VK_NULL_HANDLE;
-    interp_set_       = VK_NULL_HANDLE;
-    gtao_ssgi_set_    = VK_NULL_HANDLE;
+    me_set_            = VK_NULL_HANDLE;
+    interp_set_        = VK_NULL_HANDLE;
+    gtao_ssgi_set_     = VK_NULL_HANDLE;
     fog_pcss_sets_.fill(VK_NULL_HANDLE);
+    ssr_set_           = VK_NULL_HANDLE;
+    auto_exposure_set_ = VK_NULL_HANDLE;
     bloom_down_sets_.fill(VK_NULL_HANDLE);
     bloom_up_sets_.fill(VK_NULL_HANDLE);
-    dlaa_compose_set_ = VK_NULL_HANDLE;
-    cmd_buf_          = VK_NULL_HANDLE;
-    device_           = VK_NULL_HANDLE;
-    phys_dev_         = VK_NULL_HANDLE;
-    queue_            = VK_NULL_HANDLE;
-    queue_mutex_      = nullptr;
-    initialized_      = false;
-    d32_blit_supported_ = false;
-    has_prev_scene_   = false;
-    has_giao_hist_    = false;
-    has_dlaa_hist_    = false;
-    last_used_smooth_ = false;
-    last_depth_active_ = false;
-    last_bloom_active_ = false;
+    dlaa_compose_set_  = VK_NULL_HANDLE;
+    cmd_buf_           = VK_NULL_HANDLE;
+    device_            = VK_NULL_HANDLE;
+    phys_dev_          = VK_NULL_HANDLE;
+    queue_             = VK_NULL_HANDLE;
+    queue_mutex_       = nullptr;
+    initialized_       = false;
+    d32_blit_supported_         = false;
+    has_prev_scene_             = false;
+    has_curr_scene_             = false;
+    pending_prev_scene_promote_ = false;
+    last_mv_valid_              = false;
+    has_giao_hist_              = false;
+    has_dlaa_hist_              = false;
+    has_ae_hist_                = false;
+    ae_buf_neutral_             = true;
+    last_used_smooth_           = false;
+    last_depth_active_          = false;
+    last_ssr_active_            = false;
+    last_ae_active_             = false;
+    last_bloom_active_          = false;
+    has_dynamic_light_dir_      = false;
 }
 
 bool VkFrameGraph::resize(uint32_t new_scene_w, uint32_t new_scene_h) {
@@ -1422,7 +1748,9 @@ void VkFrameGraph::set_runtime_options(HdrOutputMode    hdr_mode,
     cfg_.paper_white_nits  = std::max(paper_white_nits, 10.0f);
     cfg_.peak_nits         = std::max(peak_nits, cfg_.paper_white_nits);
     if (cfg_.smooth_motion != smooth_motion && smooth_motion == SmoothMotionMode::Off) {
-        has_prev_scene_ = false;
+        has_prev_scene_             = false;
+        pending_prev_scene_promote_ = false;
+        last_mv_valid_              = false;
     }
     cfg_.smooth_motion     = smooth_motion;
     cfg_.widescreen        = widescreen;
@@ -1438,14 +1766,54 @@ void VkFrameGraph::set_postfx_config(const PostFxConfig& postfx) noexcept {
         (cfg_.postfx.ssgi_enabled != next.ssgi_enabled) ||
         (cfg_.postfx.pcss_enabled != next.pcss_enabled) ||
         (cfg_.postfx.volumetric_fog_enabled != next.volumetric_fog_enabled) ||
+        (cfg_.postfx.ssr_enabled != next.ssr_enabled) ||
         (cfg_.postfx.bloom_enabled != next.bloom_enabled) ||
         (cfg_.postfx.dlaa_enabled != next.dlaa_enabled) ||
+        (cfg_.postfx.auto_2d_depth_bypass != next.auto_2d_depth_bypass);
+    const bool reset_ae =
+        (cfg_.postfx.preset != next.preset) ||
+        (cfg_.postfx.auto_exposure_enabled != next.auto_exposure_enabled) ||
         (cfg_.postfx.auto_2d_depth_bypass != next.auto_2d_depth_bypass);
     cfg_.postfx = next;
     if (reset_temporal) {
         has_giao_hist_ = false;
         has_dlaa_hist_ = false;
     }
+    if (reset_ae) {
+        has_ae_hist_ = false;
+    }
+    if (!cfg_.postfx.auto_vu1_light_probe) {
+        has_dynamic_light_dir_ = false;
+    }
+}
+
+void VkFrameGraph::set_dynamic_light_dir(const float dir[3], bool active) noexcept {
+    if (!active || dir == nullptr) {
+        has_dynamic_light_dir_ = false;
+        return;
+    }
+    const float x = dir[0];
+    const float y = dir[1];
+    const float z = dir[2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        has_dynamic_light_dir_ = false;
+        return;
+    }
+    const float len2 = x * x + y * y + z * z;
+    if (!std::isfinite(len2) || len2 < 1e-8f) {
+        has_dynamic_light_dir_ = false;
+        return;
+    }
+    const float inv_len    = 1.0f / std::sqrt(len2);
+    dynamic_light_dir_     = {x * inv_len, y * inv_len, z * inv_len};
+    has_dynamic_light_dir_ = true;
+}
+
+std::array<float, 3> VkFrameGraph::effective_light_dir() const noexcept {
+    if (has_dynamic_light_dir_) {
+        return dynamic_light_dir_;
+    }
+    return {cfg_.postfx.light_dir[0], cfg_.postfx.light_dir[1], cfg_.postfx.light_dir[2]};
 }
 
 std::vector<std::string> VkFrameGraph::pass_order() const {
@@ -1511,6 +1879,9 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
     const bool run_smooth     = (cfg_.smooth_motion != SmoothMotionMode::Off);
     const bool bloom_active   = cfg_.postfx.bloom_enabled && (cfg_.postfx.bloom_intensity > 1e-4f);
     const bool dlaa_active    = cfg_.postfx.dlaa_enabled;
+    const bool ae_bypass_2d   = cfg_.postfx.auto_2d_depth_bypass &&
+                                (depth_info != nullptr && depth_info->valid && depth_info->is_2d_only);
+    const bool ae_active      = cfg_.postfx.auto_exposure_enabled && !ae_bypass_2d;
 
     bool        depth_active     = false;
     bool        depth_needs_blit = false;
@@ -1531,6 +1902,16 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
             depth_in_view    = resized_depth_.view;
         }
     }
+    const bool ssr_active = depth_active && cfg_.postfx.ssr_enabled && (cfg_.postfx.ssr_intensity > 1e-4f);
+
+    const bool ae_wants_standalone_depth =
+        ae_active && !depth_active && cfg_.postfx.auto_2d_depth_bypass &&
+        depth_info != nullptr && depth_info->valid && !depth_info->is_2d_only &&
+        depth_info->depth_img != VK_NULL_HANDLE && depth_info->depth_view != VK_NULL_HANDLE &&
+        depth_info->width > 0u && depth_info->height > 0u;
+    if (ae_wants_standalone_depth) {
+        depth_reversed_z = depth_info->reversed_z;
+    }
 
     // Run 4K block-matching optical flow only when Smooth Motion frame interpolation is enabled;
     // DLAA/TAA + GTAO/SSGI rely on YCoCg variance clamping & bilateral AABB clamping without ME overhead.
@@ -1540,13 +1921,18 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
     const uint32_t giao_write_idx  = 1u - giao_hist_idx_;
     const uint32_t dlaa_read_idx   = dlaa_hist_idx_;
     const uint32_t dlaa_write_idx  = 1u - dlaa_hist_idx_;
-    const VkImageView scene_in_view   = run_smooth ? interp_scene_.view : curr_scene_.view;
-    // GTAO/SSGI samples unwarped curr_scene_ (t=1.0) so color & depth remain 1:1 aligned even under Smooth Motion.
-    const VkImageView gtao_scene_view = curr_scene_.view;
+    const VkImageView scene_in_view     = run_smooth ? interp_scene_.view : curr_scene_.view;
+    // GTAO/SSGI/SSR/AutoExposure sample unwarped curr_scene_ (t=1.0) so color & depth remain 1:1 aligned.
+    const VkImageView gtao_scene_view   = curr_scene_.view;
     const bool        depth_is_external = depth_active && !depth_needs_blit;
+    const VkImageView ae_depth_view     = depth_active ? depth_in_view
+                                                       : (ae_wants_standalone_depth ? depth_info->depth_view
+                                                                                    : fallback_depth_.view);
+    const bool        ae_depth_external = depth_active ? depth_is_external : ae_wants_standalone_depth;
 
     update_dynamic_descriptor_sets(scene_in_view, gtao_scene_view, depth_in_view, depth_is_external,
-                                   depth_active, bloom_active,
+                                   ae_depth_view, ae_depth_external,
+                                   depth_active, ssr_active, bloom_active,
                                    giao_write_idx, dlaa_read_idx, dlaa_write_idx);
 
     if (vkResetFences(device_, 1u, &exec_fence_) != VK_SUCCESS) return false;
@@ -1587,7 +1973,44 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     };
 
-    // 1. Copy/Blit external curr_scene_img -> internal curr_scene_
+    // 1. Promote the previously committed guest frame (curr_scene_ -> prev_scene_) BEFORE overwriting
+    //    curr_scene_. Deferred promotion preserves [prev_scene_, curr_scene_] for post-frame VRR sub-frame
+    //    replays AND keeps multi-frame advance_history=false -> advance_history=true callers 100% exact.
+    if (run_smooth && pending_prev_scene_promote_ && has_curr_scene_) {
+        cmd_image_barrier2(cmd_buf_, curr_scene_.image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                               VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                           curr_scene_.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        curr_scene_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        const bool prev_undef = (prev_scene_.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        cmd_image_barrier2(cmd_buf_, prev_scene_.image,
+                           prev_undef ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                      : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT),
+                           prev_undef ? 0u
+                                      : (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT),
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           prev_scene_.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+        VkImageCopy prev_copy{};
+        prev_copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        prev_copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        prev_copy.extent         = {cfg_.scene_w, cfg_.scene_h, 1u};
+        vkCmdCopyImage(cmd_buf_, curr_scene_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       prev_scene_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &prev_copy);
+
+        cmd_image_barrier2(cmd_buf_, prev_scene_.image,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        prev_scene_.layout          = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        has_prev_scene_             = true;
+        pending_prev_scene_promote_ = false;
+    }
+
+    // Copy/Blit external curr_scene_img -> internal curr_scene_
     cmd_image_barrier2(cmd_buf_, curr_scene_img,
                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -1859,15 +2282,6 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
                            0u, sizeof(gpc), &gpc);
         vkCmdDispatch(cmd_buf_, half8_x, half8_y, 1u);
 
-        if (!depth_needs_blit && depth_info->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            cmd_image_barrier2(cmd_buf_, depth_info->depth_img,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_info->layout,
-                               VK_IMAGE_ASPECT_DEPTH_BIT);
-        }
-
         auto finish_half_to_sample = [&](GpuImage& dst) {
             cmd_image_barrier2(cmd_buf_, dst.image,
                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1894,6 +2308,7 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         if (has_giao_hist_)                                       fog_flags |= kFogFlagHasHistory;
         if (run_me)                                               fog_flags |= kFogFlagHasMv;
 
+        const std::array<float, 3> eff_light = effective_light_dir();
         FogPcssPushConstants fpc{};
         fpc.half_w              = half_w_;
         fpc.half_h              = half_h_;
@@ -1907,9 +2322,9 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         fpc.pcss_intensity      = cfg_.postfx.pcss_intensity;
         fpc.pcss_light_size     = cfg_.postfx.pcss_light_size;
         fpc.pcss_max_radius     = cfg_.postfx.pcss_max_radius;
-        fpc.light_dir_x         = cfg_.postfx.light_dir[0];
-        fpc.light_dir_y         = cfg_.postfx.light_dir[1];
-        fpc.light_dir_z         = cfg_.postfx.light_dir[2];
+        fpc.light_dir_x         = eff_light[0];
+        fpc.light_dir_y         = eff_light[1];
+        fpc.light_dir_z         = eff_light[2];
         fpc.fog_density         = cfg_.postfx.fog_density;
         fpc.fog_height_falloff  = cfg_.postfx.fog_height_falloff;
         fpc.fog_anisotropy_g    = cfg_.postfx.fog_anisotropy_g;
@@ -1929,6 +2344,105 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         finish_half_to_sample(gtao_ssgi_hist_[giao_write_idx]);
         finish_half_to_sample(pcss_shadow_);
         finish_half_to_sample(vol_fog_);
+
+        // 5c. Half-Res Rough Screen-Space Reflections (SSR)
+        if (ssr_active) {
+            prep_half_storage(ssr_refl_);
+
+            uint32_t ssr_flags = kSsrFlagEnabled;
+            if (cfg_.postfx.auto_2d_depth_bypass) ssr_flags |= kSsrFlagAuto2dBypass;
+
+            SsrPushConstants spc{};
+            spc.half_w            = half_w_;
+            spc.half_h            = half_h_;
+            spc.full_w            = cfg_.scene_w;
+            spc.full_h            = cfg_.scene_h;
+            spc.flags             = ssr_flags;
+            spc.depth_near        = cfg_.postfx.depth_near;
+            spc.depth_far         = cfg_.postfx.depth_far;
+            spc.tan_half_fov_x    = tan_half_fov_x;
+            spc.tan_half_fov_y    = tan_half_fov_y;
+            spc.ssr_intensity     = cfg_.postfx.ssr_intensity;
+            spc.ssr_max_roughness = cfg_.postfx.ssr_max_roughness;
+
+            vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipe_);
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipe_layout_,
+                                    0u, 1u, &ssr_set_, 0u, nullptr);
+            vkCmdPushConstants(cmd_buf_, ssr_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                               0u, sizeof(spc), &spc);
+            vkCmdDispatch(cmd_buf_, half8_x, half8_y, 1u);
+
+            finish_half_to_sample(ssr_refl_);
+        }
+    }
+
+    // 5d. Single-Workgroup (16x16) GPU Temporal Log-Luminance Auto-Exposure HDR
+    const bool dispatch_ae = ae_active || !ae_buf_neutral_;
+    if (dispatch_ae) {
+        if (ae_wants_standalone_depth) {
+            cmd_image_barrier2(cmd_buf_, depth_info->depth_img,
+                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               depth_info->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_IMAGE_ASPECT_DEPTH_BIT);
+        }
+
+        cmd_buffer_barrier2(cmd_buf_, auto_exposure_buf_, kAutoExposureBufBytes,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        uint32_t ae_flags = 0u;
+        if (ae_active) {
+            ae_flags |= kAeFlagEnabled;
+            if (depth_reversed_z)                                 ae_flags |= kAeFlagReversedZ;
+            if (cfg_.postfx.auto_2d_depth_bypass)                 ae_flags |= kAeFlagAuto2dBypass;
+            if (depth_active || ae_wants_standalone_depth)        ae_flags |= kAeFlagHasDepth;
+            if (!has_ae_hist_)                                    ae_flags |= kAeFlagForceReset;
+            if (advance_history)                                  ae_flags |= kAeFlagAdvanceHistory;
+        }
+
+        AutoExposurePushConstants aepc{};
+        aepc.scene_w      = cfg_.scene_w;
+        aepc.scene_h      = cfg_.scene_h;
+        aepc.flags        = ae_flags;
+        aepc.key_value    = cfg_.postfx.auto_exposure_key;
+        aepc.adapt_speed  = cfg_.postfx.auto_exposure_speed;
+        aepc.dt_sec       = 1.0f / 60.0f;
+        aepc.min_exposure = 0.35f;
+        aepc.max_exposure = 2.75f;
+
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, auto_exposure_pipe_);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, auto_exposure_pipe_layout_,
+                                0u, 1u, &auto_exposure_set_, 0u, nullptr);
+        vkCmdPushConstants(cmd_buf_, auto_exposure_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(aepc), &aepc);
+        vkCmdDispatch(cmd_buf_, 1u, 1u, 1u);
+
+        cmd_buffer_barrier2(cmd_buf_, auto_exposure_buf_, kAutoExposureBufBytes,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+        if (ae_wants_standalone_depth && depth_info->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            cmd_image_barrier2(cmd_buf_, depth_info->depth_img,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_info->layout,
+                               VK_IMAGE_ASPECT_DEPTH_BIT);
+        }
+    }
+
+    // Restore external depth layout once after both GTAO+SSGI and Auto-Exposure have finished reading it
+    if (depth_active && !depth_needs_blit && depth_info->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        cmd_image_barrier2(cmd_buf_, depth_info->depth_img,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_info->layout,
+                           VK_IMAGE_ASPECT_DEPTH_BIT);
     }
 
     // 6. Optional 5-Mip HDR Bloom Chain (Karis 13-tap Downsample + 9-tap 3x3 Tent Upsample)
@@ -2038,11 +2552,13 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         if (cfg_.postfx.ssgi_enabled)           effect_flags |= kFxSsgi;
         if (cfg_.postfx.pcss_enabled)           effect_flags |= kFxPcss;
         if (cfg_.postfx.volumetric_fog_enabled) effect_flags |= kFxFog;
+        if (ssr_active)                         effect_flags |= kFxSsr;
     }
-    if (bloom_active)                 effect_flags |= kFxBloom;
-    if (dlaa_active)                  effect_flags |= kFxDlaa;
+    if (ae_active)                     effect_flags |= kFxAutoExposure;
+    if (bloom_active)                  effect_flags |= kFxBloom;
+    if (dlaa_active)                   effect_flags |= kFxDlaa;
     if (dlaa_active && has_dlaa_hist_) effect_flags |= kFxHasHistory;
-    if (run_me)                       effect_flags |= kFxHasMv;
+    if (run_me)                        effect_flags |= kFxHasMv;
 
     DlaaComposePushConstants dpc{};
     dpc.out_w                = cfg_.scene_w;
@@ -2066,6 +2582,7 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
     dpc.scene_cut_thresh     = std::clamp(cfg_.scene_cut_thresh, 0.05f, 1.0f);
     dpc.fog_blend            = 1.0f;
     dpc.depth_mv_shift       = run_smooth ? (1.0f - std::clamp(interp_alpha, 0.0f, 1.0f)) : 0.0f;
+    dpc.ssr_intensity        = cfg_.postfx.ssr_intensity;
 
     vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa_compose_pipe_);
     vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa_compose_pipe_layout_,
@@ -2096,34 +2613,6 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         finalize_present_out(final_hdr_);
     }
 
-    // 8. Advance motion history (curr_scene_ -> prev_scene_) only when Smooth Motion is active
-    if (advance_history && run_smooth) {
-        cmd_image_barrier2(cmd_buf_, curr_scene_.image,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                           curr_scene_.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        curr_scene_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-        cmd_image_barrier2(cmd_buf_, prev_scene_.image,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                           prev_scene_.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-        VkImageCopy copy{};
-        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-        copy.extent         = {cfg_.scene_w, cfg_.scene_h, 1u};
-        vkCmdCopyImage(cmd_buf_, curr_scene_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       prev_scene_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
-
-        cmd_image_barrier2(cmd_buf_, prev_scene_.image,
-                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        prev_scene_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-
     if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) return false;
 
     VkCommandBufferSubmitInfo cbsi{};
@@ -2151,17 +2640,34 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
 
     last_compose_pc_       = dpc;
     last_used_smooth_      = run_smooth;
+    last_mv_valid_         = run_me;
     last_depth_active_     = depth_active;
+    last_ssr_active_       = ssr_active;
+    last_ae_active_        = ae_active;
     last_bloom_active_     = bloom_active;
     last_giao_out_idx_     = giao_write_idx;
     last_dlaa_read_idx_    = dlaa_read_idx;
     last_dlaa_write_idx_   = dlaa_write_idx;
+    has_curr_scene_        = true;
     has_executed_frame_    = true;
     last_sdr_valid_        = (out_flags & kOutSdr) != 0u;
     last_hdr_valid_        = (out_flags & kOutHdr) != 0u;
     last_qa_outputs_valid_ = (out_flags & kOutQa)  != 0u;
 
+    if (ae_active) {
+        ae_buf_neutral_ = false;
+        if (advance_history || !has_ae_hist_) {
+            has_ae_hist_ = true;
+        }
+    } else if (dispatch_ae) {
+        ae_buf_neutral_ = true;
+        has_ae_hist_    = false;
+    }
+
     if (advance_history) {
+        if (run_smooth) {
+            pending_prev_scene_promote_ = true;
+        }
         if (depth_active) {
             giao_hist_idx_ = giao_write_idx;
             has_giao_hist_ = true;
@@ -2176,6 +2682,301 @@ bool VkFrameGraph::execute_frame_ex(VkImage                             curr_sce
         }
     }
 
+    return true;
+}
+
+// ============================================================================
+// Lightweight 120-240 Hz VRR Sub-Frame Replay (Zero Redundant ME / GI / SSR / Auto-Exposure)
+// ============================================================================
+bool VkFrameGraph::execute_interpolated_subframe(float interp_alpha) {
+    if (!initialized_ || !has_executed_frame_ || !has_curr_scene_) {
+        return false;
+    }
+
+    const float alpha        = std::isfinite(interp_alpha) ? std::clamp(interp_alpha, 0.0f, 1.0f) : 1.0f;
+    const bool  run_smooth   = (cfg_.smooth_motion != SmoothMotionMode::Off) && has_prev_scene_ && last_mv_valid_;
+    const bool  depth_active = last_depth_active_;
+    const bool  ssr_active   = last_ssr_active_;
+    const bool  ae_active    = last_ae_active_;
+    const bool  bloom_active = cfg_.postfx.bloom_enabled && (cfg_.postfx.bloom_intensity > 1e-4f);
+    const bool  dlaa_active  = cfg_.postfx.dlaa_enabled;
+
+    // Keep live temporal history slots (giao_hist_idx_, dlaa_hist_idx_, auto_exposure_buf_) 100% untouched:
+    // - GI/AO/SSR read cached unwarped t=1.0 buffers without re-dispatching SSR or Auto-Exposure
+    // - DLAA runs spatial Andreev + HDR-safe RCAS (kFxHasHistory=0) and writes only to scratch slot (1 - dlaa_hist_idx_)
+    const uint32_t    giao_out_idx   = last_giao_out_idx_;
+    const uint32_t    dlaa_read_idx  = dlaa_hist_idx_;
+    const uint32_t    dlaa_write_idx = 1u - dlaa_hist_idx_;
+    const VkImageView scene_in_view  = run_smooth ? interp_scene_.view : curr_scene_.view;
+
+    update_dynamic_descriptor_sets(scene_in_view, curr_scene_.view, fallback_depth_.view, false,
+                                   fallback_depth_.view, false,
+                                   depth_active, ssr_active, bloom_active,
+                                   giao_out_idx, dlaa_read_idx, dlaa_write_idx);
+
+    if (vkResetFences(device_, 1u, &exec_fence_) != VK_SUCCESS) return false;
+    if (vkResetCommandPool(device_, cmd_pool_, 0u) != VK_SUCCESS) return false;
+
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_buf_, &cbi) != VK_SUCCESS) return false;
+
+    auto ensure_sampled = [&](GpuImage& img) {
+        if (img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            return;
+        }
+        cmd_image_barrier2(cmd_buf_, img.image,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    };
+
+    ensure_sampled(curr_scene_);
+    ensure_sampled(ui_src_);
+    ensure_sampled(mv_field_);
+    if (depth_active) {
+        ensure_sampled(gtao_ssgi_hist_[giao_out_idx]);
+        ensure_sampled(pcss_shadow_);
+        ensure_sampled(vol_fog_);
+        if (ssr_active) {
+            ensure_sampled(ssr_refl_);
+        }
+    }
+
+    const uint32_t groups8_x  = (cfg_.scene_w + 7u) / 8u;
+    const uint32_t groups8_y  = (cfg_.scene_h + 7u) / 8u;
+    const uint32_t groups16_x = (cfg_.scene_w + 15u) / 16u;
+    const uint32_t groups16_y = (cfg_.scene_h + 15u) / 16u;
+
+    // 1. Bidirectional Motion-Compensated Warp at sub-frame alpha (reusing cached mv_field_)
+    if (run_smooth) {
+        ensure_sampled(prev_scene_);
+        cmd_image_barrier2(cmd_buf_, interp_scene_.image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           interp_scene_.layout, VK_IMAGE_LAYOUT_GENERAL);
+
+        InterpPushConstants ipc{};
+        ipc.width            = cfg_.scene_w;
+        ipc.height           = cfg_.scene_h;
+        ipc.mv_w             = mv_w_;
+        ipc.mv_h             = mv_h_;
+        ipc.alpha_t          = alpha;
+        ipc.scene_cut_thresh = std::clamp(cfg_.scene_cut_thresh, 0.05f, 1.0f);
+        ipc.enabled          = 1u;
+
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, interp_pipe_);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, interp_pipe_layout_,
+                                0u, 1u, &interp_set_, 0u, nullptr);
+        vkCmdPushConstants(cmd_buf_, interp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(ipc), &ipc);
+        vkCmdDispatch(cmd_buf_, groups8_x, groups8_y, 1u);
+
+        cmd_image_barrier2(cmd_buf_, interp_scene_.image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        interp_scene_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    // 2. Optional 5-Mip HDR Bloom on the sub-frame scene
+    if (bloom_active) {
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_down_pipe_);
+        for (uint32_t mip = 0u; mip < kBloomMipCount; ++mip) {
+            GpuImage& dst = bloom_mips_[mip];
+            cmd_image_barrier2(cmd_buf_, dst.image,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               dst.layout, VK_IMAGE_LAYOUT_GENERAL);
+
+            BloomDownPushConstants bdpc{};
+            bdpc.src_w     = (mip == 0u) ? cfg_.scene_w : bloom_mips_[mip - 1u].width;
+            bdpc.src_h     = (mip == 0u) ? cfg_.scene_h : bloom_mips_[mip - 1u].height;
+            bdpc.dst_w     = dst.width;
+            bdpc.dst_h     = dst.height;
+            bdpc.mip_level = (mip == 0u) ? (0u | kMipFlagSrcSrgb) : mip;
+            bdpc.threshold = cfg_.postfx.bloom_threshold;
+            bdpc.soft_knee = cfg_.postfx.bloom_soft_knee;
+            bdpc.clamp_max = 16.0f;
+
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_down_pipe_layout_,
+                                    0u, 1u, &bloom_down_sets_[mip], 0u, nullptr);
+            vkCmdPushConstants(cmd_buf_, bloom_down_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                               0u, sizeof(bdpc), &bdpc);
+            vkCmdDispatch(cmd_buf_, (dst.width + 7u) / 8u, (dst.height + 7u) / 8u, 1u);
+
+            cmd_image_barrier2(cmd_buf_, dst.image,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_up_pipe_);
+        for (int mip = static_cast<int>(kBloomMipCount) - 2; mip >= 0; --mip) {
+            const uint32_t  m_idx = static_cast<uint32_t>(mip);
+            GpuImage&       dst   = bloom_up_mips_[m_idx];
+            const GpuImage& low   = (m_idx + 2u == kBloomMipCount) ? bloom_mips_[kBloomMipCount - 1u]
+                                                                   : bloom_up_mips_[m_idx + 1u];
+
+            cmd_image_barrier2(cmd_buf_, dst.image,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               dst.layout, VK_IMAGE_LAYOUT_GENERAL);
+
+            BloomUpPushConstants bupc{};
+            bupc.src_w         = low.width;
+            bupc.src_h         = low.height;
+            bupc.dst_w         = dst.width;
+            bupc.dst_h         = dst.height;
+            bupc.filter_radius = 1.0f;
+            bupc.blend_weight  = 1.0f;
+            bupc.add_high_mip  = 1u;
+
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_up_pipe_layout_,
+                                    0u, 1u, &bloom_up_sets_[m_idx], 0u, nullptr);
+            vkCmdPushConstants(cmd_buf_, bloom_up_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                               0u, sizeof(bupc), &bupc);
+            vkCmdDispatch(cmd_buf_, (dst.width + 7u) / 8u, (dst.height + 7u) / 8u, 1u);
+
+            cmd_image_barrier2(cmd_buf_, dst.image,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+    }
+
+    // 3. Spatial Andreev DLAA + HDR-Safe RCAS + HDR10/scRGB + Semantic 4:3 UI Compose
+    //    (kFxHasHistory intentionally cleared so moving edges never reproject stale t=0.5 TAA history)
+    const uint32_t out_flags = (cfg_.hdr_mode != HdrOutputMode::Sdr) ? kOutHdr : kOutSdr;
+    auto prep_storage_out = [&](GpuImage& dst, bool written_this_pass) {
+        if (!written_this_pass && dst.layout == VK_IMAGE_LAYOUT_GENERAL) {
+            return;
+        }
+        cmd_image_barrier2(cmd_buf_, dst.image,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           dst.layout, VK_IMAGE_LAYOUT_GENERAL);
+        dst.layout = VK_IMAGE_LAYOUT_GENERAL;
+    };
+
+    prep_storage_out(dlaa_hist_[dlaa_write_idx], dlaa_active);
+    prep_storage_out(final_sdr_,                 (out_flags & kOutSdr) != 0u);
+    prep_storage_out(final_hdr_,                 (out_flags & kOutHdr) != 0u);
+    prep_storage_out(scene_postfx_sdr_,          false);
+    prep_storage_out(ui_aligned_sdr_,            false);
+    prep_storage_out(qa_scene_postfx_hdr_,       false);
+    prep_storage_out(qa_ui_hdr_,                 false);
+    prep_storage_out(qa_final_hdr_,              false);
+
+    uint32_t effect_flags = 0u;
+    if (depth_active) {
+        effect_flags |= kFxHasDepth;
+        if (cfg_.postfx.gtao_enabled) {
+            effect_flags |= kFxGtao;
+            if (cfg_.postfx.gtao_multi_bounce) effect_flags |= kFxGtaoMultiB;
+        }
+        if (cfg_.postfx.ssgi_enabled)           effect_flags |= kFxSsgi;
+        if (cfg_.postfx.pcss_enabled)           effect_flags |= kFxPcss;
+        if (cfg_.postfx.volumetric_fog_enabled) effect_flags |= kFxFog;
+        if (ssr_active)                         effect_flags |= kFxSsr;
+    }
+    if (ae_active)    effect_flags |= kFxAutoExposure;
+    if (bloom_active) effect_flags |= kFxBloom;
+    if (dlaa_active)  effect_flags |= kFxDlaa;
+    if (run_smooth)   effect_flags |= kFxHasMv;
+
+    DlaaComposePushConstants dpc{};
+    dpc.out_w                = cfg_.scene_w;
+    dpc.out_h                = cfg_.scene_h;
+    dpc.ui_w                 = last_compose_pc_.ui_w;
+    dpc.ui_h                 = last_compose_pc_.ui_h;
+    dpc.hdr_mode             = static_cast<uint32_t>(cfg_.hdr_mode);
+    dpc.output_flags         = out_flags;
+    dpc.effect_flags         = effect_flags;
+    dpc.mv_w                 = mv_w_;
+    dpc.mv_h                 = mv_h_;
+    dpc.paper_white_nits     = std::max(cfg_.paper_white_nits, 10.0f);
+    dpc.peak_nits            = std::max(cfg_.peak_nits, dpc.paper_white_nits);
+    dpc.ui_x_scale           = compute_ui_x_scale(cfg_.widescreen, cfg_.widescreen_aspect);
+    dpc.gtao_intensity       = cfg_.postfx.gtao_intensity;
+    dpc.ssgi_intensity       = cfg_.postfx.ssgi_intensity;
+    dpc.pcss_intensity       = cfg_.postfx.pcss_intensity;
+    dpc.bloom_intensity      = cfg_.postfx.bloom_intensity;
+    dpc.dlaa_temporal_weight = cfg_.postfx.dlaa_temporal_weight;
+    dpc.dlaa_rcas_sharpness  = cfg_.postfx.dlaa_rcas_sharpness;
+    dpc.scene_cut_thresh     = std::clamp(cfg_.scene_cut_thresh, 0.05f, 1.0f);
+    dpc.fog_blend            = 1.0f;
+    dpc.depth_mv_shift       = run_smooth ? (1.0f - alpha) : 0.0f;
+    dpc.ssr_intensity        = cfg_.postfx.ssr_intensity;
+
+    vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa_compose_pipe_);
+    vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa_compose_pipe_layout_,
+                            0u, 1u, &dlaa_compose_set_, 0u, nullptr);
+    vkCmdPushConstants(cmd_buf_, dlaa_compose_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(dpc), &dpc);
+    vkCmdDispatch(cmd_buf_, groups16_x, groups16_y, 1u);
+
+    if (dlaa_active) {
+        cmd_image_barrier2(cmd_buf_, dlaa_hist_[dlaa_write_idx].image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        dlaa_hist_[dlaa_write_idx].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    auto finalize_present_out = [&](GpuImage& dst) {
+        cmd_image_barrier2(cmd_buf_, dst.image,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        dst.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    };
+    if ((out_flags & kOutSdr) != 0u) {
+        finalize_present_out(final_sdr_);
+    }
+    if ((out_flags & kOutHdr) != 0u) {
+        finalize_present_out(final_hdr_);
+    }
+
+    if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) return false;
+
+    VkCommandBufferSubmitInfo cbsi{};
+    cbsi.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbsi.commandBuffer = cmd_buf_;
+    VkSubmitInfo2 si{};
+    si.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.commandBufferInfoCount = 1u;
+    si.pCommandBufferInfos    = &cbsi;
+
+    {
+        std::unique_lock<std::mutex> lk;
+        if (queue_mutex_ != nullptr) {
+            lk = std::unique_lock<std::mutex>(*queue_mutex_);
+        }
+        if (vkQueueSubmit2(queue_, 1u, &si, exec_fence_) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (vkWaitForFences(device_, 1u, &exec_fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return false;
+    }
+
+    last_compose_pc_       = dpc;
+    last_used_smooth_      = run_smooth;
+    last_bloom_active_     = bloom_active;
+    last_dlaa_read_idx_    = dlaa_read_idx;
+    last_dlaa_write_idx_   = dlaa_write_idx;
+    last_sdr_valid_        = (out_flags & kOutSdr) != 0u;
+    last_hdr_valid_        = (out_flags & kOutHdr) != 0u;
+    last_qa_outputs_valid_ = false;
     return true;
 }
 
@@ -2242,6 +3043,9 @@ bool VkFrameGraph::materialize_compose_outputs(uint32_t req_flags) const noexcep
         ensure_sampled(gtao_ssgi_hist_[last_giao_out_idx_]);
         ensure_sampled(pcss_shadow_);
         ensure_sampled(vol_fog_);
+        if (last_ssr_active_) {
+            ensure_sampled(ssr_refl_);
+        }
     }
     if (last_bloom_active_) {
         ensure_sampled(bloom_up_mips_[0]);
@@ -2453,6 +3257,59 @@ bool VkFrameGraph::readback_mv_field_rgba16f(std::vector<float>& out_mv_xyzw,
     }
     out_mv_w = mv_w_;
     out_mv_h = mv_h_;
+    return true;
+}
+
+bool VkFrameGraph::readback_auto_exposure(float& out_adapted_luma, float& out_exposure_mult) const {
+    if (!initialized_ || auto_exposure_buf_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!ensure_readback_buffer(kAutoExposureBufBytes)) {
+        return false;
+    }
+    if (vkResetFences(device_, 1u, &exec_fence_) != VK_SUCCESS) return false;
+    if (vkResetCommandPool(device_, cmd_pool_, 0u) != VK_SUCCESS) return false;
+
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_buf_, &cbi) != VK_SUCCESS) return false;
+
+    cmd_buffer_barrier2(cmd_buf_, auto_exposure_buf_, kAutoExposureBufBytes,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkBufferCopy copy{0u, 0u, kAutoExposureBufBytes};
+    vkCmdCopyBuffer(cmd_buf_, auto_exposure_buf_, readback_buf_, 1u, &copy);
+
+    if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) return false;
+
+    VkCommandBufferSubmitInfo cbsi{};
+    cbsi.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbsi.commandBuffer = cmd_buf_;
+    VkSubmitInfo2 si{};
+    si.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.commandBufferInfoCount = 1u;
+    si.pCommandBufferInfos    = &cbsi;
+
+    {
+        std::unique_lock<std::mutex> lk;
+        if (queue_mutex_ != nullptr) {
+            lk = std::unique_lock<std::mutex>(*queue_mutex_);
+        }
+        if (vkQueueSubmit2(queue_, 1u, &si, exec_fence_) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (vkWaitForFences(device_, 1u, &exec_fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return false;
+    }
+
+    AutoExposureGpuState state{};
+    std::memcpy(&state, readback_mapped_, sizeof(state));
+    out_adapted_luma  = state.adapted_luma;
+    out_exposure_mult = state.exposure_mult;
     return true;
 }
 

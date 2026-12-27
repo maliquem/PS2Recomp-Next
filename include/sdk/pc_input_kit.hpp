@@ -222,6 +222,65 @@ struct CameraRigState {
 };
 
 // ============================================================================
+// SplitRateCameraKit: 30/60 Hz Guest -> 120-240 Hz VRR Camera Pose Interpolator
+// ============================================================================
+struct SplitRateCameraPose {
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float yaw_rad   = 0.0f;
+    float pitch_rad = 0.0f;
+    float roll_rad  = 0.0f;
+    float fov_y_deg = 60.0f;
+};
+
+class SplitRateCameraInterpolator {
+public:
+    float cut_distance_threshold  = 50.0f;
+    float cut_angle_rad_threshold = 1.04719755f; // 60 degrees (pi / 3)
+
+    explicit SplitRateCameraInterpolator(float cut_dist      = 50.0f,
+                                         float cut_angle_rad = 1.04719755f) noexcept
+        : cut_distance_threshold(cut_dist),
+          cut_angle_rad_threshold(cut_angle_rad) {}
+
+    void reset() noexcept {
+        prev_     = SplitRateCameraPose{};
+        curr_     = SplitRateCameraPose{};
+        has_pose_ = false;
+        last_cut_ = false;
+    }
+
+    // Pushes a new guest simulation pose (auto-snaps on camera cuts / teleports)
+    void push_guest_pose(const SplitRateCameraPose& pose) noexcept;
+
+    // Samples shortest-arc interpolated pose across [prev, curr] + optional sub-frame mouse-look preview
+    [[nodiscard]] SplitRateCameraPose sample(float alpha,
+                                             float extra_yaw_rad   = 0.0f,
+                                             float extra_pitch_rad = 0.0f) const noexcept;
+
+    [[nodiscard]] bool has_pose() const noexcept { return has_pose_; }
+    [[nodiscard]] bool last_push_was_cut() const noexcept { return last_cut_; }
+    [[nodiscard]] const SplitRateCameraPose& prev_pose() const noexcept { return prev_; }
+    [[nodiscard]] const SplitRateCameraPose& curr_pose() const noexcept { return curr_; }
+
+    // Shortest-arc radian wrap-around helpers across [-pi, pi]
+    [[nodiscard]] static float wrap_angle_rad(float rad) noexcept;
+    [[nodiscard]] static float shortest_angle_delta_rad(float from_rad, float to_rad) noexcept;
+    [[nodiscard]] static float lerp_angle_rad(float prev_rad, float curr_rad, float alpha) noexcept;
+
+    // Shortest-arc fixed-point wrap-around interpolation for Sony 12-bit (4096) & 16-bit (65536) guest angle registers
+    [[nodiscard]] static int32_t lerp_angle_fixed(int32_t prev_angle,
+                                                  int32_t curr_angle,
+                                                  int32_t modulus_pow2,
+                                                  float   alpha) noexcept;
+
+private:
+    SplitRateCameraPose prev_{};
+    SplitRateCameraPose curr_{};
+    bool                has_pose_ = false;
+    bool                last_cut_ = false;
+};
+
+// ============================================================================
 // PcInputKit: 64-Action Rebinding, Alt+Enter Guard, Camera Rig & PadManHle
 // ============================================================================
 class PcInputKit {

@@ -1093,6 +1093,129 @@ void Mpeg2IpuDecoder::reset() noexcept {
     cur_y_.clear();
     cur_cb_.clear();
     cur_cr_.clear();
+    deblock_y_.clear();
+    deblock_cb_.clear();
+    deblock_cr_.clear();
+}
+
+namespace {
+
+inline void deblock_edge_1d(uint8_t& s_p3, uint8_t& s_p2, uint8_t& s_p1, uint8_t& s_p0,
+                            uint8_t& s_q0, uint8_t& s_q1, uint8_t& s_q2, uint8_t& s_q3,
+                            int32_t thr_edge, int32_t thr_flat, int32_t thr_strong_flat) noexcept {
+    const int32_t p3 = static_cast<int32_t>(s_p3);
+    const int32_t p2 = static_cast<int32_t>(s_p2);
+    const int32_t p1 = static_cast<int32_t>(s_p1);
+    const int32_t p0 = static_cast<int32_t>(s_p0);
+    const int32_t q0 = static_cast<int32_t>(s_q0);
+    const int32_t q1 = static_cast<int32_t>(s_q1);
+    const int32_t q2 = static_cast<int32_t>(s_q2);
+    const int32_t q3 = static_cast<int32_t>(s_q3);
+
+    const int32_t d0  = q0 - p0;
+    const int32_t ad0 = (d0 < 0) ? -d0 : d0;
+    if (ad0 == 0 || ad0 >= thr_edge) {
+        return; // Flat zero diff or true high-contrast edge: preserve bit-exact
+    }
+
+    const int32_t dp01 = std::abs(p1 - p0);
+    const int32_t dp12 = std::abs(p2 - p1);
+    const int32_t dq01 = std::abs(q1 - q0);
+    const int32_t dq12 = std::abs(q2 - q1);
+    const int32_t ap   = std::max(dp01, dp12);
+    const int32_t aq   = std::max(dq01, dq12);
+    if (ap >= thr_flat || aq >= thr_flat) {
+        return; // High-frequency interior texture: do not blur
+    }
+
+    if (ap <= thr_strong_flat && aq <= thr_strong_flat) {
+        // Strong flat-block adaptive deblocking ramp (MPEG-4 Annex F / ISO 13818-2 DC-step smoothing)
+        const int32_t np0 = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
+        const int32_t nq0 = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
+        const int32_t np1 = (2 * p2 + 3 * p1 + 2 * p0 + q0 + 4) >> 3;
+        const int32_t nq1 = (p0 + 2 * q0 + 3 * q1 + 2 * q2 + 4) >> 3;
+        const int32_t np2 = (2 * p3 + 3 * p2 + 2 * p1 + p0 + 4) >> 3;
+        const int32_t nq2 = (q0 + 2 * q1 + 3 * q2 + 2 * q3 + 4) >> 3;
+        s_p2 = clamp_u8(np2);
+        s_p1 = clamp_u8(np1);
+        s_p0 = clamp_u8(np0);
+        s_q0 = clamp_u8(nq0);
+        s_q1 = clamp_u8(nq1);
+        s_q2 = clamp_u8(nq2);
+    } else {
+        // Weak sloped-block adaptive boundary filter
+        const int32_t tc    = std::max<int32_t>(1, thr_edge / 4);
+        const int32_t raw_d = (4 * d0 + (p1 - q1) + 4) >> 3;
+        const int32_t delta = std::clamp(raw_d, -tc, tc);
+        const int32_t d1    = delta / 2;
+        s_p0 = clamp_u8(p0 + delta);
+        s_q0 = clamp_u8(q0 - delta);
+        s_p1 = clamp_u8(p1 + d1);
+        s_q1 = clamp_u8(q1 - d1);
+    }
+}
+
+void deblock_plane_8x8(uint8_t* plane,
+                       uint32_t stride,
+                       uint32_t width,
+                       uint32_t height,
+                       uint32_t avg_qscale,
+                       bool     is_chroma) noexcept {
+    if (plane == nullptr || width < 16u || height < 16u || stride < width) return;
+
+    const int32_t qp = static_cast<int32_t>(std::clamp(avg_qscale, 2u, 112u));
+    const int32_t thr_edge = is_chroma
+                                 ? std::clamp(qp * 2, 8, 42)
+                                 : std::clamp(qp * 3, 12, 56);
+    const int32_t thr_flat        = std::clamp(qp + 2, 5, 22);
+    const int32_t thr_strong_flat = std::clamp(qp / 2 + 2, 3, 12);
+
+    // 1. Vertical 8x8 block boundaries (filter horizontally across x = 8, 16, ...)
+    for (uint32_t y = 0u; y < height; ++y) {
+        uint8_t* row = plane + static_cast<std::size_t>(y) * stride;
+        for (uint32_t bx = 8u; bx + 4u <= width; bx += 8u) {
+            deblock_edge_1d(row[bx - 4u], row[bx - 3u], row[bx - 2u], row[bx - 1u],
+                            row[bx + 0u], row[bx + 1u], row[bx + 2u], row[bx + 3u],
+                            thr_edge, thr_flat, thr_strong_flat);
+        }
+    }
+
+    // 2. Horizontal 8x8 block boundaries (filter vertically across y = 8, 16, ...)
+    for (uint32_t by = 8u; by + 4u <= height; by += 8u) {
+        uint8_t* r_p3 = plane + static_cast<std::size_t>(by - 4u) * stride;
+        uint8_t* r_p2 = plane + static_cast<std::size_t>(by - 3u) * stride;
+        uint8_t* r_p1 = plane + static_cast<std::size_t>(by - 2u) * stride;
+        uint8_t* r_p0 = plane + static_cast<std::size_t>(by - 1u) * stride;
+        uint8_t* r_q0 = plane + static_cast<std::size_t>(by + 0u) * stride;
+        uint8_t* r_q1 = plane + static_cast<std::size_t>(by + 1u) * stride;
+        uint8_t* r_q2 = plane + static_cast<std::size_t>(by + 2u) * stride;
+        uint8_t* r_q3 = plane + static_cast<std::size_t>(by + 3u) * stride;
+        for (uint32_t x = 0u; x < width; ++x) {
+            deblock_edge_1d(r_p3[x], r_p2[x], r_p1[x], r_p0[x],
+                            r_q0[x], r_q1[x], r_q2[x], r_q3[x],
+                            thr_edge, thr_flat, thr_strong_flat);
+        }
+    }
+}
+
+} // namespace
+
+void Mpeg2IpuDecoder::deblock_ycbcr420_8x8(uint8_t* y_plane,
+                                           uint32_t y_stride,
+                                           uint8_t* cb_plane,
+                                           uint8_t* cr_plane,
+                                           uint32_t c_stride,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t avg_qscale) noexcept {
+    if (width == 0u || height == 0u) return;
+    deblock_plane_8x8(y_plane, y_stride, width, height, avg_qscale, false);
+    const uint32_t cw = width >> 1u;
+    const uint32_t ch = height >> 1u;
+    if (cw >= 16u && ch >= 16u) {
+        deblock_plane_8x8(cb_plane, c_stride, cw, ch, avg_qscale, true);
+        deblock_plane_8x8(cr_plane, c_stride, cw, ch, avg_qscale, true);
+    }
 }
 
 void Mpeg2IpuDecoder::idct_8x8_avx2(int16_t block[64]) noexcept {
@@ -1419,7 +1542,9 @@ bool Mpeg2IpuDecoder::decode_single_picture(const uint8_t*     pic_data,
         ref_cr_.assign(cur_cr_.size(), 128u);
     }
 
-    uint8_t pic_coding_type = 1u;
+    uint8_t  pic_coding_type = 1u;
+    uint64_t qscale_sum      = 0u;
+    uint32_t qscale_cnt      = 0u;
     // Scan picture header (0x00), optional picture coding ext (0xB5 ext=8), and slices (0x01..0xAF)
     std::size_t pos = 0u;
     while (pos + 4u <= pic_size) {
@@ -1537,6 +1662,8 @@ bool Mpeg2IpuDecoder::decode_single_picture(const uint8_t*     pic_data,
                     q_code = br.read_bits(5);
                     qscale = seq_.q_scale_type ? kNonLinearQuantScale[q_code] : static_cast<int32_t>(q_code * 2u);
                 }
+                qscale_sum += static_cast<uint64_t>(std::max<int32_t>(qscale, 1));
+                ++qscale_cnt;
 
                 int32_t mv_x = 0;
                 int32_t mv_y = 0;
@@ -1633,10 +1760,26 @@ bool Mpeg2IpuDecoder::decode_single_picture(const uint8_t*     pic_data,
     out_frame.is_keyframe         = (pic_coding_type == 1u);
     out_frame.rgba8.resize(static_cast<std::size_t>(seq_.width) * seq_.height * 4u);
 
-    csc_ycbcr420_to_rgba8_avx2(cur_y_.data(), stride_y, cur_cb_.data(), cur_cr_.data(), stride_c,
-                               seq_.width, seq_.height, out_frame.rgba8.data(), seq_.width * 4u);
+    if (deblock_enabled_) {
+        // Out-of-loop deblocking into reusable scratch planes so ref_* stays pristine for P-frame MC
+        deblock_y_  = cur_y_;
+        deblock_cb_ = cur_cb_;
+        deblock_cr_ = cur_cr_;
+        const uint32_t avg_qscale = (qscale_cnt > 0u)
+                                        ? static_cast<uint32_t>(qscale_sum / qscale_cnt)
+                                        : 16u;
+        deblock_ycbcr420_8x8(deblock_y_.data(), stride_y,
+                             deblock_cb_.data(), deblock_cr_.data(), stride_c,
+                             seq_.width, seq_.height, avg_qscale);
+        csc_ycbcr420_to_rgba8_avx2(deblock_y_.data(), stride_y,
+                                   deblock_cb_.data(), deblock_cr_.data(), stride_c,
+                                   seq_.width, seq_.height, out_frame.rgba8.data(), seq_.width * 4u);
+    } else {
+        csc_ycbcr420_to_rgba8_avx2(cur_y_.data(), stride_y, cur_cb_.data(), cur_cr_.data(), stride_c,
+                                   seq_.width, seq_.height, out_frame.rgba8.data(), seq_.width * 4u);
+    }
 
-    // Promote decoded picture as reference for upcoming P-frames
+    // Promote unfiltered decoded picture as reference for upcoming P-frames
     ref_y_.swap(cur_y_);
     ref_cb_.swap(cur_cb_);
     ref_cr_.swap(cur_cr_);

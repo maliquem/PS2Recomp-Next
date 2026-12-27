@@ -159,8 +159,9 @@ void main() {
         const uint sel_a = st.alpha_reg & 3u;
         const uint sel_b = (st.alpha_reg >> 2) & 3u;
         const uint sel_c = (st.alpha_reg >> 4) & 3u;
+        const uint sel_d = (st.alpha_reg >> 6) & 3u;
         const int  C     = (sel_c == 0u) ? Cs.a : int((st.alpha_reg >> 8) & 0xFFu);
-        if (sel_a == 0u && sel_b == 1u) {
+        if (sel_a == 0u && sel_b == 1u && sel_d == 1u) {
             const int fb_u8 = (C * 255 + 64) >> 7;
             blend_factor = float(fb_u8) * (1.0 / 255.0);
             if (C > 0 && C < 64) {
@@ -168,7 +169,14 @@ void main() {
                 const int k = min((128 - q + C) / (C * 2), 127 / max(fb_u8, 1));
                 out_rgb_f = vec3(max(Cs.rgb - k, ivec3(0)));
             }
-        } else if (sel_a == 0u) {
+        } else if (sel_a == 1u && sel_b == 0u && sel_d == 0u) {
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+        } else if (sel_a == 2u && sel_b == 1u && sel_d == 1u) {
+            const int fb_u8 = (C * 255 + 64) >> 7;
+            blend_factor = float(fb_u8) * (1.0 / 255.0);
+            out_rgb_f = vec3(0.0);
+        } else if (sel_a == 0u && sel_b == 2u) {
             out_rgb_f = vec3(min((Cs.rgb * C) >> 7, ivec3(255)));
         } else {
             out_rgb_f = vec3(min((Cs.rgb * C + 127) >> 7, ivec3(255)));

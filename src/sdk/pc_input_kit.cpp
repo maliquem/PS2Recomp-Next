@@ -568,4 +568,135 @@ void PcInputKit::push_to_padman(ps2::iop::PadManHle&  padman,
     padman.set_host_input(port, slot, ds2);
 }
 
+// ============================================================================
+// SplitRateCameraInterpolator Implementation
+// ============================================================================
+float SplitRateCameraInterpolator::wrap_angle_rad(float rad) noexcept {
+    if (!std::isfinite(rad)) return 0.0f;
+    const float w = std::remainder(rad, kTwoPi);
+    return std::isfinite(w) ? w : 0.0f;
+}
+
+float SplitRateCameraInterpolator::shortest_angle_delta_rad(float from_rad, float to_rad) noexcept {
+    if (!std::isfinite(from_rad) || !std::isfinite(to_rad)) return 0.0f;
+    return wrap_angle_rad(to_rad - from_rad);
+}
+
+float SplitRateCameraInterpolator::lerp_angle_rad(float prev_rad, float curr_rad, float alpha) noexcept {
+    if (!std::isfinite(prev_rad)) return wrap_angle_rad(curr_rad);
+    if (!std::isfinite(curr_rad)) return wrap_angle_rad(prev_rad);
+    const float t = std::isfinite(alpha) ? std::clamp(alpha, 0.0f, 1.0f) : 1.0f;
+    return wrap_angle_rad(prev_rad + shortest_angle_delta_rad(prev_rad, curr_rad) * t);
+}
+
+int32_t SplitRateCameraInterpolator::lerp_angle_fixed(int32_t prev_angle,
+                                                      int32_t curr_angle,
+                                                      int32_t modulus_pow2,
+                                                      float   alpha) noexcept {
+    if (modulus_pow2 <= 1) return 0;
+    const float    t       = std::isfinite(alpha) ? std::clamp(alpha, 0.0f, 1.0f) : 1.0f;
+    const uint64_t mod     = static_cast<uint64_t>(modulus_pow2);
+    const bool     is_pow2 = (mod & (mod - 1u)) == 0u;
+    const int64_t  m       = static_cast<int64_t>(mod);
+
+    auto norm_mod = [&](int64_t v) noexcept -> int64_t {
+        if (is_pow2) {
+            return static_cast<int64_t>(static_cast<uint64_t>(v) & (mod - 1u));
+        }
+        int64_t r = v % m;
+        if (r < 0) r += m;
+        return r;
+    };
+
+    const int64_t p = norm_mod(prev_angle);
+    const int64_t c = norm_mod(curr_angle);
+    int64_t diff    = c - p;
+    if (diff * 2 > m) {
+        diff -= m;
+    } else if (diff * 2 <= -m) {
+        diff += m;
+    }
+
+    const int64_t delta = static_cast<int64_t>(std::llround(static_cast<double>(diff) * static_cast<double>(t)));
+    return static_cast<int32_t>(norm_mod(p + delta));
+}
+
+void SplitRateCameraInterpolator::push_guest_pose(const SplitRateCameraPose& pose) noexcept {
+    const bool finite_pose =
+        std::isfinite(pose.pos[0]) && std::isfinite(pose.pos[1]) && std::isfinite(pose.pos[2]) &&
+        std::isfinite(pose.yaw_rad) && std::isfinite(pose.pitch_rad) &&
+        std::isfinite(pose.roll_rad) && std::isfinite(pose.fov_y_deg);
+
+    if (!has_pose_) {
+        SplitRateCameraPose clean = pose;
+        if (!std::isfinite(clean.pos[0]))    clean.pos[0]    = 0.0f;
+        if (!std::isfinite(clean.pos[1]))    clean.pos[1]    = 0.0f;
+        if (!std::isfinite(clean.pos[2]))    clean.pos[2]    = 0.0f;
+        if (!std::isfinite(clean.yaw_rad))   clean.yaw_rad   = 0.0f;
+        if (!std::isfinite(clean.pitch_rad)) clean.pitch_rad = 0.0f;
+        if (!std::isfinite(clean.roll_rad))  clean.roll_rad  = 0.0f;
+        if (!std::isfinite(clean.fov_y_deg)) clean.fov_y_deg = 60.0f;
+        prev_     = clean;
+        curr_     = clean;
+        has_pose_ = true;
+        last_cut_ = true;
+        return;
+    }
+
+    if (!finite_pose) {
+        // Reject transient NaN/Inf guest poses without poisoning previously valid camera history
+        prev_     = curr_;
+        last_cut_ = true;
+        return;
+    }
+
+    const float dx   = pose.pos[0] - curr_.pos[0];
+    const float dy   = pose.pos[1] - curr_.pos[1];
+    const float dz   = pose.pos[2] - curr_.pos[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+    const float dyaw    = std::fabs(shortest_angle_delta_rad(curr_.yaw_rad, pose.yaw_rad));
+    const float dpitch  = std::fabs(shortest_angle_delta_rad(curr_.pitch_rad, pose.pitch_rad));
+    const float droll   = std::fabs(shortest_angle_delta_rad(curr_.roll_rad, pose.roll_rad));
+    const float max_ang = std::max({dyaw, dpitch, droll});
+
+    const bool non_finite = !std::isfinite(dist) || !std::isfinite(max_ang);
+    const bool dist_cut   = (cut_distance_threshold > 0.0f) && (dist >= cut_distance_threshold);
+    const bool angle_cut  = (cut_angle_rad_threshold > 0.0f) && (max_ang >= cut_angle_rad_threshold);
+
+    if (non_finite || dist_cut || angle_cut) {
+        prev_     = pose;
+        curr_     = pose;
+        last_cut_ = true;
+    } else {
+        prev_     = curr_;
+        curr_     = pose;
+        last_cut_ = false;
+    }
+}
+
+SplitRateCameraPose SplitRateCameraInterpolator::sample(float alpha,
+                                                        float extra_yaw_rad,
+                                                        float extra_pitch_rad) const noexcept {
+    SplitRateCameraPose out{};
+    if (!has_pose_) {
+        out.yaw_rad   = wrap_angle_rad(extra_yaw_rad);
+        out.pitch_rad = wrap_angle_rad(extra_pitch_rad);
+        return out;
+    }
+
+    const float t      = std::isfinite(alpha) ? std::clamp(alpha, 0.0f, 1.0f) : 1.0f;
+    const float ex_yaw = std::isfinite(extra_yaw_rad) ? extra_yaw_rad : 0.0f;
+    const float ex_pit = std::isfinite(extra_pitch_rad) ? extra_pitch_rad : 0.0f;
+
+    out.pos[0]    = prev_.pos[0] + (curr_.pos[0] - prev_.pos[0]) * t;
+    out.pos[1]    = prev_.pos[1] + (curr_.pos[1] - prev_.pos[1]) * t;
+    out.pos[2]    = prev_.pos[2] + (curr_.pos[2] - prev_.pos[2]) * t;
+    out.yaw_rad   = wrap_angle_rad(lerp_angle_rad(prev_.yaw_rad, curr_.yaw_rad, t) + ex_yaw);
+    out.pitch_rad = wrap_angle_rad(lerp_angle_rad(prev_.pitch_rad, curr_.pitch_rad, t) + ex_pit);
+    out.roll_rad  = lerp_angle_rad(prev_.roll_rad, curr_.roll_rad, t);
+    out.fov_y_deg = prev_.fov_y_deg + (curr_.fov_y_deg - prev_.fov_y_deg) * t;
+    return out;
+}
+
 } // namespace ps2::sdk

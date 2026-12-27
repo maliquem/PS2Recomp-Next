@@ -12,6 +12,7 @@
 #include "gif/semantic_tags.hpp"
 #include "gs_vk/gs_state.hpp"
 #include "gs_vk/gs_texture_key.hpp"
+#include "gs_vk/hd_tex_manager.hpp"
 #include "gs_vk/vk_gs_renderer.hpp"
 #include "host/audio_sink.hpp"
 #include "host/pss_ipu_decoder.hpp"
@@ -63,6 +64,8 @@ void print_usage() {
         << "  --smooth-motion <mode>     off | on | auto (default: off)\n"
         << "  --postfx <preset>          off | authentic | dungeon | cinematic | ultra (default: off)\n"
         << "  --hd-pack <dir>            Mount HD texture pack (pack.toml + textures.tsv + BC7/PNG)\n"
+        << "  --dump-textures <dir>      Dump unique guest textures (ps2t-v1-<hex>.png + textures.tsv)\n"
+        << "  --bake-hd-pack <src> <dst> Bake PNG HD pack into mipmapped BC7 .dds pack and exit\n"
         << "  --pss <file.pss>           Demux & decode Sony .PSS MPEG-2 FMV + PS-ADPCM audio\n"
         << "  --audio-backend <kind>     auto | sdl3 | wasapi | null (default: auto)\n"
         << "  -h, --help                 Show this help message\n";
@@ -482,6 +485,21 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (!opts.bake_hd_pack_src.empty()) {
+        ps2::gs_vk::HdPackBakeStats stats{};
+        std::string                 bake_err;
+        if (!ps2::gs_vk::bake_hd_pack_directory(opts.bake_hd_pack_src, opts.bake_hd_pack_dst, &stats, &bake_err)) {
+            std::cerr << "[ps2_next_host] --bake-hd-pack failed: " << bake_err << "\n";
+            return 1;
+        }
+        std::cout << "[ps2_next_host] Baked HD pack: baked=" << stats.textures_baked
+                  << " copied=" << stats.textures_copied
+                  << " companions=" << stats.companions_baked
+                  << " widescreen=" << stats.widescreen_baked
+                  << " bytes=" << stats.total_output_bytes << "\n";
+        return 0;
+    }
+
 #if !PS2_HAS_VULKAN_HEADERS
     std::cerr << "[ps2_next_host] Built without Vulkan 1.3 headers; cannot run host.\n";
     return 1;
@@ -602,6 +620,17 @@ int main(int argc, char** argv) {
         audio_sink.shutdown();
         iop_service.stop();
         return 1;
+    }
+
+    if (!opts.dump_textures_dir.empty()) {
+        if (!gs.set_texture_dump_dir(opts.dump_textures_dir)) {
+            std::cerr << "[ps2_next_host] Failed enabling --dump-textures at: " << opts.dump_textures_dir << "\n";
+            gs.shutdown();
+            window.shutdown();
+            audio_sink.shutdown();
+            iop_service.stop();
+            return 1;
+        }
     }
 
     // Upload canonical 64x64 scene texture to GS VRAM (tbp0 = 8192 blocks = 2 MiB offset)

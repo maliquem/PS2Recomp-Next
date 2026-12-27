@@ -26,6 +26,15 @@ layout(set = 0, binding = 13, rgba16f) writeonly uniform image2D u_QaScenePostFx
 layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D u_QaUiPlaneHdrOut;
 layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_QaFinalHdrOut;
 
+// Phase 9B: Half-Res SSR & GPU Auto-Exposure SSBO (bindings 16..17)
+layout(set = 0, binding = 16) uniform sampler2D u_SsrTex;
+layout(std430, set = 0, binding = 17) readonly buffer AutoExposureRead {
+    float adapted_luma;
+    float exposure_mult;
+    uint  initialized;
+    uint  frame_counter;
+} u_AutoExposure;
+
 layout(push_constant) uniform DlaaComposePC {
     uint  out_w;
     uint  out_h;
@@ -33,7 +42,7 @@ layout(push_constant) uniform DlaaComposePC {
     uint  ui_h;
     uint  hdr_mode;             // 0 = SDR, 1 = HDR10 (ST.2084 PQ Rec.2020), 2 = scRGB Extended Linear
     uint  output_flags;         // bit0 = write FinalSdr, bit1 = write FinalHdr, bit2 = write Qa* + ScenePostFx/UiAligned
-    uint  effect_flags;         // bit0=gtao, bit1=gtao_mb, bit2=ssgi, bit3=pcss, bit4=fog, bit5=bloom, bit6=dlaa, bit7=has_hist, bit8=has_mv, bit9=has_depth
+    uint  effect_flags;         // bit0=gtao..bit9=has_depth, bit10=ssr, bit11=auto_exposure
     uint  mv_w;
     uint  mv_h;
     float paper_white_nits;
@@ -48,6 +57,7 @@ layout(push_constant) uniform DlaaComposePC {
     float scene_cut_thresh;
     float fog_blend;
     float depth_mv_shift;       // (1 - interp_alpha) when Smooth Motion active (warps t=1.0 depth FX onto t=alpha_t scene)
+    float ssr_intensity;
 } pc;
 
 const uint kOutSdr         = 1u;
@@ -64,6 +74,8 @@ const uint kFxDlaa         = 64u;
 const uint kFxHasHistory   = 128u;
 const uint kFxHasMv        = 256u;
 const uint kFxHasDepth     = 512u;
+const uint kFxSsr          = 1024u;
+const uint kFxAutoExposure = 2048u;
 
 // Total LDS = 4800 + 3888 = 8688 bytes (<9 KiB, fits >3 resident workgroups/SM)
 shared vec3 s_curr[20][20];
@@ -333,6 +345,14 @@ vec3 eval_scene_linear_with_postfx(ivec2 px, vec2 inv_dims, ivec2 scene_sz, bool
         }
     }
 
+    // 3b. Half-Res Rough Screen-Space Reflections (warped by depth_mv_shift on interpolated sub-frames)
+    if (has_depth && (pc.effect_flags & kFxSsr) != 0u && pc.ssr_intensity > 1e-4) {
+        vec4  ssr    = sanitize_vec4(textureLod(u_SsrTex, uv_depth, 0.0));
+        float refl_w = clamp(ssr.a, 0.0, 1.0);
+        vec3  refl_c = max(ssr.rgb, vec3(0.0));
+        scene_lin    = max(scene_lin * (1.0 - refl_w * 0.5) + refl_c, vec3(0.0));
+    }
+
     // 4. Volumetric Fog (Beer-Lambert transmittance + additive inscatter)
     if (has_depth && (pc.effect_flags & kFxFog) != 0u && pc.fog_blend > 1e-4) {
         vec4  fog = sanitize_vec4(textureLod(u_VolFogTex, uv_depth, 0.0));
@@ -520,6 +540,13 @@ void main() {
         scene_lin = eval_scene_linear_with_postfx(px, inv_dims, scene_sz, false);
     }
 
+    // 3b. GPU Temporal Auto-Exposure HDR: scale linear scene radiance strictly BEFORE tonemapping
+    //     and strictly BEFORE UI_2D composition so HUD remains anchored at paper_white_nits.
+    if ((pc.effect_flags & kFxAutoExposure) != 0u) {
+        float exp_mult = clamp(sanitize_f(u_AutoExposure.exposure_mult, 1.0), 0.35, 2.75);
+        scene_lin      = max(sanitize_vec3(scene_lin * exp_mult), vec3(0.0));
+    }
+
     // =========================================================================
     // 4. Semantic Widescreen UI_2D Sampling (Centered 4:3 HUD, Zero UI Bleed)
     // =========================================================================
@@ -546,7 +573,7 @@ void main() {
     // =========================================================================
     // 5. SDR Output Path (C1-Smooth Shoulder Anchored at 0.85 When Additive PostFX Active)
     // =========================================================================
-    bool  has_additive_fx = ((pc.effect_flags & (kFxBloom | kFxSsgi | kFxFog)) != 0u);
+    bool  has_additive_fx = ((pc.effect_flags & (kFxBloom | kFxSsgi | kFxFog | kFxSsr | kFxAutoExposure)) != 0u);
     vec3  scene_sdr_lin   = scene_lin;
     float sdr_peak        = max(scene_sdr_lin.r, max(scene_sdr_lin.g, scene_sdr_lin.b));
     if (has_additive_fx && sdr_peak > 0.85) {

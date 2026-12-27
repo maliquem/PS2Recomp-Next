@@ -1,6 +1,8 @@
 // src/sdk/native_menu_kit.cpp
 
 #include "sdk/native_menu_kit.hpp"
+#include "host/ps2_vm_runtime.hpp"
+#include "iop_hle/spu2_avx2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -176,6 +178,13 @@ void PortSettings::apply_postfx_preset(ps2::host::PostFxPreset preset) noexcept 
     depth_far              = cfg.depth_far;
     depth_fov_y_deg        = cfg.depth_fov_y_deg;
     auto_2d_depth_bypass   = cfg.auto_2d_depth_bypass;
+    ssr_enabled            = cfg.ssr_enabled;
+    ssr_intensity          = cfg.ssr_intensity;
+    ssr_max_roughness      = cfg.ssr_max_roughness;
+    auto_exposure_enabled  = cfg.auto_exposure_enabled;
+    auto_exposure_key      = cfg.auto_exposure_key;
+    auto_exposure_speed    = cfg.auto_exposure_speed;
+    auto_vu1_light_probe   = cfg.auto_vu1_light_probe;
 }
 
 ps2::host::PostFxConfig PortSettings::to_postfx_config() const noexcept {
@@ -216,6 +225,13 @@ ps2::host::PostFxConfig PortSettings::to_postfx_config() const noexcept {
     cfg.depth_far              = depth_far;
     cfg.depth_fov_y_deg        = depth_fov_y_deg;
     cfg.auto_2d_depth_bypass   = auto_2d_depth_bypass;
+    cfg.ssr_enabled            = ssr_enabled;
+    cfg.ssr_intensity          = ssr_intensity;
+    cfg.ssr_max_roughness      = ssr_max_roughness;
+    cfg.auto_exposure_enabled  = auto_exposure_enabled;
+    cfg.auto_exposure_key      = auto_exposure_key;
+    cfg.auto_exposure_speed    = auto_exposure_speed;
+    cfg.auto_vu1_light_probe   = auto_vu1_light_probe;
     return ps2::host::sanitize_postfx_config(cfg);
 }
 
@@ -312,6 +328,13 @@ std::vector<NativeMenuKit::MenuItemView> NativeMenuKit::build_tab_items(const Pc
             slider("DLAA Temporal Weight", fmt_pct(settings_.dlaa_temporal_weight), settings_.dlaa_temporal_weight / 0.96f);
             slider("DLAA RCAS Sharpness", fmt_pct(settings_.dlaa_rcas_sharpness), settings_.dlaa_rcas_sharpness);
             toggle("Auto 2D Depth Bypass", settings_.auto_2d_depth_bypass);
+            toggle("Screen-Space Reflections", settings_.ssr_enabled);
+            slider("SSR Intensity", fmt_f2(settings_.ssr_intensity), settings_.ssr_intensity / 1.50f);
+            slider("SSR Max Roughness", fmt_f2(settings_.ssr_max_roughness), (settings_.ssr_max_roughness - 0.05f) / 0.95f);
+            toggle("Auto-Exposure HDR", settings_.auto_exposure_enabled);
+            slider("Auto-Exposure Key", fmt_f2(settings_.auto_exposure_key), (settings_.auto_exposure_key - 0.05f) / 0.55f);
+            slider("Auto-Exposure Speed", fmt_f2(settings_.auto_exposure_speed), (settings_.auto_exposure_speed - 0.25f) / 9.75f);
+            toggle("Auto VU1 Light Probe", settings_.auto_vu1_light_probe);
             break;
         }
         case MenuTab::Audio: {
@@ -321,6 +344,9 @@ std::vector<NativeMenuKit::MenuItemView> NativeMenuKit::build_tab_items(const Pc
             slider("Voice Volume", std::to_string(settings_.voice_vol) + "%", static_cast<float>(settings_.voice_vol) * 0.01f);
             slider("FMV Volume", std::to_string(settings_.fmv_vol) + "%", static_cast<float>(settings_.fmv_vol) * 0.01f);
             toggle("Mute When Unfocused", settings_.mute_bg);
+            toggle("SPU2 Hi-Fi Sinc", settings_.spu2_hifi_sinc);
+            toggle("Headphone Binaural", settings_.headphone_binaural);
+            slider("Binaural Crossfeed", fmt_pct(settings_.binaural_strength), settings_.binaural_strength / 0.65f);
             break;
         }
         case MenuTab::Controls: {
@@ -415,7 +441,7 @@ void NativeMenuKit::adjust_item(std::size_t                 row,
                 constexpr int kCnt = static_cast<int>(ps2::host::kPostFxPresetCount);
                 const int m = (static_cast<int>(settings_.postfx_preset) + delta + kCnt) % kCnt;
                 settings_.apply_postfx_preset(static_cast<ps2::host::PostFxPreset>(m));
-            } else if (row >= 10u && row <= 29u) {
+            } else if (row >= 10u && row <= 36u) {
                 auto adj_f = [&](float& v, float lo, float hi, float step) {
                     v = has_abs_norm
                         ? (lo + n * (hi - lo))
@@ -442,6 +468,13 @@ void NativeMenuKit::adjust_item(std::size_t                 row,
                     case 27u: adj_f(settings_.dlaa_temporal_weight, 0.0f, 0.96f, 0.04f); break;
                     case 28u: adj_f(settings_.dlaa_rcas_sharpness, 0.0f, 1.0f, 0.05f); break;
                     case 29u: settings_.auto_2d_depth_bypass = !settings_.auto_2d_depth_bypass; break;
+                    case 30u: settings_.ssr_enabled = !settings_.ssr_enabled; break;
+                    case 31u: adj_f(settings_.ssr_intensity, 0.0f, 1.50f, 0.05f); break;
+                    case 32u: adj_f(settings_.ssr_max_roughness, 0.05f, 1.0f, 0.05f); break;
+                    case 33u: settings_.auto_exposure_enabled = !settings_.auto_exposure_enabled; break;
+                    case 34u: adj_f(settings_.auto_exposure_key, 0.05f, 0.60f, 0.02f); break;
+                    case 35u: adj_f(settings_.auto_exposure_speed, 0.25f, 10.0f, 0.25f); break;
+                    case 36u: settings_.auto_vu1_light_probe = !settings_.auto_vu1_light_probe; break;
                     default: changed = false; break;
                 }
                 if (changed) {
@@ -463,6 +496,13 @@ void NativeMenuKit::adjust_item(std::size_t                 row,
             else if (row == 3u) adj_vol(settings_.voice_vol);
             else if (row == 4u) adj_vol(settings_.fmv_vol);
             else if (row == 5u) settings_.mute_bg = !settings_.mute_bg;
+            else if (row == 6u) settings_.spu2_hifi_sinc = !settings_.spu2_hifi_sinc;
+            else if (row == 7u) settings_.headphone_binaural = !settings_.headphone_binaural;
+            else if (row == 8u) {
+                settings_.binaural_strength = has_abs_norm
+                    ? (n * 0.65f)
+                    : std::clamp(settings_.binaural_strength + static_cast<float>(delta) * 0.03f, 0.0f, 0.65f);
+            }
             else changed = false;
             break;
         }
@@ -951,14 +991,24 @@ std::string NativeMenuKit::serialize_ini(const PortSettings& s, const PcInputKit
         << "depth_near=" << s.depth_near << "\n"
         << "depth_far=" << s.depth_far << "\n"
         << "depth_fov_y_deg=" << s.depth_fov_y_deg << "\n"
-        << "auto_2d_depth_bypass=" << (s.auto_2d_depth_bypass ? 1 : 0) << "\n\n"
+        << "auto_2d_depth_bypass=" << (s.auto_2d_depth_bypass ? 1 : 0) << "\n"
+        << "ssr_enabled=" << (s.ssr_enabled ? 1 : 0) << "\n"
+        << "ssr_intensity=" << s.ssr_intensity << "\n"
+        << "ssr_max_roughness=" << s.ssr_max_roughness << "\n"
+        << "auto_exposure_enabled=" << (s.auto_exposure_enabled ? 1 : 0) << "\n"
+        << "auto_exposure_key=" << s.auto_exposure_key << "\n"
+        << "auto_exposure_speed=" << s.auto_exposure_speed << "\n"
+        << "auto_vu1_light_probe=" << (s.auto_vu1_light_probe ? 1 : 0) << "\n\n"
         << "[Audio]\n"
         << "master_vol=" << s.master_vol << "\n"
         << "music_vol=" << s.music_vol << "\n"
         << "sfx_vol=" << s.sfx_vol << "\n"
         << "voice_vol=" << s.voice_vol << "\n"
         << "fmv_vol=" << s.fmv_vol << "\n"
-        << "mute_bg=" << (s.mute_bg ? 1 : 0) << "\n\n"
+        << "mute_bg=" << (s.mute_bg ? 1 : 0) << "\n"
+        << "spu2_hifi_sinc=" << (s.spu2_hifi_sinc ? 1 : 0) << "\n"
+        << "headphone_binaural=" << (s.headphone_binaural ? 1 : 0) << "\n"
+        << "binaural_strength=" << s.binaural_strength << "\n\n"
         << "[Controls]\n"
         << "camera_mode=" << static_cast<int>(s.camera_mode) << "\n"
         << "mouse_sensitivity=" << s.mouse_sensitivity << "\n"
@@ -1049,12 +1099,18 @@ bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInp
                     postfx_overrides.emplace_back(key, val);
                 }
             } else if (section == "Audio") {
-                if (key == "master_vol")      s.master_vol = std::clamp(as_int(), 0, 100);
-                else if (key == "music_vol")  s.music_vol  = std::clamp(as_int(), 0, 100);
-                else if (key == "sfx_vol")    s.sfx_vol    = std::clamp(as_int(), 0, 100);
-                else if (key == "voice_vol")  s.voice_vol  = std::clamp(as_int(), 0, 100);
-                else if (key == "fmv_vol")    s.fmv_vol    = std::clamp(as_int(), 0, 100);
-                else if (key == "mute_bg")    s.mute_bg    = as_bool();
+                if (key == "master_vol")             s.master_vol         = std::clamp(as_int(), 0, 100);
+                else if (key == "music_vol")         s.music_vol          = std::clamp(as_int(), 0, 100);
+                else if (key == "sfx_vol")           s.sfx_vol            = std::clamp(as_int(), 0, 100);
+                else if (key == "voice_vol")         s.voice_vol          = std::clamp(as_int(), 0, 100);
+                else if (key == "fmv_vol")           s.fmv_vol            = std::clamp(as_int(), 0, 100);
+                else if (key == "mute_bg")           s.mute_bg            = as_bool();
+                else if (key == "spu2_hifi_sinc")    s.spu2_hifi_sinc     = as_bool();
+                else if (key == "headphone_binaural") s.headphone_binaural = as_bool();
+                else if (key == "binaural_strength") {
+                    const float bs = as_float();
+                    s.binaural_strength = std::isfinite(bs) ? std::clamp(bs, 0.0f, 0.65f) : 0.18f;
+                }
             } else if (section == "Controls") {
                 if (key == "camera_mode")            s.camera_mode       = static_cast<CameraMode>(as_int());
                 else if (key == "mouse_sensitivity") s.mouse_sensitivity = as_float();
@@ -1140,6 +1196,13 @@ bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInp
             else if (key == "depth_far")                s.depth_far              = as_float();
             else if (key == "depth_fov_y_deg")          s.depth_fov_y_deg        = as_float();
             else if (key == "auto_2d_depth_bypass")     s.auto_2d_depth_bypass   = as_bool();
+            else if (key == "ssr_enabled")              s.ssr_enabled            = as_bool();
+            else if (key == "ssr_intensity")            s.ssr_intensity          = as_float();
+            else if (key == "ssr_max_roughness")        s.ssr_max_roughness      = as_float();
+            else if (key == "auto_exposure_enabled")    s.auto_exposure_enabled  = as_bool();
+            else if (key == "auto_exposure_key")        s.auto_exposure_key      = as_float();
+            else if (key == "auto_exposure_speed")      s.auto_exposure_speed    = as_float();
+            else if (key == "auto_vu1_light_probe")     s.auto_vu1_light_probe   = as_bool();
         } catch (...) {
             // Skip malformed numeric value gracefully
         }
@@ -1175,6 +1238,12 @@ bool NativeMenuKit::deserialize_ini(std::string_view ini, PortSettings& s, PcInp
     s.depth_near             = clean_pfx.depth_near;
     s.depth_far              = clean_pfx.depth_far;
     s.depth_fov_y_deg        = clean_pfx.depth_fov_y_deg;
+    s.ssr_intensity          = clean_pfx.ssr_intensity;
+    s.ssr_max_roughness      = clean_pfx.ssr_max_roughness;
+    s.auto_exposure_key      = clean_pfx.auto_exposure_key;
+    s.auto_exposure_speed    = clean_pfx.auto_exposure_speed;
+    if (!std::isfinite(s.binaural_strength)) s.binaural_strength = 0.18f;
+    s.binaural_strength      = std::clamp(s.binaural_strength, 0.0f, 0.65f);
     input.set_deadzone_pct(s.deadzone_pct);
     return true;
 }
@@ -1209,6 +1278,29 @@ void NativeMenuKit::sync_to_host_cli(const PortSettings& s, ps2::host::HostCliOp
     cli.peak_nits        = s.peak_nits;
     cli.smooth_motion    = s.smooth_motion;
     cli.postfx_preset    = s.postfx_preset;
+}
+
+void NativeMenuKit::sync_to_spu2(const PortSettings& s, ps2::iop::Spu2Avx2& spu2) noexcept {
+    spu2.set_bus_gain(ps2::iop::Spu2AudioBus::Master,  static_cast<float>(std::clamp(s.master_vol, 0, 100)) * 0.01f);
+    spu2.set_bus_gain(ps2::iop::Spu2AudioBus::Music,   static_cast<float>(std::clamp(s.music_vol, 0, 100)) * 0.01f);
+    spu2.set_bus_gain(ps2::iop::Spu2AudioBus::Effects, static_cast<float>(std::clamp(s.sfx_vol, 0, 100)) * 0.01f);
+    spu2.set_bus_gain(ps2::iop::Spu2AudioBus::Voice,   static_cast<float>(std::clamp(s.voice_vol, 0, 100)) * 0.01f);
+    spu2.set_interp_mode(s.spu2_hifi_sinc ? ps2::iop::Spu2InterpMode::HiFiPolyphaseSinc
+                                          : ps2::iop::Spu2InterpMode::Ps2Gaussian);
+    spu2.set_binaural_crossfeed(s.headphone_binaural, s.binaural_strength);
+}
+
+void NativeMenuKit::sync_to_vm_runtime(const PortSettings& s, ps2::host::Ps2VmRuntime& vm) noexcept {
+    sync_to_spu2(s, vm.iop().spu2());
+    vm.sync_audio_and_postfx_settings(s.to_postfx_config(),
+                                      s.spu2_hifi_sinc,
+                                      s.headphone_binaural,
+                                      s.binaural_strength);
+#if PS2_HAS_VULKAN_HEADERS
+    if (vm.is_vulkan_initialized() && vm.frame_graph().is_initialized()) {
+        sync_to_frame_graph(s, vm.frame_graph());
+    }
+#endif
 }
 
 #if PS2_HAS_VULKAN_HEADERS

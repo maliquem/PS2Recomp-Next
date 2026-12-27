@@ -84,6 +84,9 @@ public:
 
     void reset() noexcept;
 
+    void set_deblock_enabled(bool enabled) noexcept { deblock_enabled_ = enabled; }
+    [[nodiscard]] bool deblock_enabled() const noexcept { return deblock_enabled_; }
+
     [[nodiscard]] const Mpeg2SequenceInfo& sequence_info() const noexcept { return seq_; }
 
     bool decode_stream(const uint8_t*                  es_data,
@@ -105,6 +108,17 @@ public:
 
     // AVX2 separable 8x8 IDCT (IEEE 1180 precision) & BT.601 YCbCr 4:2:0 -> RGBA8 CSC
     static void idct_8x8_avx2(int16_t block[64]) noexcept;
+
+    // Adaptive ISO/IEC 13818-2 8x8 block-boundary deblocking filter across Y, Cb, Cr planes
+    // (smooths quantization step artifacts while preserving true high-contrast edges)
+    static void deblock_ycbcr420_8x8(uint8_t* y_plane,
+                                     uint32_t y_stride,
+                                     uint8_t* cb_plane,
+                                     uint8_t* cr_plane,
+                                     uint32_t c_stride,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t avg_qscale = 16u) noexcept;
 
     static void csc_ycbcr420_to_rgba8_avx2(const uint8_t* y_plane,
                                            uint32_t       y_stride,
@@ -133,13 +147,17 @@ private:
                                uint64_t           pts_90khz);
 
     Mpeg2SequenceInfo    seq_{};
-    bool                 has_seq_hdr_ = false;
+    bool                 has_seq_hdr_     = false;
+    bool                 deblock_enabled_ = false;
     std::vector<uint8_t> ref_y_{};
     std::vector<uint8_t> ref_cb_{};
     std::vector<uint8_t> ref_cr_{};
     std::vector<uint8_t> cur_y_{};
     std::vector<uint8_t> cur_cb_{};
     std::vector<uint8_t> cur_cr_{};
+    std::vector<uint8_t> deblock_y_{};
+    std::vector<uint8_t> deblock_cb_{};
+    std::vector<uint8_t> deblock_cr_{};
 };
 
 } // namespace ps2::host

@@ -1,8 +1,13 @@
 // src/gs_vk/hd_tex_manager.cpp
 #include "gs_vk/hd_tex_manager.hpp"
 
+#include "common/deflate_codec.hpp"
 #include "common/xxh3_64.hpp"
 #include "gs_vk/gs_texture_key.hpp"
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -10,9 +15,13 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <locale>
+#include <sstream>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -52,6 +61,86 @@ inline uint32_t read_u32_be(const uint8_t* p) noexcept {
            (static_cast<uint32_t>(p[2]) << 8u) |
            static_cast<uint32_t>(p[3]);
 }
+
+inline void write_u32_le(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline void write_u32_be(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+inline std::string strip_rel_path_extension(std::string_view rel_path) {
+    const std::size_t slash = rel_path.rfind('/');
+    const std::size_t dot   = rel_path.rfind('.');
+    if (dot != std::string_view::npos && (slash == std::string_view::npos || dot > slash)) {
+        return std::string(rel_path.substr(0u, dot));
+    }
+    return std::string(rel_path);
+}
+
+inline std::string format_hex64(uint64_t v) {
+    char buf[20]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+inline std::string escape_toml_string(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4u);
+    for (char c : s) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+inline bool write_file_bytes(const std::filesystem::path& path, const uint8_t* data, std::size_t size) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) return false;
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    if (size > 0u) {
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    return ofs.good();
+}
+
+struct Bc7BitWriter {
+    uint64_t lo  = 0u;
+    uint64_t hi  = 0u;
+    uint32_t pos = 0u;
+
+    inline void write(uint32_t val, uint32_t bits) noexcept {
+        if (bits == 0u) return;
+        const uint64_t masked = static_cast<uint64_t>(val) & ((1ULL << bits) - 1ULL);
+        if (pos < 64u) {
+            lo |= (masked << pos);
+            if (pos + bits > 64u) {
+                hi |= (masked >> (64u - pos));
+            }
+        } else {
+            hi |= (masked << (pos - 64u));
+        }
+        pos += bits;
+    }
+
+    inline void store(uint8_t out_block[16]) const noexcept {
+        std::memcpy(out_block + 0u, &lo, 8u);
+        std::memcpy(out_block + 8u, &hi, 8u);
+    }
+};
 
 inline std::string_view trim_ws(std::string_view s) noexcept {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -1418,6 +1507,733 @@ bool decode_png_rgba8(
 }
 
 // ============================================================================
+// Zero-Dependency PNG RGBA8 Encoder & SIMD Mode-6 BC7 Mipmapped DDS Baker
+// ============================================================================
+
+bool encode_png_rgba8(
+    const uint8_t* rgba8, uint32_t width, uint32_t height,
+    std::vector<uint8_t>& out_png, std::string* out_err)
+{
+    auto fail = [&](const char* msg) {
+        if (out_err) *out_err = msg;
+        return false;
+    };
+    if (rgba8 == nullptr || width == 0u || height == 0u || width > kMaxHdDim || height > kMaxHdDim) {
+        return fail("invalid RGBA8 dimensions or null buffer for PNG encode");
+    }
+
+    const std::size_t stride = static_cast<std::size_t>(width) * 4u;
+    std::vector<uint8_t> filtered(static_cast<std::size_t>(height) * (stride + 1u));
+    std::array<std::vector<uint8_t>, 5> cand;
+    for (auto& c : cand) c.resize(stride);
+
+    // Per-scanline adaptive PNG filter selection (None / Sub / Up / Avg / Paeth)
+    for (uint32_t y = 0u; y < height; ++y) {
+        const uint8_t* cur  = rgba8 + static_cast<std::size_t>(y) * stride;
+        const uint8_t* prev = (y > 0u) ? (cur - stride) : nullptr;
+
+        uint64_t best_sad  = UINT64_MAX;
+        uint8_t  best_type = 0u;
+        for (uint8_t f = 0u; f < 5u; ++f) {
+            uint8_t* dst = cand[f].data();
+            uint64_t sad = 0u;
+            for (std::size_t i = 0u; i < stride; ++i) {
+                const uint8_t x = cur[i];
+                uint8_t pred = 0u;
+                if (f == 1u) {
+                    pred = (i >= 4u) ? cur[i - 4u] : 0u;
+                } else if (f == 2u) {
+                    pred = (prev != nullptr) ? prev[i] : 0u;
+                } else if (f == 3u) {
+                    const uint32_t a = (i >= 4u) ? cur[i - 4u] : 0u;
+                    const uint32_t b = (prev != nullptr) ? prev[i] : 0u;
+                    pred = static_cast<uint8_t>((a + b) >> 1u);
+                } else if (f == 4u) {
+                    const int a = (i >= 4u) ? cur[i - 4u] : 0;
+                    const int b = (prev != nullptr) ? prev[i] : 0;
+                    const int c = (prev != nullptr && i >= 4u) ? prev[i - 4u] : 0;
+                    pred = paeth_predictor(a, b, c);
+                }
+                const uint8_t diff = static_cast<uint8_t>(x - pred);
+                dst[i] = diff;
+                const int8_t sdiff = static_cast<int8_t>(diff);
+                sad += static_cast<uint64_t>(sdiff < 0 ? -static_cast<int>(sdiff) : static_cast<int>(sdiff));
+            }
+            if (sad < best_sad) {
+                best_sad  = sad;
+                best_type = f;
+            }
+        }
+
+        uint8_t* out_row = filtered.data() + static_cast<std::size_t>(y) * (stride + 1u);
+        out_row[0] = best_type;
+        std::memcpy(out_row + 1u, cand[best_type].data(), stride);
+    }
+
+    const std::vector<uint8_t> compressed = ps2::common::zlib_compress(filtered.data(), filtered.size());
+
+    out_png.clear();
+    out_png.reserve(8u + 25u + 12u + compressed.size() + 12u);
+
+    static constexpr uint8_t kSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    out_png.insert(out_png.end(), std::begin(kSig), std::end(kSig));
+
+    auto append_chunk = [&](const char type[4], const uint8_t* data, std::size_t len) {
+        const std::size_t base = out_png.size();
+        out_png.resize(base + 12u + len);
+        write_u32_be(out_png.data() + base, static_cast<uint32_t>(len));
+        std::memcpy(out_png.data() + base + 4u, type, 4u);
+        if (len > 0u && data != nullptr) {
+            std::memcpy(out_png.data() + base + 8u, data, len);
+        }
+        const uint32_t crc = ps2::common::compute_crc32(out_png.data() + base + 4u, len + 4u);
+        write_u32_be(out_png.data() + base + 8u + len, crc);
+    };
+
+    uint8_t ihdr[13]{};
+    write_u32_be(ihdr + 0u, width);
+    write_u32_be(ihdr + 4u, height);
+    ihdr[8]  = 8u; // 8-bit depth
+    ihdr[9]  = 6u; // Truecolor + Alpha (RGBA)
+    ihdr[10] = 0u; // Deflate compression
+    ihdr[11] = 0u; // Adaptive filter
+    ihdr[12] = 0u; // Non-interlaced
+    append_chunk("IHDR", ihdr, sizeof(ihdr));
+    append_chunk("IDAT", compressed.data(), compressed.size());
+    append_chunk("IEND", nullptr, 0u);
+    return true;
+}
+
+void encode_bc7_block_mode6_rgba8(const uint8_t rgba_4x4[64], uint8_t out_block[16]) noexcept {
+    // 1. Load 16 RGBA8 pixels into float4 SoA + compute mean and bounding box
+    alignas(32) float pr[16], pg[16], pb[16], pa[16];
+    float mr = 0.0f, mg = 0.0f, mb = 0.0f, ma = 0.0f;
+    float min_c[4] = {255.0f, 255.0f, 255.0f, 255.0f};
+    float max_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int i = 0; i < 16; ++i) {
+        const float r = static_cast<float>(rgba_4x4[i * 4 + 0]);
+        const float g = static_cast<float>(rgba_4x4[i * 4 + 1]);
+        const float b = static_cast<float>(rgba_4x4[i * 4 + 2]);
+        const float a = static_cast<float>(rgba_4x4[i * 4 + 3]);
+        pr[i] = r; pg[i] = g; pb[i] = b; pa[i] = a;
+        mr += r; mg += g; mb += b; ma += a;
+        if (r < min_c[0]) min_c[0] = r;
+        if (r > max_c[0]) max_c[0] = r;
+        if (g < min_c[1]) min_c[1] = g;
+        if (g > max_c[1]) max_c[1] = g;
+        if (b < min_c[2]) min_c[2] = b;
+        if (b > max_c[2]) max_c[2] = b;
+        if (a < min_c[3]) min_c[3] = a;
+        if (a > max_c[3]) max_c[3] = a;
+    }
+    mr *= (1.0f / 16.0f);
+    mg *= (1.0f / 16.0f);
+    mb *= (1.0f / 16.0f);
+    ma *= (1.0f / 16.0f);
+
+    float ep0[4]{min_c[0], min_c[1], min_c[2], min_c[3]};
+    float ep1[4]{max_c[0], max_c[1], max_c[2], max_c[3]};
+
+    const float span2 = (max_c[0] - min_c[0]) * (max_c[0] - min_c[0]) +
+                        (max_c[1] - min_c[1]) * (max_c[1] - min_c[1]) +
+                        (max_c[2] - min_c[2]) * (max_c[2] - min_c[2]) +
+                        (max_c[3] - min_c[3]) * (max_c[3] - min_c[3]);
+
+    // 2. 4D Principal Component Analysis (4x4 symmetric covariance + 4 power iterations)
+    if (span2 > 1e-4f) {
+        float cov[4][4]{};
+        for (int i = 0; i < 16; ++i) {
+            const float d[4] = {pr[i] - mr, pg[i] - mg, pb[i] - mb, pa[i] - ma};
+            for (int r = 0; r < 4; ++r) {
+                for (int c = r; c < 4; ++c) {
+                    cov[r][c] += d[r] * d[c];
+                }
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < r; ++c) {
+                cov[r][c] = cov[c][r];
+            }
+        }
+
+        float axis[4] = {
+            max_c[0] - min_c[0],
+            max_c[1] - min_c[1],
+            max_c[2] - min_c[2],
+            max_c[3] - min_c[3]
+        };
+        for (int it = 0; it < 4; ++it) {
+            float nxt[4]{};
+            for (int r = 0; r < 4; ++r) {
+                nxt[r] = cov[r][0] * axis[0] + cov[r][1] * axis[1] +
+                         cov[r][2] * axis[2] + cov[r][3] * axis[3];
+            }
+            const float n2 = nxt[0] * nxt[0] + nxt[1] * nxt[1] + nxt[2] * nxt[2] + nxt[3] * nxt[3];
+            if (n2 > 1e-10f) {
+                const float inv = 1.0f / std::sqrt(n2);
+                for (int r = 0; r < 4; ++r) axis[r] = nxt[r] * inv;
+            }
+        }
+
+        float t_min = 1e30f;
+        float t_max = -1e30f;
+        for (int i = 0; i < 16; ++i) {
+            const float t = (pr[i] - mr) * axis[0] + (pg[i] - mg) * axis[1] +
+                            (pb[i] - mb) * axis[2] + (pa[i] - ma) * axis[3];
+            if (t < t_min) t_min = t;
+            if (t > t_max) t_max = t;
+        }
+        const float mu[4] = {mr, mg, mb, ma};
+        for (int c = 0; c < 4; ++c) {
+            ep0[c] = std::clamp(mu[c] + axis[c] * t_min, 0.0f, 255.0f);
+            ep1[c] = std::clamp(mu[c] + axis[c] * t_max, 0.0f, 255.0f);
+        }
+
+        // 3. 2 iterations of closed-form Least-Squares (LSQ) endpoint refinement
+        for (int iter = 0; iter < 2; ++iter) {
+            const float dr = ep1[0] - ep0[0];
+            const float dg = ep1[1] - ep0[1];
+            const float db = ep1[2] - ep0[2];
+            const float da = ep1[3] - ep0[3];
+            const float d2 = dr * dr + dg * dg + db * db + da * da;
+            if (d2 < 1e-4f) break;
+            const float inv_d2 = 1.0f / d2;
+
+            float aa = 0.0f, ab = 0.0f, bb = 0.0f;
+            float sum_a[4]{}, sum_b[4]{};
+            for (int i = 0; i < 16; ++i) {
+                const float proj = ((pr[i] - ep0[0]) * dr + (pg[i] - ep0[1]) * dg +
+                                    (pb[i] - ep0[2]) * db + (pa[i] - ep0[3]) * da) * inv_d2;
+                const uint32_t idx = static_cast<uint32_t>(std::clamp(std::lround(proj * 15.0f), 0L, 15L));
+                const float w = static_cast<float>(kBc7Weights4[idx]) * (1.0f / 64.0f);
+                const float a = 1.0f - w;
+                aa += a * a;
+                ab += a * w;
+                bb += w * w;
+                sum_a[0] += a * pr[i]; sum_a[1] += a * pg[i]; sum_a[2] += a * pb[i]; sum_a[3] += a * pa[i];
+                sum_b[0] += w * pr[i]; sum_b[1] += w * pg[i]; sum_b[2] += w * pb[i]; sum_b[3] += w * pa[i];
+            }
+            const float det = aa * bb - ab * ab;
+            if (det > 1e-4f) {
+                const float inv_det = 1.0f / det;
+                for (int c = 0; c < 4; ++c) {
+                    ep0[c] = std::clamp((bb * sum_a[c] - ab * sum_b[c]) * inv_det, 0.0f, 255.0f);
+                    ep1[c] = std::clamp((aa * sum_b[c] - ab * sum_a[c]) * inv_det, 0.0f, 255.0f);
+                }
+            }
+        }
+    } else {
+        // Constant block: exact single-color endpoints
+        ep0[0] = ep1[0] = mr;
+        ep0[1] = ep1[1] = mg;
+        ep0[2] = ep1[2] = mb;
+        ep0[3] = ep1[3] = ma;
+    }
+
+    // 4. Optimal P-bit search across all 4 (p0, p1) pairs with exact 16-entry Mode-6 palette SSE
+    uint32_t best_sse = UINT32_MAX;
+    uint8_t  best_e0[4]{};
+    uint8_t  best_e1[4]{};
+    uint32_t best_p0 = 0u;
+    uint32_t best_p1 = 0u;
+    uint8_t  best_idx[16]{};
+
+    auto quant_ep7 = [](float v, uint32_t pbit) noexcept -> uint8_t {
+        const int shifted = static_cast<int>(std::lround(std::clamp(v, 0.0f, 255.0f))) - static_cast<int>(pbit);
+        const int q7      = std::clamp((shifted + 1) >> 1, 0, 127);
+        return static_cast<uint8_t>(q7);
+    };
+
+    for (uint32_t p0 = 0u; p0 < 2u; ++p0) {
+        uint8_t e0_7[4]{};
+        uint8_t e0_8[4]{};
+        for (int c = 0; c < 4; ++c) {
+            e0_7[c] = quant_ep7(ep0[c], p0);
+            e0_8[c] = static_cast<uint8_t>((e0_7[c] << 1u) | p0);
+        }
+
+        for (uint32_t p1 = 0u; p1 < 2u; ++p1) {
+            uint8_t e1_7[4]{};
+            uint8_t e1_8[4]{};
+            for (int c = 0; c < 4; ++c) {
+                e1_7[c] = quant_ep7(ep1[c], p1);
+                e1_8[c] = static_cast<uint8_t>((e1_7[c] << 1u) | p1);
+            }
+
+            alignas(32) int32_t pal_r[16], pal_g[16], pal_b[16], pal_a[16];
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                pal_r[k] = static_cast<int32_t>(bc7_interp(e0_8[0], e1_8[0], k, 4u));
+                pal_g[k] = static_cast<int32_t>(bc7_interp(e0_8[1], e1_8[1], k, 4u));
+                pal_b[k] = static_cast<int32_t>(bc7_interp(e0_8[2], e1_8[2], k, 4u));
+                pal_a[k] = static_cast<int32_t>(bc7_interp(e0_8[3], e1_8[3], k, 4u));
+            }
+
+            uint32_t total_sse = 0u;
+            uint8_t  cur_idx[16]{};
+
+#if defined(__AVX2__)
+            const __m256i vr_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_r + 0));
+            const __m256i vr_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_r + 8));
+            const __m256i vg_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_g + 0));
+            const __m256i vg_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_g + 8));
+            const __m256i vb_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_b + 0));
+            const __m256i vb_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_b + 8));
+            const __m256i va_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_a + 0));
+            const __m256i va_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(pal_a + 8));
+
+            for (int i = 0; i < 16; ++i) {
+                const __m256i ir = _mm256_set1_epi32(static_cast<int32_t>(rgba_4x4[i * 4 + 0]));
+                const __m256i ig = _mm256_set1_epi32(static_cast<int32_t>(rgba_4x4[i * 4 + 1]));
+                const __m256i ib = _mm256_set1_epi32(static_cast<int32_t>(rgba_4x4[i * 4 + 2]));
+                const __m256i ia = _mm256_set1_epi32(static_cast<int32_t>(rgba_4x4[i * 4 + 3]));
+
+                const __m256i dr0 = _mm256_sub_epi32(ir, vr_lo);
+                const __m256i dg0 = _mm256_sub_epi32(ig, vg_lo);
+                const __m256i db0 = _mm256_sub_epi32(ib, vb_lo);
+                const __m256i da0 = _mm256_sub_epi32(ia, va_lo);
+                const __m256i e0v = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(dr0, dr0), _mm256_mullo_epi32(dg0, dg0)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(db0, db0), _mm256_mullo_epi32(da0, da0)));
+
+                const __m256i dr1 = _mm256_sub_epi32(ir, vr_hi);
+                const __m256i dg1 = _mm256_sub_epi32(ig, vg_hi);
+                const __m256i db1 = _mm256_sub_epi32(ib, vb_hi);
+                const __m256i da1 = _mm256_sub_epi32(ia, va_hi);
+                const __m256i e1v = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(dr1, dr1), _mm256_mullo_epi32(dg1, dg1)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(db1, db1), _mm256_mullo_epi32(da1, da1)));
+
+                alignas(32) int32_t errs[16];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(errs + 0), e0v);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(errs + 8), e1v);
+
+                uint32_t best_e = static_cast<uint32_t>(errs[0]);
+                uint8_t  best_k = 0u;
+                for (uint8_t k = 1u; k < 16u; ++k) {
+                    const uint32_t ek = static_cast<uint32_t>(errs[k]);
+                    if (ek < best_e) {
+                        best_e = ek;
+                        best_k = k;
+                    }
+                }
+                cur_idx[i] = best_k;
+                total_sse += best_e;
+            }
+#else
+            for (int i = 0; i < 16; ++i) {
+                const int32_t r = static_cast<int32_t>(rgba_4x4[i * 4 + 0]);
+                const int32_t g = static_cast<int32_t>(rgba_4x4[i * 4 + 1]);
+                const int32_t b = static_cast<int32_t>(rgba_4x4[i * 4 + 2]);
+                const int32_t a = static_cast<int32_t>(rgba_4x4[i * 4 + 3]);
+                uint32_t best_e = UINT32_MAX;
+                uint8_t  best_k = 0u;
+                for (uint8_t k = 0u; k < 16u; ++k) {
+                    const int32_t dr = r - pal_r[k];
+                    const int32_t dg = g - pal_g[k];
+                    const int32_t db = b - pal_b[k];
+                    const int32_t da = a - pal_a[k];
+                    const uint32_t e = static_cast<uint32_t>(dr * dr + dg * dg + db * db + da * da);
+                    if (e < best_e) {
+                        best_e = e;
+                        best_k = k;
+                    }
+                }
+                cur_idx[i] = best_k;
+                total_sse += best_e;
+            }
+#endif
+
+            if (total_sse < best_sse) {
+                best_sse = total_sse;
+                best_p0  = p0;
+                best_p1  = p1;
+                std::memcpy(best_e0, e0_7, 4u);
+                std::memcpy(best_e1, e1_7, 4u);
+                std::memcpy(best_idx, cur_idx, 16u);
+                if (best_sse == 0u) break;
+            }
+        }
+        if (best_sse == 0u) break;
+    }
+
+    // 5. Enforce BC7 Mode-6 anchor index MSB == 0 (pixel 0 index in [0..7])
+    if (best_idx[0] >= 8u) {
+        for (int c = 0; c < 4; ++c) std::swap(best_e0[c], best_e1[c]);
+        std::swap(best_p0, best_p1);
+        for (int i = 0; i < 16; ++i) {
+            best_idx[i] = static_cast<uint8_t>(15u - best_idx[i]);
+        }
+    }
+
+    // 6. Pack 128-bit BC7 Mode-6 block: mode(7b=0x40), R0,R1,G0,G1,B0,B1,A0,A1(8*7b), P0,P1(2b), idx0(3b), idx1..15(15*4b)
+    Bc7BitWriter bw{};
+    bw.write(0x40u, 7u);
+    for (int c = 0; c < 4; ++c) {
+        bw.write(best_e0[c], 7u);
+        bw.write(best_e1[c], 7u);
+    }
+    bw.write(best_p0, 1u);
+    bw.write(best_p1, 1u);
+    bw.write(best_idx[0] & 7u, 3u);
+    for (int i = 1; i < 16; ++i) {
+        bw.write(best_idx[i] & 15u, 4u);
+    }
+    bw.store(out_block);
+}
+
+bool bake_rgba8_to_bc7_dds(
+    const uint8_t* rgba8, uint32_t width, uint32_t height,
+    bool generate_mipmaps,
+    std::vector<uint8_t>& out_dds, std::string* out_err)
+{
+    auto fail = [&](const char* msg) {
+        if (out_err) *out_err = msg;
+        return false;
+    };
+    if (rgba8 == nullptr || width == 0u || height == 0u || width > kMaxHdDim || height > kMaxHdDim) {
+        return fail("invalid RGBA8 input for BC7 DDS bake");
+    }
+
+    const uint32_t mip_count = generate_mipmaps
+                                   ? static_cast<uint32_t>(std::bit_width(std::max(width, height)))
+                                   : 1u;
+
+    std::size_t total_bc7_bytes = 0u;
+    std::size_t mip0_bytes      = 0u;
+    for (uint32_t m = 0u; m < mip_count; ++m) {
+        const uint32_t mw = std::max(1u, width >> m);
+        const uint32_t mh = std::max(1u, height >> m);
+        const std::size_t sz = static_cast<std::size_t>((mw + 3u) / 4u) *
+                               static_cast<std::size_t>((mh + 3u) / 4u) * 16u;
+        if (m == 0u) mip0_bytes = sz;
+        total_bc7_bytes += sz;
+    }
+
+    out_dds.assign(148u + total_bc7_bytes, 0u);
+    // DDS magic ("DDS ")
+    write_u32_le(out_dds.data() + 0u, 0x20534444u);
+    // DDS_HEADER (124 bytes at offset 4)
+    uint8_t* hdr = out_dds.data() + 4u;
+    write_u32_le(hdr + 0u,  124u); // dwSize
+    const uint32_t dds_flags = 0x1u | 0x2u | 0x4u | 0x1000u | 0x80000u | ((mip_count > 1u) ? 0x20000u : 0u);
+    write_u32_le(hdr + 4u,  dds_flags);
+    write_u32_le(hdr + 8u,  height);
+    write_u32_le(hdr + 12u, width);
+    write_u32_le(hdr + 16u, static_cast<uint32_t>(mip0_bytes));
+    write_u32_le(hdr + 20u, 1u);        // dwDepth
+    write_u32_le(hdr + 24u, mip_count); // dwMipMapCount
+    // DDS_PIXELFORMAT (32 bytes at hdr + 72)
+    uint8_t* ddspf = hdr + 72u;
+    write_u32_le(ddspf + 0u, 32u);
+    write_u32_le(ddspf + 4u, 0x4u);       // DDPF_FOURCC
+    write_u32_le(ddspf + 8u, 0x30315844u); // "DX10"
+    // dwCaps
+    write_u32_le(hdr + 104u, 0x1000u | ((mip_count > 1u) ? 0x400008u : 0u));
+    // DDS_HEADER_DXT10 (20 bytes at offset 128)
+    uint8_t* dx10 = out_dds.data() + 128u;
+    write_u32_le(dx10 + 0u,  98u); // DXGI_FORMAT_BC7_UNORM
+    write_u32_le(dx10 + 4u,  3u);  // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+    write_u32_le(dx10 + 8u,  0u);  // miscFlag
+    write_u32_le(dx10 + 12u, 1u);  // arraySize
+    write_u32_le(dx10 + 16u, 0u);  // miscFlags2
+
+    std::vector<uint8_t> cur_rgba(rgba8, rgba8 + static_cast<std::size_t>(width) * height * 4u);
+    std::vector<uint8_t> next_rgba{};
+    uint32_t             cur_w = width;
+    uint32_t             cur_h = height;
+    std::size_t          dst_ofs = 148u;
+
+    for (uint32_t m = 0u; m < mip_count; ++m) {
+        const uint32_t bx_cnt = (cur_w + 3u) / 4u;
+        const uint32_t by_cnt = (cur_h + 3u) / 4u;
+        uint8_t tile[64]{};
+
+        for (uint32_t by = 0u; by < by_cnt; ++by) {
+            for (uint32_t bx = 0u; bx < bx_cnt; ++bx) {
+                for (uint32_t py = 0u; py < 4u; ++py) {
+                    const uint32_t sy = std::min(by * 4u + py, cur_h - 1u);
+                    for (uint32_t px = 0u; px < 4u; ++px) {
+                        const uint32_t sx = std::min(bx * 4u + px, cur_w - 1u);
+                        const std::size_t si = (static_cast<std::size_t>(sy) * cur_w + sx) * 4u;
+                        const std::size_t di = (static_cast<std::size_t>(py) * 4u + px) * 4u;
+                        tile[di + 0u] = cur_rgba[si + 0u];
+                        tile[di + 1u] = cur_rgba[si + 1u];
+                        tile[di + 2u] = cur_rgba[si + 2u];
+                        tile[di + 3u] = cur_rgba[si + 3u];
+                    }
+                }
+                encode_bc7_block_mode6_rgba8(tile, out_dds.data() + dst_ofs);
+                dst_ofs += 16u;
+            }
+        }
+
+        if (m + 1u < mip_count) {
+            const uint32_t nw = std::max(1u, cur_w >> 1u);
+            const uint32_t nh = std::max(1u, cur_h >> 1u);
+            next_rgba.resize(static_cast<std::size_t>(nw) * nh * 4u);
+            for (uint32_t dy = 0u; dy < nh; ++dy) {
+                const uint32_t y0 = std::min(dy * 2u, cur_h - 1u);
+                const uint32_t y1 = std::min(y0 + 1u, cur_h - 1u);
+                for (uint32_t dx = 0u; dx < nw; ++dx) {
+                    const uint32_t x0 = std::min(dx * 2u, cur_w - 1u);
+                    const uint32_t x1 = std::min(x0 + 1u, cur_w - 1u);
+                    const std::size_t i00 = (static_cast<std::size_t>(y0) * cur_w + x0) * 4u;
+                    const std::size_t i10 = (static_cast<std::size_t>(y0) * cur_w + x1) * 4u;
+                    const std::size_t i01 = (static_cast<std::size_t>(y1) * cur_w + x0) * 4u;
+                    const std::size_t i11 = (static_cast<std::size_t>(y1) * cur_w + x1) * 4u;
+                    const std::size_t di  = (static_cast<std::size_t>(dy) * nw + dx) * 4u;
+                    for (std::size_t c = 0u; c < 4u; ++c) {
+                        const uint32_t s = static_cast<uint32_t>(cur_rgba[i00 + c]) +
+                                           static_cast<uint32_t>(cur_rgba[i10 + c]) +
+                                           static_cast<uint32_t>(cur_rgba[i01 + c]) +
+                                           static_cast<uint32_t>(cur_rgba[i11 + c]);
+                        next_rgba[di + c] = static_cast<uint8_t>((s + 2u) >> 2u);
+                    }
+                }
+            }
+            cur_rgba.swap(next_rgba);
+            cur_w = nw;
+            cur_h = nh;
+        }
+    }
+    return true;
+}
+
+bool bake_hd_pack_directory(
+    const std::string& src_pack_dir,
+    const std::string& dst_pack_dir,
+    HdPackBakeStats*   out_stats,
+    std::string*       out_err)
+{
+    auto fail = [&](const std::string& msg) {
+        if (out_err) *out_err = msg;
+        return false;
+    };
+    if (src_pack_dir.empty() || dst_pack_dir.empty()) {
+        return fail("src_pack_dir and dst_pack_dir must be non-empty");
+    }
+
+    HdTexturePack src_pack;
+    if (!src_pack.load_from_dir(src_pack_dir, false, out_err)) {
+        return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path dst_root(dst_pack_dir);
+    if (std::filesystem::exists(dst_root, ec) && !ec) {
+        std::error_code eq_ec;
+        if (std::filesystem::equivalent(src_pack.root_dir(), dst_root, eq_ec) && !eq_ec) {
+            return fail("in-place baking is not allowed: src_pack_dir and dst_pack_dir refer to the same directory");
+        }
+    }
+    ec.clear();
+    std::filesystem::create_directories(dst_root, ec);
+    if (ec) {
+        return fail("failed creating dst_pack_dir: " + dst_pack_dir);
+    }
+
+    HdPackBakeStats stats{};
+
+    struct CachedBakedAsset {
+        std::string out_rel_path{};
+        uint64_t    xxh3      = 0u;
+        bool        was_baked = false;
+    };
+    std::unordered_map<std::string, CachedBakedAsset> processed_assets;
+
+    auto bake_or_copy_asset = [&](const std::string& rel_path,
+                                  HdTexFormat        fmt,
+                                  std::string&       out_rel_path,
+                                  uint64_t&          out_xxh3,
+                                  bool&              was_baked) -> bool {
+        if (const auto it = processed_assets.find(rel_path); it != processed_assets.end()) {
+            out_rel_path = it->second.out_rel_path;
+            out_xxh3     = it->second.xxh3;
+            was_baked    = it->second.was_baked;
+            return true;
+        }
+
+        std::filesystem::path src_abs{};
+        if (!resolve_safe_pack_file_path(src_pack.root_dir(), rel_path, src_abs)) {
+            return fail("source asset missing or unsafe: " + rel_path);
+        }
+        std::vector<uint8_t> raw{};
+        if (!read_file_bytes(src_abs, raw)) {
+            return fail("failed reading source asset: " + rel_path);
+        }
+
+        std::vector<uint8_t> out_bytes{};
+        if (fmt == HdTexFormat::PngRgba8) {
+            DecodedPngRgba8 png{};
+            if (!decode_png_rgba8(raw.data(), raw.size(), HdAlphaMode::Full_255, png, out_err)) {
+                return false;
+            }
+            if (!bake_rgba8_to_bc7_dds(png.rgba8.data(), png.width, png.height, true, out_bytes, out_err)) {
+                return false;
+            }
+            out_rel_path = strip_rel_path_extension(rel_path) + ".dds";
+            was_baked    = true;
+        } else {
+            out_bytes    = std::move(raw);
+            out_rel_path = rel_path;
+            was_baked    = false;
+        }
+
+        if (!is_safe_pack_rel_path(out_rel_path)) {
+            return fail("baked output rel_path unsafe: " + out_rel_path);
+        }
+        const std::filesystem::path dst_abs = dst_root / std::filesystem::path(out_rel_path);
+        if (!write_file_bytes(dst_abs, out_bytes.data(), out_bytes.size())) {
+            return fail("failed writing baked asset: " + out_rel_path);
+        }
+        out_xxh3 = ps2::common::xxh3_64(out_bytes.data(), out_bytes.size());
+        stats.total_output_bytes += out_bytes.size();
+        processed_assets.emplace(rel_path, CachedBakedAsset{out_rel_path, out_xxh3, was_baked});
+        return true;
+    };
+
+    // Sort textures deterministically by canonical key
+    std::vector<const HdTexEntry*> tex_list;
+    tex_list.reserve(src_pack.textures().size());
+    for (const auto& kv : src_pack.textures()) {
+        tex_list.push_back(&kv.second);
+    }
+    std::sort(tex_list.begin(), tex_list.end(), [](const HdTexEntry* a, const HdTexEntry* b) {
+        return a->key < b->key;
+    });
+
+    std::ostringstream tex_tsv;
+    tex_tsv.imbue(std::locale::classic());
+    tex_tsv << "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n";
+
+    for (const HdTexEntry* e : tex_list) {
+        std::string new_rel{};
+        uint64_t    new_hash  = 0u;
+        bool        was_baked = false;
+        if (!bake_or_copy_asset(e->rel_path, e->format, new_rel, new_hash, was_baked)) {
+            return false;
+        }
+        if (was_baked) ++stats.textures_baked;
+        else           ++stats.textures_copied;
+
+        // Bake or copy optional PBR companion maps (_n and _orm)
+        if (e->has_normal_map()) {
+            std::string n_rel{};
+            uint64_t    n_hash  = 0u;
+            bool        n_baked = false;
+            if (!bake_or_copy_asset(e->normal_rel_path, e->normal_format, n_rel, n_hash, n_baked)) {
+                return false;
+            }
+            ++stats.companions_baked;
+        }
+        if (e->has_orm_map()) {
+            std::string orm_rel{};
+            uint64_t    orm_hash  = 0u;
+            bool        orm_baked = false;
+            if (!bake_or_copy_asset(e->orm_rel_path, e->orm_format, orm_rel, orm_hash, orm_baked)) {
+                return false;
+            }
+            ++stats.companions_baked;
+        }
+
+        const char* alpha_str = (e->alpha_mode == HdAlphaMode::Ps2_128) ? "ps2_128" : "full_255";
+        char psm_buf[16]{};
+        std::snprintf(psm_buf, sizeof(psm_buf), "0x%02x", e->psm);
+        tex_tsv << format_hex64(e->key) << "\t"
+                << e->orig_w << "\t"
+                << e->orig_h << "\t"
+                << e->scale << "\t"
+                << "bc7\t"
+                << psm_buf << "\t"
+                << alpha_str << "\t"
+                << format_hex64(new_hash) << "\t"
+                << new_rel << "\n";
+    }
+
+    const std::string tex_index_rel = src_pack.manifest().index.empty() ? "textures.tsv" : src_pack.manifest().index;
+    const std::string tex_tsv_str   = tex_tsv.str();
+    if (!write_file_bytes(dst_root / std::filesystem::path(tex_index_rel),
+                          reinterpret_cast<const uint8_t*>(tex_tsv_str.data()), tex_tsv_str.size())) {
+        return fail("failed writing baked textures.tsv");
+    }
+
+    // Optional widescreen.tsv
+    if (!src_pack.manifest().widescreen_index.empty()) {
+        std::vector<const HdWidescreenEntry*> ws_list;
+        ws_list.reserve(src_pack.widescreen().size());
+        for (const auto& kv : src_pack.widescreen()) {
+            ws_list.push_back(&kv.second);
+        }
+        std::sort(ws_list.begin(), ws_list.end(), [](const HdWidescreenEntry* a, const HdWidescreenEntry* b) {
+            return a->key < b->key;
+        });
+
+        std::ostringstream ws_tsv;
+        ws_tsv.imbue(std::locale::classic());
+        ws_tsv << "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tformat\talpha_mode\tfile_xxh3\trel_path\n";
+        for (const HdWidescreenEntry* w : ws_list) {
+            std::string new_rel{};
+            uint64_t    new_hash  = 0u;
+            bool        was_baked = false;
+            if (!bake_or_copy_asset(w->rel_path, w->format, new_rel, new_hash, was_baked)) {
+                return false;
+            }
+            ++stats.widescreen_baked;
+            const char* alpha_str = (w->alpha_mode == HdAlphaMode::Ps2_128) ? "ps2_128" : "full_255";
+            ws_tsv << format_hex64(w->key) << "\t"
+                   << w->orig_w << "\t"
+                   << w->orig_h << "\t"
+                   << w->wide_w << "\t"
+                   << w->scale << "\t"
+                   << w->anchor_x << "\t"
+                   << "bc7\t"
+                   << alpha_str << "\t"
+                   << format_hex64(new_hash) << "\t"
+                   << new_rel << "\n";
+        }
+        const std::string ws_str = ws_tsv.str();
+        if (!write_file_bytes(dst_root / std::filesystem::path(src_pack.manifest().widescreen_index),
+                              reinterpret_cast<const uint8_t*>(ws_str.data()), ws_str.size())) {
+            return fail("failed writing baked widescreen.tsv");
+        }
+    }
+
+    // Write pack.toml
+    const HdPackManifest& m = src_pack.manifest();
+    std::ostringstream toml;
+    toml.imbue(std::locale::classic());
+    toml << "format_version = 1\n"
+         << "hash_spec = \"ps2t-v1-xxh3-64\"\n"
+         << "index = \"" << escape_toml_string(tex_index_rel) << "\"\n";
+    if (!m.widescreen_index.empty()) {
+        toml << "widescreen_index = \"" << escape_toml_string(m.widescreen_index) << "\"\n";
+    }
+    if (!m.game_id.empty()) {
+        toml << "game_id = \"" << escape_toml_string(m.game_id) << "\"\n";
+    }
+    if (!m.name.empty()) {
+        toml << "name = \"" << escape_toml_string(m.name) << "\"\n";
+    }
+    if (!m.author.empty()) {
+        toml << "author = \"" << escape_toml_string(m.author) << "\"\n";
+    }
+    if (!m.version.empty()) {
+        toml << "version = \"" << escape_toml_string(m.version) << "\"\n";
+    }
+    const std::string toml_str = toml.str();
+    if (!write_file_bytes(dst_root / "pack.toml",
+                          reinterpret_cast<const uint8_t*>(toml_str.data()), toml_str.size())) {
+        return fail("failed writing baked pack.toml");
+    }
+
+    if (out_stats != nullptr) {
+        *out_stats = stats;
+    }
+    return true;
+}
+
+// ============================================================================
 // HdTexturePack Implementation
 // ============================================================================
 
@@ -1531,6 +2347,26 @@ bool HdTexturePack::load_from_dir(const std::string& pack_dir, bool verify_files
                 return fail("file_xxh3 mismatch for: " + e.rel_path);
             }
         }
+
+        // Probe optional safe PBR companion maps (<stem>_n.dds/.png and <stem>_orm.dds/.png)
+        const std::string stem = strip_rel_path_extension(e.rel_path);
+        auto probe_companion = [&](const char* suffix, std::string& out_rel, HdTexFormat& out_fmt) {
+            std::filesystem::path comp_path{};
+            const std::string dds_cand = stem + suffix + ".dds";
+            if (resolve_safe_pack_file_path(root, dds_cand, comp_path)) {
+                out_rel = dds_cand;
+                out_fmt = HdTexFormat::DdsBc7;
+                return;
+            }
+            const std::string png_cand = stem + suffix + ".png";
+            if (resolve_safe_pack_file_path(root, png_cand, comp_path)) {
+                out_rel = png_cand;
+                out_fmt = HdTexFormat::PngRgba8;
+            }
+        };
+        probe_companion("_n",   e.normal_rel_path, e.normal_format);
+        probe_companion("_orm", e.orm_rel_path,    e.orm_format);
+
         textures_[e.key] = std::move(e);
     }
 
@@ -1722,6 +2558,22 @@ void HdTexManager::reset_gpu_resources() noexcept {
         dr.image  = tex.image;
         dr.memory = tex.memory;
         destroy_deferred_entry(dr);
+        if (tex.normal_image != VK_NULL_HANDLE || tex.normal_slot != VkBindlessTable::kInvalidSlot) {
+            DeferredResource nr{};
+            nr.slot   = tex.normal_slot;
+            nr.view   = tex.normal_view;
+            nr.image  = tex.normal_image;
+            nr.memory = tex.normal_memory;
+            destroy_deferred_entry(nr);
+        }
+        if (tex.orm_image != VK_NULL_HANDLE || tex.orm_slot != VkBindlessTable::kInvalidSlot) {
+            DeferredResource orr{};
+            orr.slot   = tex.orm_slot;
+            orr.view   = tex.orm_view;
+            orr.image  = tex.orm_image;
+            orr.memory = tex.orm_memory;
+            destroy_deferred_entry(orr);
+        }
     }
     resident_.clear();
     pending_keys_.clear();
@@ -1785,6 +2637,55 @@ std::unique_ptr<HdTexManager::DecodedUploadPayload> HdTexManager::decode_entry_f
         }
     }
 
+    auto decode_companion = [&](const std::string& rel_path,
+                                HdTexFormat        fmt,
+                                DecodedCompanionSurface& dst) {
+        if (rel_path.empty() || fmt == HdTexFormat::Unknown) return;
+        std::filesystem::path comp_resolved{};
+        if (!resolve_safe_pack_file_path(pack_.root_dir(), rel_path, comp_resolved)) return;
+        std::vector<uint8_t> comp_raw{};
+        if (!read_file_bytes(comp_resolved, comp_raw)) return;
+        if (fmt == HdTexFormat::PngRgba8) {
+            DecodedPngRgba8 png{};
+            if (!decode_png_rgba8(comp_raw.data(), comp_raw.size(), HdAlphaMode::Full_255, png)) return;
+            dst.width      = png.width;
+            dst.height     = png.height;
+            dst.mip_count  = 1u;
+            dst.is_bc7_gpu = false;
+            dst.mips.push_back(DecodedMipLevel{png.width, png.height, 0u, png.rgba8.size()});
+            dst.bytes      = std::move(png.rgba8);
+            dst.valid      = true;
+        } else if (fmt == HdTexFormat::DdsBc7) {
+            DecodedDdsBc7 dds{};
+            if (!parse_dds_dx10_bc7(comp_raw.data(), comp_raw.size(), dds)) return;
+            dst.width     = dds.width;
+            dst.height    = dds.height;
+            dst.mip_count = dds.mip_count;
+            if (cfg_.bc7_gpu_supported) {
+                dst.is_bc7_gpu = true;
+                dst.mips       = std::move(dds.mips);
+                dst.bytes      = std::move(dds.data);
+                dst.valid      = true;
+            } else {
+                dst.is_bc7_gpu = false;
+                dst.mips.reserve(dds.mip_count);
+                for (uint32_t m = 0u; m < dds.mip_count; ++m) {
+                    const auto& ml = dds.mips[m];
+                    const std::size_t ofs = dst.bytes.size();
+                    std::vector<uint8_t> m_rgba{};
+                    if (!decode_bc7_mip_to_rgba8(dds.data.data() + ml.byte_offset, ml.byte_size,
+                                                 ml.width, ml.height, m_rgba)) {
+                        dst = DecodedCompanionSurface{};
+                        return;
+                    }
+                    dst.bytes.insert(dst.bytes.end(), m_rgba.begin(), m_rgba.end());
+                    dst.mips.push_back(DecodedMipLevel{ml.width, ml.height, ofs, dst.bytes.size() - ofs});
+                }
+                dst.valid = true;
+            }
+        }
+    };
+
     if (entry.format == HdTexFormat::PngRgba8) {
         DecodedPngRgba8 png{};
         if (!decode_png_rgba8(raw.data(), raw.size(), entry.alpha_mode, png)) {
@@ -1798,6 +2699,8 @@ std::unique_ptr<HdTexManager::DecodedUploadPayload> HdTexManager::decode_entry_f
         payload->is_bc7_gpu    = false;
         payload->mips.push_back(DecodedMipLevel{png.width, png.height, 0u, png.rgba8.size()});
         payload->bytes         = std::move(png.rgba8);
+        decode_companion(entry.normal_rel_path, entry.normal_format, payload->normal);
+        decode_companion(entry.orm_rel_path,    entry.orm_format,    payload->orm);
         payload->ok            = true;
         return payload;
     }
@@ -1850,6 +2753,8 @@ std::unique_ptr<HdTexManager::DecodedUploadPayload> HdTexManager::decode_entry_f
             payload->is_bc7_gpu    = true;
             payload->mips          = std::move(dds.mips);
             payload->bytes         = std::move(dds.data);
+            decode_companion(entry.normal_rel_path, entry.normal_format, payload->normal);
+            decode_companion(entry.orm_rel_path,    entry.orm_format,    payload->orm);
             payload->ok            = true;
             return payload;
         }
@@ -1879,6 +2784,8 @@ std::unique_ptr<HdTexManager::DecodedUploadPayload> HdTexManager::decode_entry_f
             const std::size_t sz = payload->bytes.size() - ofs;
             payload->mips.push_back(DecodedMipLevel{ml.width, ml.height, ofs, sz});
         }
+        decode_companion(entry.normal_rel_path, entry.normal_format, payload->normal);
+        decode_companion(entry.orm_rel_path,    entry.orm_format,    payload->orm);
         payload->ok = true;
         return payload;
     }
@@ -1940,9 +2847,12 @@ void HdTexManager::evict_lru_if_needed(std::size_t incoming_bytes, uint64_t curr
         }
         if (victim == resident_.end()) break;
 
-        // If the evicted image was never yet recorded into a command buffer, drop its unrecorded upload cleanly
+        // If the evicted image (or companion map) was never yet recorded into a command buffer, drop its unrecorded upload cleanly
         for (std::size_t pi = 0u; pi < pending_uploads_.size(); ) {
-            if (pending_uploads_[pi].image == victim->second.image) {
+            const VkImage pimg = pending_uploads_[pi].image;
+            if (pimg == victim->second.image ||
+                (victim->second.normal_image != VK_NULL_HANDLE && pimg == victim->second.normal_image) ||
+                (victim->second.orm_image != VK_NULL_HANDLE && pimg == victim->second.orm_image)) {
                 if (pending_uploads_[pi].staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, pending_uploads_[pi].staging, nullptr);
                 if (pending_uploads_[pi].stag_mem != VK_NULL_HANDLE) vkFreeMemory(device_, pending_uploads_[pi].stag_mem, nullptr);
                 pending_uploads_.erase(pending_uploads_.begin() + static_cast<std::ptrdiff_t>(pi));
@@ -1958,6 +2868,25 @@ void HdTexManager::evict_lru_if_needed(std::size_t incoming_bytes, uint64_t curr
         dr.memory     = victim->second.memory;
         dr.slot       = victim->second.slot;
         deferred_destroys_.push_back(dr);
+
+        if (victim->second.normal_image != VK_NULL_HANDLE || victim->second.normal_slot != VkBindlessTable::kInvalidSlot) {
+            DeferredResource nr{};
+            nr.retire_val = 0u;
+            nr.image      = victim->second.normal_image;
+            nr.view       = victim->second.normal_view;
+            nr.memory     = victim->second.normal_memory;
+            nr.slot       = victim->second.normal_slot;
+            deferred_destroys_.push_back(nr);
+        }
+        if (victim->second.orm_image != VK_NULL_HANDLE || victim->second.orm_slot != VkBindlessTable::kInvalidSlot) {
+            DeferredResource orr{};
+            orr.retire_val = 0u;
+            orr.image      = victim->second.orm_image;
+            orr.view       = victim->second.orm_view;
+            orr.memory     = victim->second.orm_memory;
+            orr.slot       = victim->second.orm_slot;
+            deferred_destroys_.push_back(orr);
+        }
 
         resident_vram_bytes_ = (resident_vram_bytes_ >= victim->second.vram_bytes)
                                    ? (resident_vram_bytes_ - victim->second.vram_bytes)
@@ -2131,6 +3060,125 @@ bool HdTexManager::stage_decoded_texture(DecodedUploadPayload& payload, uint64_t
     rt.view            = view;
     rt.vram_bytes      = static_cast<std::size_t>(ireq.size);
     rt.last_used_frame = current_frame;
+
+    auto stage_companion_surface = [&](const DecodedCompanionSurface& surf,
+                                       VkImage&                       out_img,
+                                       VkDeviceMemory&                out_mem,
+                                       VkImageView&                   out_view,
+                                       uint32_t&                      out_slot,
+                                       std::size_t&                   io_vram_bytes) noexcept {
+        if (!surf.valid || surf.bytes.empty() || surf.mips.empty()) return;
+        const VkFormat cfmt = surf.is_bc7_gpu ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+        VkImageCreateInfo cici{};
+        cici.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        cici.imageType     = VK_IMAGE_TYPE_2D;
+        cici.format        = cfmt;
+        cici.extent        = {surf.width, surf.height, 1u};
+        cici.mipLevels     = surf.mip_count;
+        cici.arrayLayers   = 1u;
+        cici.samples       = VK_SAMPLE_COUNT_1_BIT;
+        cici.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        cici.usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        cici.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        cici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage cimg = VK_NULL_HANDLE;
+        if (vkCreateImage(device_, &cici, nullptr, &cimg) != VK_SUCCESS) return;
+
+        VkMemoryRequirements creq{};
+        vkGetImageMemoryRequirements(device_, cimg, &creq);
+        uint32_t cmt = find_memory_type(creq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (cmt == UINT32_MAX) cmt = find_memory_type(creq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        VkDeviceMemory cmem = VK_NULL_HANDLE;
+        VkMemoryAllocateInfo cmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, creq.size, cmt};
+        if (cmt == UINT32_MAX || vkAllocateMemory(device_, &cmai, nullptr, &cmem) != VK_SUCCESS ||
+            vkBindImageMemory(device_, cimg, cmem, 0u) != VK_SUCCESS) {
+            if (cmem != VK_NULL_HANDLE) vkFreeMemory(device_, cmem, nullptr);
+            vkDestroyImage(device_, cimg, nullptr);
+            return;
+        }
+        VkImageViewCreateInfo civci{};
+        civci.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        civci.image            = cimg;
+        civci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+        civci.format           = cfmt;
+        civci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, surf.mip_count, 0u, 1u};
+        VkImageView cview = VK_NULL_HANDLE;
+        if (vkCreateImageView(device_, &civci, nullptr, &cview) != VK_SUCCESS) {
+            vkDestroyImage(device_, cimg, nullptr);
+            vkFreeMemory(device_, cmem, nullptr);
+            return;
+        }
+
+        VkBuffer cstag = VK_NULL_HANDLE;
+        VkDeviceMemory cstag_mem = VK_NULL_HANDLE;
+        VkBufferCreateInfo cbci{};
+        cbci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        cbci.size        = static_cast<VkDeviceSize>(surf.bytes.size());
+        cbci.usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        cbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &cbci, nullptr, &cstag) != VK_SUCCESS) {
+            vkDestroyImageView(device_, cview, nullptr);
+            vkDestroyImage(device_, cimg, nullptr);
+            vkFreeMemory(device_, cmem, nullptr);
+            return;
+        }
+        VkMemoryRequirements cbreq{};
+        vkGetBufferMemoryRequirements(device_, cstag, &cbreq);
+        const uint32_t csmt = find_memory_type(
+            cbreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo csmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cbreq.size, csmt};
+        void* cmapped = nullptr;
+        if (csmt == UINT32_MAX || vkAllocateMemory(device_, &csmai, nullptr, &cstag_mem) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, cstag, cstag_mem, 0u) != VK_SUCCESS ||
+            vkMapMemory(device_, cstag_mem, 0u, cbci.size, 0u, &cmapped) != VK_SUCCESS || cmapped == nullptr) {
+            if (cstag_mem != VK_NULL_HANDLE) vkFreeMemory(device_, cstag_mem, nullptr);
+            vkDestroyBuffer(device_, cstag, nullptr);
+            vkDestroyImageView(device_, cview, nullptr);
+            vkDestroyImage(device_, cimg, nullptr);
+            vkFreeMemory(device_, cmem, nullptr);
+            return;
+        }
+        std::memcpy(cmapped, surf.bytes.data(), surf.bytes.size());
+        vkUnmapMemory(device_, cstag_mem);
+
+        const uint32_t cslot = bindless_->allocate_texture_slot();
+        if (cslot == VkBindlessTable::kInvalidSlot) {
+            vkDestroyBuffer(device_, cstag, nullptr);
+            vkFreeMemory(device_, cstag_mem, nullptr);
+            vkDestroyImageView(device_, cview, nullptr);
+            vkDestroyImage(device_, cimg, nullptr);
+            vkFreeMemory(device_, cmem, nullptr);
+            return;
+        }
+        bindless_->update_texture_view(cslot, cview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        PendingGpuUpload cpu{};
+        cpu.image     = cimg;
+        cpu.mip_count = surf.mip_count;
+        cpu.staging   = cstag;
+        cpu.stag_mem  = cstag_mem;
+        cpu.regions.reserve(surf.mip_count);
+        for (uint32_t m = 0u; m < surf.mip_count; ++m) {
+            const auto& ml = surf.mips[m];
+            VkBufferImageCopy bic{};
+            bic.bufferOffset     = static_cast<VkDeviceSize>(ml.byte_offset);
+            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0u, 1u};
+            bic.imageExtent      = {ml.width, ml.height, 1u};
+            cpu.regions.push_back(bic);
+        }
+        pending_uploads_.push_back(std::move(cpu));
+
+        out_img   = cimg;
+        out_mem   = cmem;
+        out_view  = cview;
+        out_slot  = cslot;
+        io_vram_bytes += static_cast<std::size_t>(creq.size);
+    };
+
+    stage_companion_surface(payload.normal, rt.normal_image, rt.normal_memory, rt.normal_view,
+                            rt.normal_slot, rt.vram_bytes);
+    stage_companion_surface(payload.orm, rt.orm_image, rt.orm_memory, rt.orm_view,
+                            rt.orm_slot, rt.vram_bytes);
 
     resident_vram_bytes_ += rt.vram_bytes;
     resident_[payload.canonical_key] = rt;

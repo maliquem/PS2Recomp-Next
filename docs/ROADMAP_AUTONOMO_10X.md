@@ -1,6 +1,6 @@
 # PS2Recomp-Next — Estudo Arquitetural 10x e Roadmap de Autonomia Total
 
-**Status:** Fases 1–8 Concluídas (`17/17` suítes CTest verdes) — Arquitetura Oficial  
+**Status:** Fases 1–9 Concluídas (`19/19` suítes CTest verdes) — Arquitetura Oficial  
 **Repositório Alvo:** `C:\src\PS2Recomp-Next` (`ps2_recomp_engine`)  
 **Objetivo:** Tornar o `PS2Recomp-Next` um framework de recompilação estática de PlayStation 2 **100% autônomo** (zero dependência de código, headers ou ferramentas do `PS2Recomp` legado), superando o `PCSX2 Vulkan` em velocidade bruta, precisão visual/acústica e ergonomia de porte nativo para PC.
 
@@ -104,7 +104,7 @@ flowchart LR
 
 ---
 
-## 4. Roadmap de Implementação em 8 Fases
+## 4. Roadmap de Implementação em 9 Fases
 
 > **Nota de Baseline Verificada (`2d65e6a`):** As Etapas 5.1 a 8.4 do GS Vulkan Uncork (HW ROP Dual-Source, Command Tape Compute Pre-Batching, `AFAIL` 2-pass coalescing, Lossless Tile Pruning, Lazy Texture Pages e SPSC Batch Publish) **já estão 100% integradas e sincronizadas** com `Busin Project Recomp/ps2_recomp_engine@08d1caa` (zero diferenças de código).
 
@@ -118,6 +118,7 @@ flowchart LR
 | **Fase 6** *(Concluída)* | **`ps2_port_sdk` Universal** | `HookRegistry` + `GuestPtr<T>` + `MipsAbi`, `PcInputKit` (64 ações + câmera 1ª/3ª + `PadManHle`), `PromptIconsKit` (`512x128` RGBA8 + histerese), `CursorKit` (`128x32` RGBA8 + auto-hide), `L10nOverlayKit` (`.jsonl` `XXH3-64` + VWF 4x HD PT-BR) e `NativeMenuKit` (6 abas GS sem RmlUi + `.ini`) em `include/sdk/`. | **15/15 suítes CTest verdes (`0` warnings `-Werror`, plugin 6 abas + mouse em `<= 80` linhas via `static_assert`, 0 erros Vulkan Validation)**. | `hydrogen-high` |
 | **Fase 7** *(Concluída)* | **Migração Completa do `Busin Project Recomp`** | Remoção total do submódulo legado `PS2Recomp` em `Busin Project Recomp`, rodando Busin 1 e Busin 0 100% sobre o `PS2Recomp-Next` autônomo (`Ps2VmRuntime`, `MpegHleBridge` sem FFmpeg, `PortSdkSuite` sem ImGui/RmlUi, duplo-buffer `DISPFB` e isolamento `UI_2D` em `kUiVirtualFbp = 0x8000u`). | **16/16 suítes CTest verdes em `PS2Recomp-Next`**, **2/2 suítes CTest + `test_extract_disc.py` verdes em `Busin Project Recomp`**, QA visual 6x `agy-vision` e multimodal verificado em cenas comerciais, e frametimes P50 em 6x (4K) / 300 VBlanks de **`2,38 ms/frame` (87,9% HW ROP)** no Busin 1 e **`2,28 ms/frame` (98,0% HW ROP)** no Busin 0. | `neon-high` + `helium-medium` |
 | **Fase 8** *(Concluída)* | **Pipeline Universal Next-Gen Post-FX & Otimização 10x** | Exportação hardware `VK_FORMAT_D32_SFLOAT` (`prepare_present_frame_ex` com latch automático Normal-Z / Reversed-Z e zero passe extra de geometria), `include/host/postfx_profile.hpp` (`Off`, `AuthenticPlus`, `DungeonAtmospheric`, `OutdoorCinematic`, `UltraNextGen`, `Custom`), 5 compute shaders SPIR-V Vulkan 1.3 (`gs_postfx_gtao_ssgi.comp`, `gs_postfx_fog_pcss.comp`, `gs_postfx_bloom_down.comp`, `gs_postfx_bloom_up.comp`, `gs_postfx_dlaa_compose.comp`), linhas roláveis Graphics no `NativeMenuKit` + persistência `[PostFX]` em `.ini` e gating lazy `output_flags` (~85% menos banda de escrita em storage images em 4K). | **17/17 suítes CTest verdes (`23,83s`, `0` warnings `-Werror`, `0` erros Vulkan Validation)**; QA comercial 6x (`4096x2688`, `16:9`, `scRGB`) `agy-vision` `passed: true` (`failed_rules: []`, zero bleed de UI) em Busin 1 e Busin 0; frametimes 300 VBlanks em 6x 4K de **`~3,06 ms/frame` P50 (`2,48 ms` min)** em Busin 1 e **`3,51–3,82 ms/frame` P50 (`100%` HW ROP)** em Busin 0. | `neon-xhigh` + `neon-high` |
+| **Fase 9** *(Concluída)* | **Performance 120–240 Hz VRR, Visual SOTA PBR/SSR, Áudio Hi-Fi & BC7 Baker (9A + 9B)** | **Fase 9A:** Smooth Motion sub-frame `120–240 Hz` VRR (`step_interpolated_subframe`), `SplitRateCameraInterpolator` (menor arco `[-π, π]`, cut-snap e ângulos Sony 12/16-bit), contador `O(1)` `micro_mem_generation` + cache JIT VU1 de 32 slots, promoção Dual-Source Fast-ROP para fades 2D (`RevAlpha`/`DstAttenuate`/`SrcModulate`) + promoção `PSMZ32` com Z desabilitado, worker assíncrono `VkFrameGraph` e CTest #18 (`ps2_phase9a_perf_splitrate_tests`). **Fase 9B:** `Vu1SceneProbe`, half-res Rough SSR (`gs_postfx_ssr.comp`) + GPU Auto-Exposure HDR zero-stall pré-`UI_2D` (`gs_postfx_auto_exposure.comp`), `HdTexManager` v2 com companheiros PBR `_n`/`_orm` + encoder PNG + baker DDS BC7 Mode-6 mipmapped + `--dump-textures`/`--bake-hd-pack`, `Spu2Avx2` `HiFiPolyphaseSinc` + crossfeed binaural de fone e deblocking adaptativo 8×8 MPEG-2 `.PSS` + CTest #19 (`ps2_phase9b_visual_audio_bc7_tests`). | **19/19 suítes CTest verdes (`0` warnings `-Werror`, `0` erros Vulkan Validation)**; `av_verify_visual` `PASS` em `ps2_next_host --postfx ultra --smooth-motion on`; revisão limpa `/analise` concluída. | `neon-xhigh` + `neon-high` |
 
 ---
 
@@ -149,7 +150,7 @@ PS2Recomp-Next/
 ├── tools/
 │   ├── vu1_aot_compiler/
 │   └── ps2_next_recomp/ # Analisador ELF/CFG sem Ghidra + Banco SDK Sony + Emissor C++20 SSA
-└── tests/               # 17 suítes CTest (incl. ps2_nextgen_postfx_tests.cpp), benchmarks headless e integração Vulkan/IOP/Kernel
+└── tests/               # 19 suítes CTest (incl. ps2_nextgen_postfx_tests.cpp, ps2_phase9a_perf_splitrate_tests.cpp e ps2_phase9b_visual_audio_bc7_tests.cpp), benchmarks headless e integração Vulkan/IOP/Kernel
 ```
 
 ---

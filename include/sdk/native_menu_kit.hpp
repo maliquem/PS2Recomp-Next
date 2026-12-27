@@ -14,6 +14,14 @@
 #include <string_view>
 #include <vector>
 
+namespace ps2::iop {
+class Spu2Avx2;
+} // namespace ps2::iop
+
+namespace ps2::host {
+class Ps2VmRuntime;
+} // namespace ps2::host
+
 namespace ps2::sdk {
 
 enum class MenuTab : uint8_t {
@@ -103,16 +111,28 @@ struct PortSettings {
     float                   depth_fov_y_deg        = 58.0f;
     bool                    auto_2d_depth_bypass   = true;
 
+    // Graphics — Phase 9B Post-FX (SSR, GPU Auto-Exposure HDR, Auto VU1 Light Probe)
+    bool                    ssr_enabled            = false;
+    float                   ssr_intensity          = 0.45f;
+    float                   ssr_max_roughness      = 0.55f;
+    bool                    auto_exposure_enabled  = false;
+    float                   auto_exposure_key      = 0.18f;
+    float                   auto_exposure_speed    = 2.50f;
+    bool                    auto_vu1_light_probe   = false;
+
     void apply_postfx_preset(ps2::host::PostFxPreset preset) noexcept;
     [[nodiscard]] ps2::host::PostFxConfig to_postfx_config() const noexcept;
 
     // Audio
-    int32_t master_vol = 100;
-    int32_t music_vol  = 85;
-    int32_t sfx_vol    = 90;
-    int32_t voice_vol  = 100;
-    int32_t fmv_vol    = 100;
-    bool    mute_bg    = true;
+    int32_t master_vol         = 100;
+    int32_t music_vol          = 85;
+    int32_t sfx_vol            = 90;
+    int32_t voice_vol          = 100;
+    int32_t fmv_vol            = 100;
+    bool    mute_bg            = true;
+    bool    spu2_hifi_sinc     = false;
+    bool    headphone_binaural = false;
+    float   binaural_strength  = 0.18f;
 
     // Controls
     CameraMode   camera_mode       = CameraMode::FreeOrbit3D;
@@ -212,6 +232,8 @@ public:
 
     // Live Host Synchronization
     static void sync_to_host_cli(const PortSettings& settings, ps2::host::HostCliOptions& cli) noexcept;
+    static void sync_to_spu2(const PortSettings& settings, ps2::iop::Spu2Avx2& spu2) noexcept;
+    static void sync_to_vm_runtime(const PortSettings& settings, ps2::host::Ps2VmRuntime& vm) noexcept;
 #if PS2_HAS_VULKAN_HEADERS
     static void sync_to_frame_graph(const PortSettings& settings, ps2::host::VkFrameGraph& fg) noexcept;
 #endif

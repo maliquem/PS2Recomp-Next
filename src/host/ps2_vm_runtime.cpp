@@ -525,6 +525,7 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
     vif1_state_ = ps2::vif1::VIF1State{};
     vu1_ctx_.reset();
     vu1_jit_.clear_cache();
+    ++vu1_micro_mem_gen_;
     gs_regs_ = ps2::gs_vk::GsRegisterFile{};
     gs_regs_.fb_width_64px[0] = std::max<uint32_t>((cfg_.fb_width + 63u) / 64u, 1u);
     gs_regs_.fb_width_64px[1] = gs_regs_.fb_width_64px[0];
@@ -586,6 +587,8 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
     }
 
     cfg_.postfx = sanitize_postfx_config(cfg_.postfx);
+    vu1_scene_probe_.reset();
+    vu1_scene_probe_.set_enabled(cfg_.postfx.auto_vu1_light_probe);
 
     // 5. Optional Vulkan 1.3 GS Renderer + FrameGraph + Window / Swapchain
 #if PS2_HAS_VULKAN_HEADERS
@@ -670,6 +673,9 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
         }
 
         vulkan_initialized_ = true;
+        if (cfg_.async_frame_graph_worker) {
+            start_async_present_worker();
+        }
     }
 #endif
 
@@ -679,6 +685,14 @@ bool Ps2VmRuntime::init(const VmBootConfig& cfg) {
 
 void Ps2VmRuntime::shutdown() noexcept {
 #if PS2_HAS_VULKAN_HEADERS
+    stop_async_present_worker();
+    last_scene_img_   = VK_NULL_HANDLE;
+    last_scene_w_     = 0u;
+    last_scene_h_     = 0u;
+    last_ui_img_      = VK_NULL_HANDLE;
+    last_ui_w_        = 0u;
+    last_ui_h_        = 0u;
+    last_world_depth_ = ps2::gs_vk::PresentDepthInfo{};
     if (swapchain_.is_initialized()) {
         swapchain_.shutdown();
     }
@@ -710,6 +724,9 @@ void Ps2VmRuntime::shutdown() noexcept {
     iop_.bind_ee_kernel(nullptr);
     arena_.shutdown();
     dma_arena_backing_.clear();
+    if (initialized_) {
+        ++vu1_micro_mem_gen_;
+    }
     initialized_ = false;
 }
 
@@ -813,6 +830,7 @@ ElfLoadInfo Ps2VmRuntime::load_elf_memory(const uint8_t* elf_bytes, std::size_t 
     info.heap_end        = heap_end;
     info.root_tid        = 1;
     info.segments_loaded = segs_loaded;
+    ++vu1_micro_mem_gen_;
     return info;
 }
 
@@ -1358,6 +1376,9 @@ bool Ps2VmRuntime::handle_ee_dmac_start(ps2::ee::DmaChannelId ch, ps2::ee::DmaCh
                 vcb.on_mpg    = &Ps2VmRuntime::on_vif1_mpg;
                 vcb.on_mscal  = &Ps2VmRuntime::on_vif1_mscal;
                 vcb.on_direct = &Ps2VmRuntime::on_vif1_direct;
+                if (cfg_.postfx.auto_vu1_light_probe) {
+                    vcb.on_unpack = &Ps2VmRuntime::on_vif1_unpack;
+                }
                 ps2::vif1::execute_vif1_stream(
                     vif1_state_,
                     reinterpret_cast<__m128i*>(vu1_ctx_.vu_mem_ptr()),
@@ -1421,11 +1442,22 @@ bool Ps2VmRuntime::handle_ee_dmac_start(ps2::ee::DmaChannelId ch, ps2::ee::DmaCh
 }
 
 void Ps2VmRuntime::on_vif1_mpg(void* user, uint16_t dst_pc, const uint64_t* code64, uint32_t count) {
-    if (user == nullptr || code64 == nullptr) return;
+    if (user == nullptr || code64 == nullptr || count == 0u) return;
     auto* self = static_cast<Ps2VmRuntime*>(user);
     for (uint32_t i = 0u; i < count; ++i) {
         self->vu1_ctx_.micro_mem[(dst_pc + i) & 0x7FFu] = code64[i];
     }
+    ++self->vu1_micro_mem_gen_;
+}
+
+void Ps2VmRuntime::on_vif1_unpack(void*          user,
+                                  uint32_t       vifcode,
+                                  uint16_t       dst_addr,
+                                  uint32_t       num_qw,
+                                  const __m128i* vu_mem_qwords) {
+    if (user == nullptr || vu_mem_qwords == nullptr) return;
+    auto* self = static_cast<Ps2VmRuntime*>(user);
+    self->vu1_scene_probe_.inspect_vif1_unpack(vifcode, dst_addr, num_qw, vu_mem_qwords);
 }
 
 void Ps2VmRuntime::on_vif1_mscal(void* user, uint16_t entry_pc, bool is_mscnt, uint16_t vu_top, uint16_t vu_itop) {
@@ -1439,7 +1471,8 @@ void Ps2VmRuntime::on_vif1_mscal(void* user, uint16_t entry_pc, bool is_mscnt, u
     if (self->vu1_kick_cb_ && self->vu1_kick_cb_(*self, entry_pc, is_mscnt, vu_top, vu_itop)) {
         return;
     }
-    (void)self->vu1_jit_.execute_or_compile(self->vu1_ctx_, self->vu1_ctx_.micro_mem.data(), entry_pc);
+    (void)self->vu1_jit_.execute_or_compile_with_generation(
+        self->vu1_ctx_, self->vu1_ctx_.micro_mem.data(), entry_pc, self->vu1_micro_mem_gen_);
 }
 
 void Ps2VmRuntime::on_vif1_direct(void* user, const uint8_t* gif_data, uint32_t byte_len, bool) {
@@ -2058,7 +2091,10 @@ void Ps2VmRuntime::process_gif_packet(const uint8_t* data, std::size_t byte_len,
 // ============================================================================
 // Deterministic Frame Stepping, Vulkan Presentation & QA Capture
 // ============================================================================
-VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
+VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles,
+                                      bool     run_present,
+                                      float    present_alpha,
+                                      bool     present_to_swapchain) {
     VmFrameStats stats{};
     stats.vblank_index = frame_index_;
     if (!initialized_) return stats;
@@ -2083,6 +2119,11 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
             quit_requested_ = true;
         }
         if (resized && nw >= 64u && nh >= 64u && swapchain_.is_initialized()) {
+            wait_async_present_idle();
+            {
+                std::lock_guard<std::mutex> lk(async_present_mtx_);
+                async_swapchain_needs_recreate_ = false;
+            }
             (void)swapchain_.recreate(nw, nh);
         }
     }
@@ -2236,6 +2277,10 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
             world_fb_touched_ = true;
         }
 
+        // Drain any in-flight async FrameGraph/present job from the prior frame BEFORE
+        // prepare_present_frame_ex reuses VkGsRenderer's present_img / present_depth_img slots.
+        drain_async_present_and_recreate();
+
         VkImage                      scene_img  = VK_NULL_HANDLE;
         VkImageView                  scene_view = VK_NULL_HANDLE;
         uint32_t                     sw = 0u, sh = 0u;
@@ -2281,29 +2326,78 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
         }
         last_gs_telemetry_ = gs_renderer_.telemetry();
 
-        if (scene_img != VK_NULL_HANDLE) {
-            const float interp_alpha = (cfg_.smooth_motion != SmoothMotionMode::Off) ? 0.5f : 1.0f;
-            (void)frame_graph_.execute_frame_ex(
-                scene_img, sw, sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                ui_img, uw, uh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                interp_alpha, true, &world_depth, false);
+        const bool probe_is_2d = world_depth.valid && world_depth.is_2d_only;
+        vu1_scene_probe_.end_frame(cfg_.postfx.light_dir, probe_is_2d);
+        const bool                 probe_active = vu1_scene_probe_.has_probed_direction();
+        const std::array<float, 3> probe_dir    = vu1_scene_probe_.effective_light_dir();
 
-            if (!cfg_.headless && swapchain_.is_initialized()) {
-                bool needs_recreate = false;
-                (void)swapchain_.present_frame_graph(frame_graph_, needs_recreate);
-                if (needs_recreate && window_host_.width() >= 64u && window_host_.height() >= 64u) {
-                    (void)swapchain_.recreate(window_host_.width(), window_host_.height());
+        if (scene_img != VK_NULL_HANDLE) {
+            last_scene_img_   = scene_img;
+            last_scene_w_     = sw;
+            last_scene_h_     = sh;
+            last_ui_img_      = ui_img;
+            last_ui_w_        = uw;
+            last_ui_h_        = uh;
+            last_world_depth_ = world_depth;
+
+            const float interp_alpha = (present_alpha >= 0.0f && std::isfinite(present_alpha))
+                                           ? std::clamp(present_alpha, 0.0f, 1.0f)
+                                           : ((cfg_.smooth_motion != SmoothMotionMode::Off) ? 0.5f : 1.0f);
+            const bool do_swapchain_present = present_to_swapchain && !cfg_.headless && swapchain_.is_initialized();
+            if (cfg_.async_frame_graph_worker && async_present_thread_.joinable()) {
+                AsyncPresentJob job{};
+                job.scene_img             = scene_img;
+                job.scene_w               = sw;
+                job.scene_h               = sh;
+                job.ui_img                = ui_img;
+                job.ui_w                  = uw;
+                job.ui_h                  = uh;
+                job.depth_info            = world_depth;
+                job.interp_alpha          = interp_alpha;
+                job.advance_history       = true;
+                job.present_swapchain     = do_swapchain_present;
+                job.has_dynamic_light_dir = probe_active;
+                job.dynamic_light_dir     = probe_dir;
+                submit_async_present_job(job);
+            } else {
+                frame_graph_.set_dynamic_light_dir(probe_dir.data(), probe_active);
+                const VkImageLayout ui_layout =
+                    (ui_img != VK_NULL_HANDLE) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                (void)frame_graph_.execute_frame_ex(
+                    scene_img, sw, sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    ui_img, uw, uh, ui_layout,
+                    interp_alpha, true, world_depth.valid ? &world_depth : nullptr, false);
+
+                if (do_swapchain_present) {
+                    bool needs_recreate = false;
+                    (void)swapchain_.present_frame_graph(frame_graph_, needs_recreate);
+                    if (needs_recreate && window_host_.width() >= 64u && window_host_.height() >= 64u) {
+                        (void)swapchain_.recreate(window_host_.width(), window_host_.height());
+                    }
                 }
             }
+        } else {
+            last_scene_img_   = VK_NULL_HANDLE;
+            last_scene_w_     = 0u;
+            last_scene_h_     = 0u;
+            last_ui_img_      = VK_NULL_HANDLE;
+            last_ui_w_        = 0u;
+            last_ui_h_        = 0u;
+            last_world_depth_ = ps2::gs_vk::PresentDepthInfo{};
         }
 
         stats.scene_w = sw;
         stats.scene_h = sh;
         stats.ui_w    = uw;
         stats.ui_h    = uh;
+    } else {
+        vu1_scene_probe_.end_frame(cfg_.postfx.light_dir, false);
     }
 #else
     (void)run_present;
+    (void)present_alpha;
+    (void)present_to_swapchain;
+    vu1_scene_probe_.end_frame(cfg_.postfx.light_dir, false);
 #endif
 
     stats.gif_packets      = frame_gif_pkts_;
@@ -2317,17 +2411,231 @@ VmFrameStats Ps2VmRuntime::step_frame(uint64_t ee_cycles, bool run_present) {
     return stats;
 }
 
-void Ps2VmRuntime::set_postfx_config(const PostFxConfig& postfx) noexcept {
-    cfg_.postfx = sanitize_postfx_config(postfx);
+void Ps2VmRuntime::start_async_present_worker() {
 #if PS2_HAS_VULKAN_HEADERS
-    if (vulkan_initialized_ && frame_graph_.is_initialized()) {
-        frame_graph_.set_postfx_config(cfg_.postfx);
+    stop_async_present_worker();
+    {
+        std::lock_guard<std::mutex> lk(async_present_mtx_);
+        async_present_stop_             = false;
+        async_present_has_job_          = false;
+        async_present_in_flight_        = false;
+        async_present_last_ok_          = true;
+        async_swapchain_needs_recreate_ = false;
+        async_present_completed_        = 0u;
+    }
+    async_present_thread_ = std::thread(&Ps2VmRuntime::async_present_worker_loop, this);
+#endif
+}
+
+void Ps2VmRuntime::stop_async_present_worker() noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    if (async_present_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(async_present_mtx_);
+            async_present_stop_ = true;
+        }
+        async_present_cv_.notify_all();
+        async_present_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(async_present_mtx_);
+        async_present_stop_             = false;
+        async_present_has_job_          = false;
+        async_present_in_flight_        = false;
+        async_swapchain_needs_recreate_ = false;
     }
 #endif
 }
 
+void Ps2VmRuntime::wait_async_present_idle() const noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    std::unique_lock<std::mutex> lk(async_present_mtx_);
+    async_present_idle_cv_.wait(lk, [this]() noexcept {
+        return !async_present_has_job_ && !async_present_in_flight_;
+    });
+#endif
+}
+
+void Ps2VmRuntime::drain_async_present_and_recreate() noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    wait_async_present_idle();
+    bool pending_recreate = false;
+    {
+        std::lock_guard<std::mutex> lk(async_present_mtx_);
+        pending_recreate                = async_swapchain_needs_recreate_;
+        async_swapchain_needs_recreate_ = false;
+    }
+    if (pending_recreate && !cfg_.headless && swapchain_.is_initialized() &&
+        window_host_.width() >= 64u && window_host_.height() >= 64u) {
+        (void)swapchain_.recreate(window_host_.width(), window_host_.height());
+    }
+#endif
+}
+
+bool Ps2VmRuntime::is_async_frame_graph_worker_active() const noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    return cfg_.async_frame_graph_worker && async_present_thread_.joinable();
+#else
+    return false;
+#endif
+}
+
+uint64_t Ps2VmRuntime::async_present_jobs_completed() const noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    std::lock_guard<std::mutex> lk(async_present_mtx_);
+    return async_present_completed_;
+#else
+    return 0u;
+#endif
+}
+
+bool Ps2VmRuntime::async_present_last_ok() const noexcept {
+#if PS2_HAS_VULKAN_HEADERS
+    std::lock_guard<std::mutex> lk(async_present_mtx_);
+    return async_present_last_ok_;
+#else
+    return true;
+#endif
+}
+
+#if PS2_HAS_VULKAN_HEADERS
+void Ps2VmRuntime::submit_async_present_job(const AsyncPresentJob& job) noexcept {
+    {
+        std::unique_lock<std::mutex> lk(async_present_mtx_);
+        async_present_idle_cv_.wait(lk, [this]() noexcept {
+            return !async_present_has_job_ && !async_present_in_flight_;
+        });
+        async_present_job_     = job;
+        async_present_has_job_ = true;
+    }
+    async_present_cv_.notify_one();
+}
+
+void Ps2VmRuntime::async_present_worker_loop() noexcept {
+    for (;;) {
+        AsyncPresentJob job{};
+        {
+            std::unique_lock<std::mutex> lk(async_present_mtx_);
+            async_present_cv_.wait(lk, [this]() noexcept {
+                return async_present_stop_ || async_present_has_job_;
+            });
+            if (async_present_stop_ && !async_present_has_job_) {
+                break;
+            }
+            job                      = async_present_job_;
+            async_present_has_job_   = false;
+            async_present_in_flight_ = true;
+        }
+
+        bool ok             = false;
+        bool needs_recreate = false;
+        if (job.scene_img != VK_NULL_HANDLE && frame_graph_.is_initialized()) {
+            frame_graph_.set_dynamic_light_dir(job.dynamic_light_dir.data(), job.has_dynamic_light_dir);
+            const VkImageLayout ui_layout =
+                (job.ui_img != VK_NULL_HANDLE) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            const ps2::gs_vk::PresentDepthInfo* depth_ptr = job.depth_info.valid ? &job.depth_info : nullptr;
+            ok = frame_graph_.execute_frame_ex(
+                job.scene_img, job.scene_w, job.scene_h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                job.ui_img, job.ui_w, job.ui_h, ui_layout,
+                job.interp_alpha, job.advance_history, depth_ptr, false);
+            if (ok && job.present_swapchain && swapchain_.is_initialized()) {
+                ok = swapchain_.present_frame_graph(frame_graph_, needs_recreate);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(async_present_mtx_);
+            async_present_last_ok_ = ok;
+            if (needs_recreate) {
+                async_swapchain_needs_recreate_ = true;
+            }
+            ++async_present_completed_;
+            async_present_in_flight_ = false;
+        }
+        async_present_idle_cv_.notify_all();
+    }
+}
+#endif
+
+void Ps2VmRuntime::set_smooth_motion_mode(SmoothMotionMode mode) noexcept {
+    wait_async_present_idle();
+    cfg_.smooth_motion = mode;
+#if PS2_HAS_VULKAN_HEADERS
+    if (vulkan_initialized_ && frame_graph_.is_initialized()) {
+        frame_graph_.set_runtime_options(
+            cfg_.hdr_mode, cfg_.paper_white_nits, cfg_.peak_nits,
+            cfg_.smooth_motion, cfg_.widescreen, cfg_.widescreen_aspect);
+    }
+#endif
+}
+
+bool Ps2VmRuntime::step_interpolated_subframe(float interp_alpha, bool present_to_swapchain) {
+#if !PS2_HAS_VULKAN_HEADERS
+    (void)interp_alpha;
+    (void)present_to_swapchain;
+    return false;
+#else
+    drain_async_present_and_recreate();
+    if (!initialized_ || !vulkan_initialized_ || !frame_graph_.is_initialized() ||
+        last_scene_img_ == VK_NULL_HANDLE || last_scene_w_ == 0u || last_scene_h_ == 0u) {
+        return false;
+    }
+
+    const float clamped_alpha = std::isfinite(interp_alpha) ? std::clamp(interp_alpha, 0.0f, 1.0f) : 1.0f;
+    if (!frame_graph_.execute_interpolated_subframe(clamped_alpha)) {
+        return false;
+    }
+
+    if (present_to_swapchain && !cfg_.headless && swapchain_.is_initialized()) {
+        bool needs_recreate = false;
+        const bool ok = swapchain_.present_frame_graph(frame_graph_, needs_recreate);
+        if (needs_recreate && window_host_.width() >= 64u && window_host_.height() >= 64u) {
+            (void)swapchain_.recreate(window_host_.width(), window_host_.height());
+        }
+        return ok;
+    }
+    return true;
+#endif
+}
+
+void Ps2VmRuntime::set_postfx_config(const PostFxConfig& postfx) noexcept {
+    wait_async_present_idle();
+    cfg_.postfx = sanitize_postfx_config(postfx);
+    vu1_scene_probe_.set_enabled(cfg_.postfx.auto_vu1_light_probe);
+#if PS2_HAS_VULKAN_HEADERS
+    if (vulkan_initialized_ && frame_graph_.is_initialized()) {
+        frame_graph_.set_postfx_config(cfg_.postfx);
+        if (!cfg_.postfx.auto_vu1_light_probe) {
+            frame_graph_.set_dynamic_light_dir(nullptr, false);
+        }
+    }
+#endif
+}
+
+void Ps2VmRuntime::set_spu2_hifi_audio(bool  hifi_polyphase_sinc,
+                                       bool  binaural_crossfeed,
+                                       float binaural_strength) noexcept {
+    auto& spu2 = iop_.spu2();
+    spu2.set_interp_mode(hifi_polyphase_sinc ? ps2::iop::Spu2InterpMode::HiFiPolyphaseSinc
+                                             : ps2::iop::Spu2InterpMode::Ps2Gaussian);
+    spu2.set_binaural_crossfeed(binaural_crossfeed, binaural_strength);
+}
+
+void Ps2VmRuntime::set_pss_deblock_enabled(bool enabled) noexcept {
+    mpeg_.set_deblock_enabled(enabled);
+}
+
+void Ps2VmRuntime::sync_audio_and_postfx_settings(const PostFxConfig& postfx,
+                                                  bool                spu2_hifi_sinc,
+                                                  bool                headphone_binaural,
+                                                  float               binaural_strength) noexcept {
+    set_postfx_config(postfx);
+    set_spu2_hifi_audio(spu2_hifi_sinc, headphone_binaural, binaural_strength);
+}
+
 bool Ps2VmRuntime::readback_final_sdr_rgba8(std::vector<uint8_t>& out_rgba) const {
 #if PS2_HAS_VULKAN_HEADERS
+    wait_async_present_idle();
     if (!vulkan_initialized_ || !frame_graph_.is_initialized()) return false;
     return frame_graph_.readback_final_sdr_rgba8(out_rgba);
 #else
@@ -2343,6 +2651,7 @@ bool Ps2VmRuntime::capture_qa_dump(const QaDumpConfig& qcfg, uint32_t num_frames
     out_error = "Built without Vulkan 1.3 headers";
     return false;
 #else
+    drain_async_present_and_recreate();
     if (!vulkan_initialized_ || !frame_graph_.is_initialized()) {
         out_error = "Vulkan FrameGraph not initialized";
         return false;
@@ -2362,6 +2671,7 @@ bool Ps2VmRuntime::capture_qa_dump(const QaDumpConfig& qcfg, uint32_t num_frames
 
     for (uint32_t f = 0u; f < frames_to_dump; ++f) {
         const VmFrameStats st = step_frame(ps2::ee::kVblankPeriodEeCycles, true);
+        wait_async_present_idle();
         total_gif += st.gif_packets;
         dumped_audio.insert(dumped_audio.end(), spu2_mix_f32_.begin(), spu2_mix_f32_.end());
 

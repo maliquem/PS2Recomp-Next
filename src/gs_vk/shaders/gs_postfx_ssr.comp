@@ -1,0 +1,275 @@
+#version 460
+
+// Half-Resolution Rough Screen-Space Reflections (SSR):
+// Adaptive 16-step perspective-correct screen-space raymarch + 4-step binary refinement,
+// thickness rejection, Schlick Fresnel, ssr_max_roughness attenuation, screen-edge vignette fade,
+// firefly clamp, and strict flat-2D bypass (n_pack.w > 0.5).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_SceneColor;
+layout(set = 0, binding = 1) uniform sampler2D u_HalfLinearDepth;
+layout(set = 0, binding = 2) uniform sampler2D u_HalfNormal;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D u_SsrOut;
+
+layout(push_constant) uniform SsrPC {
+    uint  half_w;
+    uint  half_h;
+    uint  full_w;
+    uint  full_h;
+    uint  flags; // bit0=enabled, bit1=auto_2d_bypass, bit2=scene_is_linear
+    float depth_near;
+    float depth_far;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
+    float ssr_intensity;
+    float ssr_max_roughness;
+    float _pad0;
+} pc;
+
+const uint kFlagEnabled       = 1u;
+const uint kFlagAuto2dBypass  = 2u;
+const uint kFlagSceneIsLinear = 4u;
+
+float sanitize_f(float v, float fallback) {
+    return (isnan(v) || isinf(v)) ? fallback : v;
+}
+
+vec3 sanitize_vec3(vec3 v) {
+    bvec3 bad = bvec3(isnan(v.x) || isinf(v.x),
+                      isnan(v.y) || isinf(v.y),
+                      isnan(v.z) || isinf(v.z));
+    return mix(v, vec3(0.0), bad);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 cl = clamp(sanitize_vec3(c), 0.0, 1.0);
+    vec3 lo = cl * (1.0 / 12.92);
+    vec3 hi = pow((cl + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, greaterThan(cl, vec3(0.04045)));
+}
+
+float luma_rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float ign_static(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float fetch_linear_z(ivec2 hpx) {
+    ivec2 c = clamp(hpx, ivec2(0), ivec2(int(pc.half_w) - 1, int(pc.half_h) - 1));
+    return max(sanitize_f(texelFetch(u_HalfLinearDepth, c, 0).r, pc.depth_far), max(pc.depth_near, 0.01));
+}
+
+vec3 reconstruct_view_pos(vec2 uv, float z_view) {
+    float vx = (uv.x * 2.0 - 1.0) * pc.tan_half_fov_x * z_view;
+    float vy = (1.0 - uv.y * 2.0) * pc.tan_half_fov_y * z_view;
+    return vec3(vx, vy, -z_view);
+}
+
+vec2 project_view_to_uv(vec3 p_vs) {
+    float z = max(-p_vs.z, max(pc.depth_near, 0.01));
+    return vec2(
+        0.5 + 0.5 * (p_vs.x / max(pc.tan_half_fov_x * z, 1e-4)),
+        0.5 - 0.5 * (p_vs.y / max(pc.tan_half_fov_y * z, 1e-4))
+    );
+}
+
+vec3 sample_scene_linear(vec2 uv, vec2 inv_full_dims) {
+    vec2 half_px = 0.5 * inv_full_dims;
+    vec3 col     = textureLod(u_SceneColor, clamp(uv, half_px, vec2(1.0) - half_px), 0.0).rgb;
+    if ((pc.flags & kFlagSceneIsLinear) != 0u) {
+        return max(sanitize_vec3(col), vec3(0.0));
+    }
+    return srgb_to_linear(col);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.half_w) || px.y >= int(pc.half_h)) {
+        return;
+    }
+
+    if ((pc.flags & kFlagEnabled) == 0u || pc.ssr_intensity <= 1e-4) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    vec4 n_pack  = texelFetch(u_HalfNormal, px, 0);
+    bool flat_2d = ((pc.flags & kFlagAuto2dBypass) != 0u) && (n_pack.w > 0.5);
+    float z_c    = fetch_linear_z(px);
+    bool is_sky  = (z_c >= pc.depth_far * 0.995);
+
+    if (flat_2d || is_sky) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    vec3  n_c   = sanitize_vec3(n_pack.xyz);
+    float n_len = length(n_c);
+    if (n_len < 1e-4) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+    n_c /= n_len;
+
+    vec2 half_dims     = vec2(max(float(pc.half_w), 1.0), max(float(pc.half_h), 1.0));
+    vec2 inv_half_dims = vec2(1.0) / half_dims;
+    vec2 inv_full_dims = vec2(1.0 / max(float(pc.full_w), 1.0), 1.0 / max(float(pc.full_h), 1.0));
+    vec2 uv            = (vec2(px) + vec2(0.5)) * inv_half_dims;
+
+    // Estimate local surface roughness from high-frequency neighborhood luminance variation
+    vec3 c_mid = sample_scene_linear(uv, inv_full_dims);
+    float l_c  = luma_rec709(c_mid);
+    float l_l  = luma_rec709(sample_scene_linear(uv - vec2(inv_half_dims.x, 0.0), inv_full_dims));
+    float l_r  = luma_rec709(sample_scene_linear(uv + vec2(inv_half_dims.x, 0.0), inv_full_dims));
+    float l_u  = luma_rec709(sample_scene_linear(uv - vec2(0.0, inv_half_dims.y), inv_full_dims));
+    float l_d  = luma_rec709(sample_scene_linear(uv + vec2(0.0, inv_half_dims.y), inv_full_dims));
+    float local_grad    = 0.25 * (abs(l_l - l_c) + abs(l_r - l_c) + abs(l_u - l_c) + abs(l_d - l_c));
+    float est_roughness = clamp(0.10 + 1.80 * local_grad, 0.08, 0.96);
+
+    float max_r      = max(pc.ssr_max_roughness, 0.05);
+    float rough_fade = clamp((max_r - est_roughness) / max_r, 0.0, 1.0);
+    rough_fade      *= rough_fade;
+    if (rough_fade <= 1e-4) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    vec3  p_c      = reconstruct_view_pos(uv, z_c);
+    vec3  view_inc = normalize(p_c);  // camera -> surface
+    vec3  view_dir = -view_inc;       // surface -> camera
+    float ndotv    = clamp(dot(n_c, view_dir), 0.0, 1.0);
+    vec3  refl_vs  = normalize(reflect(view_inc, n_c));
+
+    // Smoothly attenuate reflections pointing strongly back toward the camera (off-screen behind viewer)
+    float cam_fade = 1.0 - smoothstep(0.15, 0.68, refl_vs.z);
+    if (cam_fade <= 1e-4) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    float max_dist = clamp(z_c * 2.5, 2.0, 32.0);
+    vec3  end_vs   = p_c + refl_vs * max_dist;
+    float near_lim = max(pc.depth_near * 1.05, 0.02);
+    if (-end_vs.z < near_lim && refl_vs.z > 1e-4) {
+        float t_clip = (p_c.z + near_lim) / (-refl_vs.z);
+        if (t_clip <= 0.02) {
+            imageStore(u_SsrOut, px, vec4(0.0));
+            return;
+        }
+        end_vs = p_c + refl_vs * min(t_clip, max_dist);
+    }
+
+    float end_z   = max(-end_vs.z, near_lim);
+    vec2  end_uv  = project_view_to_uv(end_vs);
+    vec2  ray_duv = end_uv - uv;
+    float inv_z0  = 1.0 / max(z_c, 0.01);
+    float inv_z1  = 1.0 / max(end_z, 0.01);
+
+    // Clip screen-space ray to viewport bounds [uv_min, uv_max] preserving exact 1/z interpolation
+    vec2  uv_min = 0.5 * inv_half_dims;
+    vec2  uv_max = vec2(1.0) - uv_min;
+    float t_clip_uv = 1.0;
+    if (ray_duv.x > 1e-6)       t_clip_uv = min(t_clip_uv, (uv_max.x - uv.x) / ray_duv.x);
+    else if (ray_duv.x < -1e-6) t_clip_uv = min(t_clip_uv, (uv_min.x - uv.x) / ray_duv.x);
+    if (ray_duv.y > 1e-6)       t_clip_uv = min(t_clip_uv, (uv_max.y - uv.y) / ray_duv.y);
+    else if (ray_duv.y < -1e-6) t_clip_uv = min(t_clip_uv, (uv_min.y - uv.y) / ray_duv.y);
+    t_clip_uv = clamp(t_clip_uv, 0.0, 1.0);
+
+    ray_duv *= t_clip_uv;
+    inv_z1   = mix(inv_z0, inv_z1, t_clip_uv);
+
+    float ray_len_px = length(ray_duv * half_dims);
+    if (ray_len_px < 1.5) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    // Adaptive 16-step march + 4-step binary refinement (deterministic static IGN -> zero static flicker)
+    const int kSteps  = 16;
+    const int kRefine = 4;
+    float jitter      = ign_static(vec2(px));
+
+    bool  hit    = false;
+    float t_prev = 0.0;
+    float t_hit  = 0.0;
+    vec2  hit_uv = uv;
+
+    for (int s = 0; s < kSteps; ++s) {
+        float lin = (float(s) + 0.35 + 0.55 * jitter) / float(kSteps);
+        float t1  = mix(lin, lin * lin, 0.30);
+        vec2  suv = uv + ray_duv * t1;
+        if (suv.x < uv_min.x || suv.x > uv_max.x || suv.y < uv_min.y || suv.y > uv_max.y) {
+            break;
+        }
+
+        float z_scene = fetch_linear_z(ivec2(suv * half_dims));
+        if (z_scene >= pc.depth_far * 0.995) {
+            t_prev = t1;
+            continue;
+        }
+
+        float z_ray = 1.0 / max(mix(inv_z0, inv_z1, t1), 1e-5);
+        float dz    = z_ray - z_scene;
+        float bias  = max(0.015 * z_scene, 0.02);
+        float thick = max(0.16 * z_scene, 0.35);
+
+        if (dz > bias && dz < thick) {
+            // 4-step binary search between t_prev and t1 to pinpoint intersection
+            float lo = t_prev;
+            float hi = t1;
+            for (int r = 0; r < kRefine; ++r) {
+                float mid      = 0.5 * (lo + hi);
+                vec2  muv      = clamp(uv + ray_duv * mid, uv_min, uv_max);
+                float z_sm     = fetch_linear_z(ivec2(muv * half_dims));
+                float z_rm     = 1.0 / max(mix(inv_z0, inv_z1, mid), 1e-5);
+                float dz_m     = z_rm - z_sm;
+                float bias_m   = max(0.012 * z_sm, 0.015);
+                if (z_sm < pc.depth_far * 0.995 && dz_m > bias_m) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+
+            vec2  fuv   = clamp(uv + ray_duv * hi, uv_min, uv_max);
+            float z_sf  = fetch_linear_z(ivec2(fuv * half_dims));
+            float z_rf  = 1.0 / max(mix(inv_z0, inv_z1, hi), 1e-5);
+            float dz_f  = z_rf - z_sf;
+            float thk_f = max(0.20 * z_sf, 0.45);
+            if (z_sf < pc.depth_far * 0.995 && dz_f > 0.0 && dz_f < thk_f) {
+                hit    = true;
+                t_hit  = hi;
+                hit_uv = fuv;
+                break;
+            }
+        }
+        t_prev = t1;
+    }
+
+    if (!hit) {
+        imageStore(u_SsrOut, px, vec4(0.0));
+        return;
+    }
+
+    vec3  refl_rad = sample_scene_linear(hit_uv, inv_full_dims);
+    float lum      = luma_rec709(refl_rad);
+    // Firefly clamp prevents specular sparkles from exploding in half-res SSR
+    if (lum > 3.5) {
+        refl_rad *= (3.5 / lum);
+    }
+
+    // Schlick Fresnel (smooth surfaces carry subtle glossy F0=0.14 fading to dielectric F0=0.04)
+    float f0      = mix(0.16, 0.04, clamp(est_roughness / max_r, 0.0, 1.0));
+    float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+
+    // Smooth screen-edge vignette fade + distance fade
+    vec2  edge_d = min(hit_uv, vec2(1.0) - hit_uv);
+    float edge_w = smoothstep(0.0, 0.08, min(edge_d.x, edge_d.y));
+    float dist_w = 1.0 - smoothstep(0.72, 1.0, t_hit);
+
+    float weight = clamp(fresnel * rough_fade * cam_fade * edge_w * dist_w * pc.ssr_intensity, 0.0, 1.0);
+    vec3  out_c  = max(sanitize_vec3(refl_rad * weight), vec3(0.0));
+    imageStore(u_SsrOut, px, vec4(out_c, clamp(sanitize_f(weight, 0.0), 0.0, 1.0)));
+}

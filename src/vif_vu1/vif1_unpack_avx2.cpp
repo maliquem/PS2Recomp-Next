@@ -377,7 +377,11 @@ void execute_vif1_stream(
             if (cur + need_bytes > end) {
                 break;
             }
+            const uint16_t dst_addr = static_cast<uint16_t>(((imm & 0x3FFu) + ((imm & 0x8000u) ? st.tops : 0u)) & 0x3FFu);
             cur = execute_vif1_unpack(st, vu_mem_qwords, shadow_valid_mask, vifcode, cur);
+            if (cb.on_unpack != nullptr) {
+                cb.on_unpack(cb.user, vifcode, dst_addr, num_qw, vu_mem_qwords);
+            }
             continue;
         }
 

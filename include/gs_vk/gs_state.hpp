@@ -348,26 +348,29 @@ struct GsRegisterFile {
 }
 
 enum class FastRopBlendMode : uint8_t {
-    Opaque      = 0u, // ABE=0 (ou blend desabilitado)
-    Alpha       = 1u, // (Cs - Cd) * C + Cd, C <= 0x80 (Dual-Source SRC1_COLOR / ONE_MINUS_SRC1_COLOR)
-    Additive    = 2u, // (Cs - 0) * C + Cd, C in 0..0xFF (pre-multiplicado >> 7 em out_color)
-    Subtractive = 3u, // (0 - Cs) * C + Cd, C in 0..0xFF (pre-multiplicado em out_color, REVERSE_SUBTRACT)
+    Opaque       = 0u, // ABE=0 (ou blend desabilitado)
+    Alpha        = 1u, // (Cs - Cd) * C + Cd, C <= 0x80 (Dual-Source SRC1_COLOR / ONE_MINUS_SRC1_COLOR)
+    Additive     = 2u, // (Cs - 0) * C + Cd, C in 0..0xFF (pre-multiplicado >> 7 em out_color)
+    Subtractive  = 3u, // (0 - Cs) * C + Cd, C in 0..0xFF (pre-multiplicado em out_color, REVERSE_SUBTRACT)
+    RevAlpha     = 4u, // (Cd - Cs) * C + Cs = Cs * (1 - f) + Cd * f, C <= 0x80 (ONE_MINUS_SRC1_COLOR / SRC1_COLOR)
+    DstAttenuate = 5u, // (0 - Cd) * C + Cd = Cd * (1 - f), C <= 0x80 (ZERO / ONE_MINUS_SRC1_COLOR)
+    SrcModulate  = 6u, // (Cs - 0) * C + 0 = Cs * f, C in 0..0xFF (pre-multiplicado >> 7 em out_color, ONE / ZERO)
 };
 
 struct FastRopKey {
-    uint8_t blend_mode = 0u; // FastRopBlendMode (0..3)
+    uint8_t blend_mode = 0u; // FastRopBlendMode (0..6)
     uint8_t write_mask = 0u; // 0=RGBA, 1=RGB, 2=A, 3=None
     uint8_t early_z    = 0u; // 1 quando ATE==0 || ATST==ALWAYS (zero discard)
 
     [[nodiscard]] constexpr uint32_t index() const noexcept {
-        return (static_cast<uint32_t>(blend_mode & 3u) << 3) |
+        return (static_cast<uint32_t>(blend_mode & 7u) << 3) |
                (static_cast<uint32_t>(write_mask & 3u) << 1) |
                static_cast<uint32_t>(early_z & 1u);
     }
     [[nodiscard]] constexpr bool operator==(const FastRopKey& o) const noexcept = default;
 };
 
-static constexpr uint32_t kFastRopPipelineCount = 32u;
+static constexpr uint32_t kFastRopPipelineCount = 64u;
 
 // Predicado estrito da Etapa 5.1 para roteamento Fast-Path Hardware ROP vs ROV (FragmentShaderPixelInterlockEXT).
 // Mantem requires_interlock_pipeline() inalterado para o contrato de ps2_phase5_tests.cpp.
@@ -496,7 +499,9 @@ struct FastRopPlan {
     }
 
     const uint32_t zp = zpsm & 0x3Fu;
-    if (zp != 0x31u && zp != 0x32u && zp != 0x3Au) return plan;
+    const bool zpsm_hw_d32_compatible = (zp == 0x31u || zp == 0x32u || zp == 0x3Au);
+    const bool z_test_reads_depth     = r.zte_enabled && (r.ztst != 1u);
+    if (!zpsm_hw_d32_compatible && z_test_reads_depth) return plan;
 
     const AteRangeOutcome ate_out = r.ate_enabled
                                         ? eval_ate_range(r.atst, r.aref, min_src_alpha, max_src_alpha)
@@ -514,22 +519,33 @@ struct FastRopPlan {
         if (!dual_src_blend_supported || !r.colclamp_enabled) return plan;
         if (r.alpha_c != 0u && r.alpha_c != 2u) return plan;
 
-        if (r.alpha_a == 0u && r.alpha_b == 1u && r.alpha_d == 1u) {
+        auto blend_factor_le_128 = [&]() constexpr noexcept -> bool {
             if (r.alpha_c == 2u) {
-                if (r.alpha_fix > 0x80u) return plan;
-            } else {
-                // Em AFAIL=FB_ONLY/RGB_ONLY, pixels que falham no ATE ainda sao misturados; so KEEP limita As!
-                const bool ate_caps_alpha =
-                    r.ate_enabled && r.afail == 0u &&
-                    ((r.atst == 2u && r.aref <= 0x81u) ||
-                     ((r.atst == 3u || r.atst == 4u) && r.aref <= 0x80u));
-                if (max_src_alpha > 0x80u && !ate_caps_alpha) return plan;
+                return r.alpha_fix <= 0x80u;
             }
+            // Em AFAIL=FB_ONLY/RGB_ONLY, pixels que falham no ATE ainda sao misturados; so KEEP limita As!
+            const bool ate_caps_alpha =
+                r.ate_enabled && r.afail == 0u &&
+                ((r.atst == 2u && r.aref <= 0x81u) ||
+                 ((r.atst == 3u || r.atst == 4u) && r.aref <= 0x80u));
+            return (max_src_alpha <= 0x80u) || ate_caps_alpha;
+        };
+
+        if (r.alpha_a == 0u && r.alpha_b == 1u && r.alpha_d == 1u) {
+            if (!blend_factor_le_128()) return plan;
             bmode = FastRopBlendMode::Alpha;
         } else if (r.alpha_a == 0u && r.alpha_b == 2u && r.alpha_d == 1u) {
             bmode = FastRopBlendMode::Additive;
         } else if (r.alpha_a == 2u && r.alpha_b == 0u && r.alpha_d == 1u) {
             bmode = FastRopBlendMode::Subtractive;
+        } else if (r.alpha_a == 1u && r.alpha_b == 0u && r.alpha_d == 0u) {
+            if (!blend_factor_le_128()) return plan;
+            bmode = FastRopBlendMode::RevAlpha;
+        } else if (r.alpha_a == 2u && r.alpha_b == 1u && r.alpha_d == 1u) {
+            if (!blend_factor_le_128()) return plan;
+            bmode = FastRopBlendMode::DstAttenuate;
+        } else if (r.alpha_a == 0u && r.alpha_b == 2u && r.alpha_d == 2u) {
+            bmode = FastRopBlendMode::SrcModulate;
         } else {
             return plan;
         }
@@ -560,6 +576,14 @@ struct FastRopPlan {
         // AFAIL=RGB_ONLY com canal Alpha gravavel (wmask==RGBA ou A)
         add_pass(wmask, true, r.atst, !r.zmsk);
         add_pass(rgb_only_mask, true, invert_atst(r.atst), false);
+    }
+
+    if (!zpsm_hw_d32_compatible) {
+        for (uint8_t i = 0u; i < plan.pass_count; ++i) {
+            if (plan.pass[i].write_z) {
+                return FastRopPlan{};
+            }
+        }
     }
 
     plan.supported = true;

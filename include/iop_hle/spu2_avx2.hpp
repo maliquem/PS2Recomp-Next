@@ -147,6 +147,12 @@ enum class Spu2AudioBus : uint8_t {
     Count   = 4
 };
 
+// SPU2 Pitch-Resampler Interpolation Mode
+enum class Spu2InterpMode : uint8_t {
+    Ps2Gaussian       = 0, // Authentic Sony 4-tap PS1/PS2 hardware Gaussian table
+    HiFiPolyphaseSinc = 1, // Studio-grade 256-phase x 4-tap Kaiser-windowed polyphase sinc
+};
+
 // ============================================================================
 // Spu2VoiceBankSoA: 32-Byte-Aligned Structure-of-Arrays for 48 SPU2 Voices
 // (Core 0: voices 0..23, Core 1: voices 24..47)
@@ -240,6 +246,27 @@ public:
                                             const int16_t*  s0,
                                             const uint32_t* phase_12bit,
                                             int16_t*        out8) noexcept;
+
+    [[nodiscard]] static int16_t interpolate_polyphase_sinc_scalar(int16_t  sm3,
+                                                                   int16_t  sm2,
+                                                                   int16_t  sm1,
+                                                                   int16_t  s0,
+                                                                   uint32_t phase_12bit) noexcept;
+
+    static void interpolate_polyphase_sinc_avx2_8(const int16_t*  sm3,
+                                                  const int16_t*  sm2,
+                                                  const int16_t*  sm1,
+                                                  const int16_t*  s0,
+                                                  const uint32_t* phase_12bit,
+                                                  int16_t*        out8) noexcept;
+
+    void set_interp_mode(Spu2InterpMode mode) noexcept { interp_mode_ = mode; }
+    [[nodiscard]] Spu2InterpMode interp_mode() const noexcept { return interp_mode_; }
+
+    // Energy-preserving ~700 Hz one-pole low-passed delayed headphone binaural crossfeed
+    void set_binaural_crossfeed(bool enabled, float strength = 0.18f) noexcept;
+    [[nodiscard]] bool  binaural_crossfeed_enabled() const noexcept { return crossfeed_enabled_; }
+    [[nodiscard]] float binaural_crossfeed_strength() const noexcept { return crossfeed_strength_; }
 
     // ------------------------------------------------------------------------
     // 2 MiB Sound RAM, DMA & ADMA Helpers
@@ -479,6 +506,17 @@ private:
     std::size_t        qa_tap_read_pos_  = 0u;
     std::size_t        qa_tap_count_     = 0u;
     std::vector<float> qa_tap_ring_{};
+
+    // Hi-Fi Studio Mode (Polyphase Sinc) & Headphone Binaural Crossfeed (~250 us ITD + ~700 Hz LPF)
+    static constexpr std::size_t kCrossfeedDelaySamples = 12u;
+    Spu2InterpMode interp_mode_         = Spu2InterpMode::Ps2Gaussian;
+    bool           crossfeed_enabled_   = false;
+    float          crossfeed_strength_  = 0.18f;
+    float          crossfeed_lpf_l_     = 0.0f;
+    float          crossfeed_lpf_r_     = 0.0f;
+    uint32_t       crossfeed_delay_idx_ = 0u;
+    std::array<float, kCrossfeedDelaySamples> crossfeed_delay_l_{};
+    std::array<float, kCrossfeedDelaySamples> crossfeed_delay_r_{};
 };
 
 } // namespace ps2::iop

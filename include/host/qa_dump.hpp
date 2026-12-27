@@ -127,6 +127,9 @@ struct HostCliOptions {
     SmoothMotionMode smooth_motion      = SmoothMotionMode::Off;
     PostFxPreset     postfx_preset      = PostFxPreset::Off;
     std::string      hd_pack_dir{};
+    std::string      dump_textures_dir{};
+    std::string      bake_hd_pack_src{};
+    std::string      bake_hd_pack_dst{};
     std::string      pss_path{};
     AudioBackendKind audio_backend      = AudioBackendKind::Auto;
     bool             show_help          = false;

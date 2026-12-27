@@ -27,15 +27,19 @@
 #include "vif_vu1/vif1_unpack.hpp"
 #include "vif_vu1/vu1_context.hpp"
 #include "vif_vu1/vu1_micro_jit.hpp"
+#include "vif_vu1/vu1_scene_probe.hpp"
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -80,6 +84,9 @@ public:
     [[nodiscard]] uint32_t video_width() const noexcept  { return last_width_; }
     [[nodiscard]] uint32_t video_height() const noexcept { return last_height_; }
 
+    void set_deblock_enabled(bool enabled) noexcept { decoder_.set_deblock_enabled(enabled); }
+    [[nodiscard]] bool deblock_enabled() const noexcept { return decoder_.deblock_enabled(); }
+
 private:
     void flush_es_into_queue();
 
@@ -111,9 +118,10 @@ struct VmBootConfig {
     bool             headless          = true;
     bool             hidden_window     = false;
     bool             enable_vulkan     = true;
-    bool             enable_validation = false;
-    bool             enable_fast_rop   = true;
-    bool             enable_audio_sink = true;
+    bool             enable_validation        = false;
+    bool             enable_fast_rop          = true;
+    bool             async_frame_graph_worker = false;
+    bool             enable_audio_sink        = true;
     AudioBackendKind audio_backend     = AudioBackendKind::Null;
     std::string      shader_dir{};
     std::string      pipeline_cache_path{};
@@ -210,8 +218,29 @@ public:
     [[nodiscard]] ElfLoadInfo load_elf_memory(const uint8_t* elf_bytes, std::size_t elf_size);
     [[nodiscard]] ElfLoadInfo load_elf_file(const std::filesystem::path& elf_path);
 
-    // Executes 1 deterministic NTSC VBlank (EE Kernel + IOP/SPU2 + AudioSink + Vulkan FrameGraph / Swapchain)
-    [[nodiscard]] VmFrameStats step_frame(uint64_t ee_cycles = ps2::ee::kVblankPeriodEeCycles, bool run_present = true);
+    // Executes 1 deterministic NTSC VBlank (EE Kernel + IOP/SPU2 + AudioSink + Vulkan FrameGraph / Swapchain).
+    // Optional `present_alpha >= 0` overrides Smooth Motion interpolation alpha for monotonic 120-240 Hz VRR pacing,
+    // and `present_to_swapchain = false` prepares FrameGraph state without presenting yet.
+    [[nodiscard]] VmFrameStats step_frame(uint64_t ee_cycles            = ps2::ee::kVblankPeriodEeCycles,
+                                          bool     run_present          = true,
+                                          float    present_alpha        = -1.0f,
+                                          bool     present_to_swapchain = true);
+
+    // 120-240 Hz VRR sub-frame presentation: replays lightweight FrameGraph interp+compose without advancing guest VBlanks
+    [[nodiscard]] bool step_interpolated_subframe(float interp_alpha, bool present_to_swapchain = true);
+
+    // Live runtime Smooth Motion toggle (propagates immediately to VkFrameGraph without rebooting)
+    void set_smooth_motion_mode(SmoothMotionMode mode) noexcept;
+    [[nodiscard]] SmoothMotionMode smooth_motion_mode() const noexcept { return cfg_.smooth_motion; }
+
+    // Async FrameGraph/present worker synchronization & telemetry
+    void wait_async_present_idle() const noexcept;
+    [[nodiscard]] bool     is_async_frame_graph_worker_active() const noexcept;
+    [[nodiscard]] uint64_t async_present_jobs_completed() const noexcept;
+    [[nodiscard]] bool     async_present_last_ok() const noexcept;
+
+    // O(1) VU1 microcode generation counter (incremented on VIF1 MPG writes, ELF load, and VM init/reset)
+    [[nodiscard]] uint64_t vu1_micro_mem_generation() const noexcept { return vu1_micro_mem_gen_; }
 
     // Direct graphics packet submission (callable from DMAC callbacks, hooks, or tests)
     void process_gif_packet(const uint8_t* data, std::size_t byte_len, uint32_t draw_tag);
@@ -241,6 +270,16 @@ public:
     void set_postfx_config(const PostFxConfig& postfx) noexcept;
     [[nodiscard]] const PostFxConfig& postfx_config() const noexcept { return cfg_.postfx; }
 
+    // Runtime Hi-Fi SPU2 Audio & .PSS Deblock synchronization helpers
+    void set_spu2_hifi_audio(bool  hifi_polyphase_sinc,
+                             bool  binaural_crossfeed,
+                             float binaural_strength = 0.18f) noexcept;
+    void set_pss_deblock_enabled(bool enabled) noexcept;
+    void sync_audio_and_postfx_settings(const PostFxConfig& postfx,
+                                        bool                spu2_hifi_sinc,
+                                        bool                headphone_binaural,
+                                        float               binaural_strength = 0.18f) noexcept;
+
     // Subsystem accessors
     [[nodiscard]] ps2::ee::FastMemArena&           arena() noexcept { return arena_; }
     [[nodiscard]] const ps2::ee::FastMemArena&     arena() const noexcept { return arena_; }
@@ -253,6 +292,8 @@ public:
     [[nodiscard]] ps2::sdk::HookRegistry&          hooks() noexcept { return hooks_; }
     [[nodiscard]] const ps2::sdk::HookRegistry&    hooks() const noexcept { return hooks_; }
     [[nodiscard]] ps2::vif1::VIF1State&            vif1_state() noexcept { return vif1_state_; }
+    [[nodiscard]] ps2::vif1::Vu1SceneProbe&        vu1_scene_probe() noexcept { return vu1_scene_probe_; }
+    [[nodiscard]] const ps2::vif1::Vu1SceneProbe&  vu1_scene_probe() const noexcept { return vu1_scene_probe_; }
     [[nodiscard]] ps2::vu1::VU1Context&            vu1_ctx() noexcept { return vu1_ctx_; }
     [[nodiscard]] ps2::vu1::Vu1MicroJit&           vu1_jit() noexcept { return vu1_jit_; }
     [[nodiscard]] ps2::gs_vk::GsRegisterFile&      gs_regs() noexcept { return gs_regs_; }
@@ -278,6 +319,9 @@ public:
 private:
     void wire_runtime_callbacks() noexcept;
     void mount_configured_storage();
+    void start_async_present_worker();
+    void stop_async_present_worker() noexcept;
+    void drain_async_present_and_recreate() noexcept;
 
     // EE DMAC channel handler trampoline (VIF1 / GIF / SIF1 / fromSPR / toSPR)
     static bool on_ee_dmac_start(void* user, ps2::ee::EeKernel& kernel,
@@ -308,6 +352,7 @@ private:
     static void on_vif1_mpg(void* user, uint16_t dst_pc, const uint64_t* code64, uint32_t count);
     static void on_vif1_mscal(void* user, uint16_t entry_pc, bool is_mscnt, uint16_t vu_top, uint16_t vu_itop);
     static void on_vif1_direct(void* user, const uint8_t* gif_data, uint32_t byte_len, bool is_hl);
+    static void on_vif1_unpack(void* user, uint32_t vifcode, uint16_t dst_addr, uint32_t num_qw, const __m128i* vu_mem_qwords);
     static void on_vu1_xgkick(void* user, const ps2::vu1::VU1Context& ctx, uint16_t kick_addr);
 
     // GIF register, VRAM upload & 7-primitive assembly helpers
@@ -334,12 +379,14 @@ private:
 
     // VIF1 + VU1 + Per-Frame Linear DMA Snapshot Arena
     ps2::vif1::VIF1State           vif1_state_{};
+    ps2::vif1::Vu1SceneProbe       vu1_scene_probe_{};
     ps2::vu1::VU1Context           vu1_ctx_{};
     ps2::vu1::Vu1MicroJit          vu1_jit_{};
     std::vector<uint8_t>           dma_arena_backing_{};
     ps2::runtime::FrameLinearArena dma_frame_arena_{};
     std::vector<uint16_t>          last_xgkick_addrs_{};
     uint32_t                       active_vif_draw_tag_ = 0u;
+    uint64_t                       vu1_micro_mem_gen_   = 1u;
 
     // GS Register State + Persistent GIF Streaming / Primitive Assembly State
     ps2::gs_vk::GsRegisterFile            gs_regs_{};
@@ -386,12 +433,49 @@ private:
     std::array<float, 800u * 2u> spu2_mix_f32_{};
 
 #if PS2_HAS_VULKAN_HEADERS
-    ps2::gs_vk::VkGsRenderer  gs_renderer_{};
-    ps2::gs_vk::VkGsTelemetry last_gs_telemetry_{};
-    VkFrameGraph              frame_graph_{};
-    VkWindowHost              window_host_{};
-    VkSwapchainPresenter      swapchain_{};
-    VkSurfaceKHR              surface_ = VK_NULL_HANDLE;
+    struct AsyncPresentJob {
+        VkImage                      scene_img         = VK_NULL_HANDLE;
+        uint32_t                     scene_w           = 0u;
+        uint32_t                     scene_h           = 0u;
+        VkImage                      ui_img            = VK_NULL_HANDLE;
+        uint32_t                     ui_w              = 0u;
+        uint32_t                     ui_h              = 0u;
+        ps2::gs_vk::PresentDepthInfo depth_info{};
+        float                        interp_alpha          = 1.0f;
+        bool                         advance_history       = true;
+        bool                         present_swapchain     = false;
+        bool                         has_dynamic_light_dir = false;
+        std::array<float, 3>         dynamic_light_dir     = {0.420956f, 0.821867f, 0.390888f};
+    };
+
+    void async_present_worker_loop() noexcept;
+    void submit_async_present_job(const AsyncPresentJob& job) noexcept;
+
+    ps2::gs_vk::VkGsRenderer     gs_renderer_{};
+    ps2::gs_vk::VkGsTelemetry    last_gs_telemetry_{};
+    VkFrameGraph                 frame_graph_{};
+    VkWindowHost                 window_host_{};
+    VkSwapchainPresenter         swapchain_{};
+    VkSurfaceKHR                 surface_          = VK_NULL_HANDLE;
+    VkImage                      last_scene_img_   = VK_NULL_HANDLE;
+    uint32_t                     last_scene_w_     = 0u;
+    uint32_t                     last_scene_h_     = 0u;
+    VkImage                      last_ui_img_      = VK_NULL_HANDLE;
+    uint32_t                     last_ui_w_        = 0u;
+    uint32_t                     last_ui_h_        = 0u;
+    ps2::gs_vk::PresentDepthInfo last_world_depth_{};
+
+    std::thread                     async_present_thread_{};
+    mutable std::mutex              async_present_mtx_{};
+    mutable std::condition_variable async_present_cv_{};
+    mutable std::condition_variable async_present_idle_cv_{};
+    bool                            async_present_stop_             = false;
+    bool                            async_present_has_job_          = false;
+    bool                            async_present_in_flight_        = false;
+    bool                            async_present_last_ok_          = true;
+    bool                            async_swapchain_needs_recreate_ = false;
+    uint64_t                        async_present_completed_        = 0u;
+    AsyncPresentJob                 async_present_job_{};
 #endif
 
     // Callbacks & Per-Frame Counters

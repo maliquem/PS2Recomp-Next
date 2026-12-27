@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -611,6 +612,148 @@ bool VkGsRenderer::has_pending_hd_uploads() const noexcept {
     return hd_tex_mgr_ && hd_tex_mgr_->has_pending_uploads();
 }
 
+bool VkGsRenderer::set_texture_dump_dir(const std::string& dir) {
+    if (dir.empty()) {
+        texture_dump_dir_.clear();
+        dumped_texture_keys_.clear();
+        dumped_texture_count_ = 0u;
+        return true;
+    }
+
+    try {
+        const std::filesystem::path root(dir);
+        std::error_code ec;
+        std::filesystem::create_directories(root / "textures", ec);
+        if (ec) return false;
+
+        const std::filesystem::path manifest_path = root / "pack.toml";
+        if (!std::filesystem::exists(manifest_path, ec) || std::filesystem::file_size(manifest_path, ec) == 0u) {
+            std::ofstream mfs(manifest_path, std::ios::binary | std::ios::trunc);
+            if (!mfs.is_open()) return false;
+            mfs << "format_version = 1\n"
+                << "hash_spec = \"ps2t-v1-xxh3-64\"\n"
+                << "index = \"textures.tsv\"\n";
+            if (!mfs.good()) return false;
+        }
+
+        dumped_texture_keys_.clear();
+        dumped_texture_count_ = 0u;
+
+        const std::filesystem::path tsv_path = root / "textures.tsv";
+        if (!std::filesystem::exists(tsv_path, ec) || std::filesystem::file_size(tsv_path, ec) == 0u) {
+            std::ofstream tfs(tsv_path, std::ios::binary | std::ios::trunc);
+            if (!tfs.is_open()) return false;
+            tfs << "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n";
+            if (!tfs.good()) return false;
+        } else {
+            // Pre-seed already-dumped canonical keys to keep resumed sessions deduplicated
+            std::ifstream ifs(tsv_path, std::ios::binary);
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.empty() || line[0] == '#' || line.rfind("key\t", 0u) == 0u) continue;
+                const std::size_t tab = line.find('\t');
+                if (tab == std::string::npos || tab == 0u || tab > 18u) continue;
+                const std::string key_str = line.substr(0u, tab);
+                try {
+                    const uint64_t k = std::stoull(key_str, nullptr, 16);
+                    if (k != 0u) dumped_texture_keys_.insert(k);
+                } catch (...) {
+                    // Ignore malformed line
+                }
+            }
+        }
+
+        if (vram_cpu_mirror_.size() != kPs2VramBytes) {
+            vram_cpu_mirror_.assign(kPs2VramBytes, 0u);
+            if (device_ != VK_NULL_HANDLE) {
+                (void)download_vram_raw(vram_cpu_mirror_.data(), vram_cpu_mirror_.size());
+            }
+        }
+
+        texture_dump_dir_ = dir;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void VkGsRenderer::dump_guest_texture_if_needed(
+    uint64_t canonical_key,
+    uint32_t tbp0, uint32_t tbw, uint32_t psm,
+    uint32_t cbp, uint32_t cpsm, uint32_t csm, uint32_t csa,
+    uint32_t w, uint32_t h) noexcept
+{
+    if (texture_dump_dir_.empty() || canonical_key == 0u || vram_cpu_mirror_.size() < kPs2VramBytes) {
+        return;
+    }
+    try {
+        if (!dumped_texture_keys_.insert(canonical_key).second) {
+            return;
+        }
+
+        std::vector<uint8_t> rgba32;
+        if (!decode_vram_texture_canonical_rgba32(
+                vram_cpu_mirror_.data(), vram_cpu_mirror_.size(),
+                tbp0, tbw, psm, cbp, cpsm, csm, csa, w, h, rgba32)) {
+            dumped_texture_keys_.erase(canonical_key);
+            return;
+        }
+
+        const std::size_t px_count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        for (std::size_t i = 0u; i < px_count; ++i) {
+            rgba32[i * 4u + 3u] = ps2_alpha_to_disk(rgba32[i * 4u + 3u]);
+        }
+
+        std::vector<uint8_t> png_bytes;
+        if (!encode_png_rgba8(rgba32.data(), w, h, png_bytes, nullptr)) {
+            dumped_texture_keys_.erase(canonical_key);
+            return;
+        }
+
+        char key_hex[20]{};
+        std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(canonical_key));
+        const std::string rel_path = std::string("textures/ps2t-v1-") + key_hex + ".png";
+
+        const std::filesystem::path root(texture_dump_dir_);
+        const std::filesystem::path png_path = root / std::filesystem::path(rel_path);
+        {
+            std::ofstream pfs(png_path, std::ios::binary | std::ios::trunc);
+            if (!pfs.is_open()) {
+                dumped_texture_keys_.erase(canonical_key);
+                return;
+            }
+            pfs.write(reinterpret_cast<const char*>(png_bytes.data()),
+                      static_cast<std::streamsize>(png_bytes.size()));
+            if (!pfs.good()) {
+                dumped_texture_keys_.erase(canonical_key);
+                return;
+            }
+        }
+
+        const uint64_t file_hash = ps2::common::xxh3_64(png_bytes.data(), png_bytes.size());
+        char hash_hex[20]{};
+        std::snprintf(hash_hex, sizeof(hash_hex), "%016llx", static_cast<unsigned long long>(file_hash));
+        char psm_hex[16]{};
+        std::snprintf(psm_hex, sizeof(psm_hex), "0x%02x", psm & 0x3Fu);
+
+        std::ofstream tfs(root / "textures.tsv", std::ios::binary | std::ios::app);
+        if (tfs.is_open()) {
+            tfs << key_hex << "\t"
+                << w << "\t"
+                << h << "\t"
+                << 1u << "\t"
+                << "png\t"
+                << psm_hex << "\t"
+                << "ps2_128\t"
+                << hash_hex << "\t"
+                << rel_path << "\n";
+        }
+        ++dumped_texture_count_;
+    } catch (...) {
+        dumped_texture_keys_.erase(canonical_key);
+    }
+}
+
 bool VkGsRenderer::init_pipeline_cache() noexcept {
     telemetry_.pipeline_cache_loaded_bytes = 0u;
     if (device_ == VK_NULL_HANDLE) return false;
@@ -848,7 +991,7 @@ VkShaderModule VkGsRenderer::load_shader_module(const std::string& path) const n
 
 bool VkGsRenderer::init(const VkGsRendererConfig& cfg) {
     cfg_                  = cfg;
-    validation_errors_    = 0;
+    validation_errors_.store(0u, std::memory_order_relaxed);
     vram_generation_      = 1u;
     page_gen_.fill(0u);
     pre_submit_hook_      = nullptr;
@@ -1484,7 +1627,7 @@ bool VkGsRenderer::create_pipelines() noexcept {
         return false;
     }
     if (cfg_.prewarm_fast_pipelines) {
-        const uint8_t max_bm = dual_src_blend_supported_ ? 4u : 1u;
+        const uint8_t max_bm = dual_src_blend_supported_ ? 7u : 1u;
         for (uint8_t bm = 0u; bm < max_bm; ++bm) {
             for (uint8_t wm = 0u; wm < 2u; ++wm) {
                 for (uint8_t ez = 0u; ez < 2u; ++ez) {
@@ -1822,6 +1965,9 @@ void VkGsRenderer::shutdown() noexcept {
             hd_tex_mgr_->shutdown();
             hd_tex_mgr_.reset();
         }
+        texture_dump_dir_.clear();
+        dumped_texture_keys_.clear();
+        dumped_texture_count_ = 0u;
         vram_cpu_mirror_.clear();
         slot_hd_meta_.fill(SlotHdMeta{});
         destroy_tex_cache(true);
@@ -3340,6 +3486,7 @@ VkDescriptorSet VkGsRenderer::allocate_z_sync_set(VkImageView depth_r32ui, VkIma
 
 VkPipeline VkGsRenderer::get_or_create_fast_pipeline(FastRopKey key) noexcept {
     const uint32_t idx = key.index();
+    if (idx >= kFastRopPipelineCount) return VK_NULL_HANDLE;
     if (fast_pipelines_[idx] != VK_NULL_HANDLE) return fast_pipelines_[idx];
     if (device_ == VK_NULL_HANDLE || vert_mod_ == VK_NULL_HANDLE || fast_frag_mod_ == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
@@ -3388,22 +3535,45 @@ VkPipeline VkGsRenderer::get_or_create_fast_pipeline(FastRopKey key) noexcept {
         case 2u: cba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT; break;
         default: cba.colorWriteMask = 0u; break;
     }
-    const auto bmode = static_cast<FastRopBlendMode>(key.blend_mode & 3u);
+    const auto bmode = static_cast<FastRopBlendMode>(key.blend_mode & 7u);
     if (bmode != FastRopBlendMode::Opaque) {
         cba.blendEnable         = VK_TRUE;
         cba.alphaBlendOp        = VK_BLEND_OP_ADD;
         cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
-        if (bmode == FastRopBlendMode::Alpha) {
-            cba.colorBlendOp        = VK_BLEND_OP_ADD;
-            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-        } else if (bmode == FastRopBlendMode::Additive) {
-            cba.colorBlendOp        = VK_BLEND_OP_ADD;
-            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        } else {
-            cba.colorBlendOp        = VK_BLEND_OP_REVERSE_SUBTRACT;
-            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        switch (bmode) {
+            case FastRopBlendMode::Alpha:
+                cba.colorBlendOp        = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                break;
+            case FastRopBlendMode::Additive:
+                cba.colorBlendOp        = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                break;
+            case FastRopBlendMode::Subtractive:
+                cba.colorBlendOp        = VK_BLEND_OP_REVERSE_SUBTRACT;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                break;
+            case FastRopBlendMode::RevAlpha:
+                cba.colorBlendOp        = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+                break;
+            case FastRopBlendMode::DstAttenuate:
+                cba.colorBlendOp        = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                break;
+            case FastRopBlendMode::SrcModulate:
+                cba.colorBlendOp        = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+                break;
+            default:
+                return VK_NULL_HANDLE;
         }
     }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1u, &cba, {}};
@@ -4508,8 +4678,10 @@ uint32_t VkGsRenderer::resolve_texture_impl(
 
     auto it = tex_cache_.find(key);
 
-    // 1b) HD Texture Replacement (ps2t-v1-xxh3-64): O(1) cached canonical key + lock-free async HdTexManager
-    if (allow_hd && hd_tex_mgr_ && hd_tex_mgr_->has_pack() && !vram_cpu_mirror_.empty()) {
+    // 1b) HD Texture Replacement & Optional Unique-Key Guest Texture Dumping (ps2t-v1-xxh3-64)
+    const bool hd_enabled   = allow_hd && hd_tex_mgr_ && hd_tex_mgr_->has_pack();
+    const bool dump_enabled = !texture_dump_dir_.empty();
+    if ((hd_enabled || dump_enabled) && !vram_cpu_mirror_.empty()) {
         if (it == tex_cache_.end()) {
             if (tex_cache_.size() >= kMaxCachedTextures * 2u) {
                 for (auto prune_it = tex_cache_.begin(); prune_it != tex_cache_.end(); ) {
@@ -4529,7 +4701,10 @@ uint32_t VkGsRenderer::resolve_texture_impl(
             hkc.checked_gen   = vram_generation_;
             hkc.valid         = true;
         }
-        if (hkc.canonical_key != 0u) {
+        if (dump_enabled && hkc.canonical_key != 0u) {
+            dump_guest_texture_if_needed(hkc.canonical_key, tbp0, tbw, psm, cbp, cpsm, csm, csa, w, h);
+        }
+        if (hd_enabled && hkc.canonical_key != 0u) {
             const HdResidentTexture* hd = hd_tex_mgr_->resolve_or_request(hkc.canonical_key, frame_counter_);
             telemetry_.hd_tex_uploads = hd_tex_mgr_->total_uploads();
             if (hd_tex_mgr_->has_pending_uploads()) {
@@ -4867,7 +5042,7 @@ void VkGsRenderer::submit_indexed(
             out_fds               = FastDrawState{};
             out_fds.pipe_key      = pp.key;
             out_fds.depth_write   = pp.write_z;
-            out_fds.depth_test    = regs.zte_enabled ? true : pp.write_z;
+            out_fds.depth_test    = reads_dst_z || pp.write_z;
             out_fds.depth_op      = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
             out_fds.scissor_x     = regs.clamp_region[2];
             out_fds.scissor_y     = regs.clamp_region[3];
@@ -4989,10 +5164,11 @@ void VkGsRenderer::submit_indexed(
         for (uint8_t pi = 0u; pi < plan.pass_count; ++pi) {
             const FastRopPass& pp = plan.pass[pi];
             // No GS, ZTE=0 com !ZMSK ainda escreve Z; em Vulkan depthTestEnable=FALSE bloqueia escrita, entao usa ALWAYS.
+            // Quando nao le Z (!ZTE || ZTST==ALWAYS) e nao escreve Z (ZMSK=1), desabilita depth_test/depth_write com ALWAYS.
             FastDrawState fds{};
             fds.pipe_key    = pp.key;
             fds.depth_write = pp.write_z;
-            fds.depth_test  = regs.zte_enabled ? true : pp.write_z;
+            fds.depth_test  = reads_dst_z || pp.write_z;
             fds.depth_op    = regs.zte_enabled ? (regs.ztst & 3u) : 1u;
             fds.scissor_x   = regs.clamp_region[2];
             fds.scissor_y   = regs.clamp_region[3];
@@ -5384,7 +5560,8 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
         }
     };
 
-    for (const auto& op : body_ops_) {
+    for (std::size_t op_idx = 0u; op_idx < body_ops_.size(); ++op_idx) {
+        const auto& op = body_ops_[op_idx];
         if (op.kind == BodyOp::Kind::ClearFb) {
             auto it = fb_cache_.find(op.fb_key);
             if (it == fb_cache_.end() || it->second.color_img == VK_NULL_HANDLE) continue;
@@ -5525,7 +5702,10 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
         const float     sc_factor = fb ? std::max(cfg_.upscale_factor, 1.0f) : 1.0f;
         const VkImage   z_key_img = is_rov ? d_img : fd_img;
 
-        if (rp_open && (rp_c_img != c_img || rp_z_img != z_key_img || rp_is_rov != is_rov)) {
+        const bool needs_z_restore_now = !is_rov && (op.reads_dst_z || op.writes_z) &&
+                                         fd_dirty && !rov_rect.empty() &&
+                                         z_r32_to_d32_pipe_ != VK_NULL_HANDLE && zs_set != VK_NULL_HANDLE;
+        if (rp_open && (rp_c_img != c_img || rp_z_img != z_key_img || rp_is_rov != is_rov || needs_z_restore_now)) {
             close_rp();
         }
 
@@ -5585,7 +5765,34 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
                 }
-                const bool do_z_restore = fd_dirty && !rov_rect.empty() &&
+                bool pass_uses_z = false;
+                for (std::size_t j = op_idx; j < body_ops_.size(); ++j) {
+                    const BodyOp& nxt = body_ops_[j];
+                    if (nxt.kind == BodyOp::Kind::PrepareRtt) {
+                        auto pit = fb_cache_.find(nxt.fb_key);
+                        if (pit == fb_cache_.end() ||
+                            (pit->second.color_layout == VK_IMAGE_LAYOUT_GENERAL && !pit->second.dirty_for_sample)) {
+                            continue; // No-op PrepareRtt does not close the open render pass
+                        }
+                        break;
+                    }
+                    if (nxt.kind == BodyOp::Kind::SelfRttCopy) {
+                        auto sit = fb_cache_.find(nxt.fb_key);
+                        if (sit == fb_cache_.end() || self_rtt_img_ == VK_NULL_HANDLE) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (nxt.kind != BodyOp::Kind::Draw) break;
+                    if (nxt.cmd_count == 0u) continue;
+                    const bool nxt_rov = nxt.interlock && (interlock_pipeline_ != VK_NULL_HANDLE);
+                    if (nxt_rov || !(nxt.fb_key == op.fb_key) || nxt.zb_key != op.zb_key) break;
+                    if (nxt.reads_dst_z || nxt.writes_z) {
+                        pass_uses_z = true;
+                        break;
+                    }
+                }
+                const bool do_z_restore = pass_uses_z && fd_dirty && !rov_rect.empty() &&
                                           z_r32_to_d32_pipe_ != VK_NULL_HANDLE && zs_set != VK_NULL_HANDLE;
                 if (do_z_restore) {
                     cmd_image_barrier2(cmd, d_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -5631,7 +5838,7 @@ bool VkGsRenderer::record_segment(VkCommandBuffer cmd, FrameSlot* slot) noexcept
                 } else if (from_general && rp_count > 0u) {
                     ++transitions;
                 }
-                if (do_z_restore || rov_rect.empty()) {
+                if (do_z_restore || (pass_uses_z && rov_rect.empty())) {
                     fd_dirty = false;
                     rov_rect.reset();
                 }
